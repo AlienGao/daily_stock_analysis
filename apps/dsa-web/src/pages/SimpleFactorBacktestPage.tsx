@@ -295,6 +295,35 @@ const SimpleFactorBacktestPage: React.FC = () => {
   const [summaryPeriod, setSummaryPeriod] = useState('5');
   const [hiddenLines, setHiddenLines] = useState<Set<string>>(new Set());
 
+  // 美股 VIX 恐慌指数曲线（跟随回测日期区间自动加载，独立图表展示原始点位）
+  const [vixCurve, setVixCurve] = useState<Array<{ date: string; close: number }> | null>(null);
+  useEffect(() => {
+    const start = result?.date_range?.start;
+    const end = result?.date_range?.end;
+    if (!start || !end) {
+      setVixCurve(null);
+      return;
+    }
+    let alive = true;
+    apiClient
+      .get('/api/v1/market/vix-curve', { params: { start_date: start, end_date: end } })
+      .then((resp) => {
+        if (alive) {
+          // 回测曲线日期为 YYYYMMDD 无横线格式，VIX 统一转换成同格式以便联动过滤
+          setVixCurve((resp.data.points ?? []).map((p: { date: string; close: number }) => ({
+            date: p.date.replace(/-/g, ''),
+            close: p.close,
+          })));
+        }
+      })
+      .catch(() => {
+        if (alive) setVixCurve(null);
+      });
+    return () => {
+      alive = false;
+    };
+  }, [result]);
+
   // 切换持有期时，重置为只展示当前持有期曲线
   useEffect(() => {
     setHiddenLines(new Set(holdDays.filter(h => String(h) !== summaryPeriod).map(h => `hd${h}`)));
@@ -796,6 +825,32 @@ const SimpleFactorBacktestPage: React.FC = () => {
       return point;
     });
   }, [result]);
+
+  // 时间刷选窗口（受控 Brush，联动资金曲线与恐慌曲线）
+  const [brushRange, setBrushRange] = useState<{ startIndex: number; endIndex: number } | null>(null);
+
+  // 回测数据变化时，默认刷选窗口从 2026-01-01 开始（区间完全早于 2026 则从头开始）
+  useEffect(() => {
+    if (chartData.length === 0) {
+      setBrushRange(null);
+      return;
+    }
+    const startIdx = chartData.findIndex((p) => String(p.date) >= '20260101');
+    setBrushRange({
+      startIndex: startIdx >= 0 ? startIdx : 0,
+      endIndex: chartData.length - 1,
+    });
+  }, [chartData]);
+
+  // 恐慌曲线只显示刷选窗口内的数据（与资金曲线联动）
+  const visibleVixData = useMemo(() => {
+    if (!vixCurve?.length) return [];
+    if (!brushRange || chartData.length === 0) return vixCurve;
+    const startDate = String(chartData[brushRange.startIndex]?.date ?? '');
+    const endDate = String(chartData[brushRange.endIndex]?.date ?? '');
+    if (!startDate || !endDate) return vixCurve;
+    return vixCurve.filter((p) => p.date >= startDate && p.date <= endDate);
+  }, [vixCurve, brushRange, chartData]);
 
   const chartLatestMeta = useMemo(
     () => buildCapitalCurveChartMeta(chartData),
@@ -1501,7 +1556,7 @@ const SimpleFactorBacktestPage: React.FC = () => {
                 )}
                 {chartData.length > 0 ? (
                   <ResponsiveContainer width="100%" height={300}>
-                    <LineChart data={chartData}>
+                    <LineChart data={chartData} syncId="quicktest-capital-vix" syncMethod="value">
                       <CartesianGrid strokeDasharray="3 3" stroke="#2a2a3e" />
                       <XAxis
                         dataKey="date"
@@ -1534,7 +1589,11 @@ const SimpleFactorBacktestPage: React.FC = () => {
                       )}
                       <Legend
                         wrapperStyle={{ cursor: 'pointer' }}
-                        formatter={(v) => String(v) === 'benchmark' ? '基准' : `${String(v).replace('hd', '')}日持有`}
+                        formatter={(v) => {
+                          const key = String(v);
+                          if (key === 'benchmark') return '基准';
+                          return `${key.replace('hd', '')}日持有`;
+                        }}
                         onClick={(e) => {
                           setHiddenLines((prev) => {
                             const next = new Set(prev);
@@ -1566,7 +1625,20 @@ const SimpleFactorBacktestPage: React.FC = () => {
                           hide={hiddenLines.has('benchmark')}
                         />
                       )}
-                      <Brush dataKey="date" height={24} stroke="#444" fill="#1a1a2e" />
+                      <Brush
+                        dataKey="date"
+                        height={24}
+                        stroke="#444"
+                        fill="#1a1a2e"
+                        alwaysShowText
+                        startIndex={brushRange?.startIndex}
+                        endIndex={brushRange?.endIndex}
+                        onChange={(e) => {
+                          if (e.startIndex != null && e.endIndex != null && e.endIndex >= e.startIndex) {
+                            setBrushRange({ startIndex: e.startIndex, endIndex: e.endIndex });
+                          }
+                        }}
+                      />
                     </LineChart>
                   </ResponsiveContainer>
                 ) : (
@@ -1589,7 +1661,39 @@ const SimpleFactorBacktestPage: React.FC = () => {
                 )}
               </Card>
 
-              {/* Rank IC */}
+              {/* 美股恐慌曲线（VIX，独立模块，与资金曲线时间刷选联动） */}
+              {visibleVixData.length > 0 && (
+                <Card title="美股恐慌曲线 (VIX)">
+                  <ResponsiveContainer width="100%" height={180}>
+                    <LineChart data={visibleVixData} syncId="quicktest-capital-vix" syncMethod="value">
+                      <CartesianGrid strokeDasharray="3 3" stroke="#2a2a3e" />
+                      <XAxis
+                        dataKey="date"
+                        tick={{ fontSize: 11, fill: '#888' }}
+                        tickFormatter={(v: string) => v.slice(5)}
+                      />
+                      <YAxis
+                        tick={{ fontSize: 11, fill: '#888' }}
+                        domain={['auto', 'auto']}
+                      />
+                      <Tooltip
+                        formatter={(value) => [`${Number(value).toFixed(2)}`, 'VIX']}
+                        labelFormatter={(v) => String(v)}
+                        contentStyle={{ background: '#1a1a2e', border: '1px solid #2a2a3e', fontSize: 12 }}
+                        labelStyle={{ color: '#ccc' }}
+                        itemStyle={{ color: '#fbbf24' }}
+                      />
+                      <Line type="monotone" dataKey="close" stroke="#fbbf24" dot={false} strokeWidth={1.2} />
+                    </LineChart>
+                  </ResponsiveContainer>
+                  <p className="text-secondary-text mt-1 text-xs">
+                    VIX 为标普 500 期权隐含波动率指数，上升 = 美股恐慌升温，通常对应 A 股风险偏好收缩
+                  </p>
+                </Card>
+              )}
+
+              {/* Rank IC（已隐藏） */}
+              {/*
               {icData && icData.length > 0 && (
                 <Card title="Rank IC (因子有效性)">
                   <ResponsiveContainer width="100%" height={200}>
@@ -1613,6 +1717,7 @@ const SimpleFactorBacktestPage: React.FC = () => {
                   </ResponsiveContainer>
                 </Card>
               )}
+              */}
 
               {/* Trade Records */}
               {displayTrades.length > 0 && (

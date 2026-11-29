@@ -1,0 +1,191 @@
+import apiClient from './index';
+
+export type PublicFundPortfolioTopItem = {
+  rank: number;
+  symbol: string;
+  name?: string | null;
+  industry?: string | null;
+  fund_count: number;
+  total_mkv: number; // 元
+  avg_stk_mkv_ratio?: number | null;
+  share_pct?: number | null; // 占全部公募持仓总市值 %
+  prev_share_pct?: number | null;
+  share_change_pp?: number | null; // 占比环比变化（百分点）
+  prev_fund_count?: number | null;
+  prev_mkv?: number | null;
+  mkv_change_pct?: number | null; // 市值环比 %
+  fund_count_change?: number | null; // 基金数环比变化
+  report_date: string;
+};
+
+export type PublicFundPortfolioTopResponse = {
+  report_date: string;
+  prev_report_date?: string | null;
+  total_rows: number;
+  total_symbols: number;
+  page: number;
+  page_size: number;
+  sort_by?: string | null;
+  sort_order?: string;
+  items: PublicFundPortfolioTopItem[];
+};
+
+export async function fetchPortfolioTop(
+  page = 1,
+  pageSize = 50,
+  sortBy?: string | null,
+  sortOrder: 'asc' | 'desc' = 'desc',
+): Promise<PublicFundPortfolioTopResponse> {
+  const resp = await apiClient.get<PublicFundPortfolioTopResponse>('/api/v1/public-fund/portfolio-top', {
+    params: {
+      page,
+      page_size: pageSize,
+      ...(sortBy ? { sort_by: sortBy, sort_order: sortOrder } : {}),
+    },
+  });
+  return resp.data;
+}
+
+export type PublicFundIndustryStockItem = {
+  rank: number;
+  symbol: string;
+  name?: string | null;
+  fund_count: number;
+  total_mkv: number; // 元
+  avg_stk_mkv_ratio?: number | null;
+  industry_share_pct: number;
+  prev_fund_count?: number | null;
+  prev_mkv?: number | null;
+  mkv_change_pct?: number | null;
+  fund_count_change?: number | null;
+};
+
+export type PublicFundIndustryItem = {
+  rank: number;
+  industry: string;
+  total_mkv: number; // 元
+  share_pct: number;
+  fund_count: number;
+  stock_count: number;
+  prev_mkv?: number | null;
+  prev_share_pct?: number | null;
+  share_change_pp?: number | null; // 仓位占比环比变化（百分点）
+  mkv_change_pct?: number | null;
+  fund_count_change?: number | null;
+  top_stocks: PublicFundIndustryStockItem[];
+};
+
+export type PublicFundIndustryResponse = {
+  report_date: string;
+  prev_report_date?: string | null;
+  total_mkv: number;
+  mapped_symbols: number;
+  unmapped_symbols: number;
+  industries: PublicFundIndustryItem[];
+};
+
+export async function fetchPortfolioIndustry(
+  topStocks = 0,
+): Promise<PublicFundIndustryResponse> {
+  const resp = await apiClient.get<PublicFundIndustryResponse>('/api/v1/public-fund/portfolio-industry', {
+    params: { top_stocks: topStocks },
+  });
+  return resp.data;
+}
+
+export type PublicFundIndustryTrendPoint = {
+  report_date: string;
+  share_pct: number; // 行业仓位占比 %
+};
+
+export type PublicFundIndustryTrendItem = {
+  industry: string;
+  points: PublicFundIndustryTrendPoint[];
+};
+
+export type PublicFundIndustryTrendResponse = {
+  periods: string[];
+  items: PublicFundIndustryTrendItem[];
+};
+
+export async function fetchIndustryTrend(
+  industry: string,
+): Promise<PublicFundIndustryTrendResponse> {
+  const resp = await apiClient.get<PublicFundIndustryTrendResponse>(
+    '/api/v1/public-fund/portfolio-industry-trend',
+    { params: { industry } },
+  );
+  return resp.data;
+}
+
+export type PublicFundNavItem = {
+  rank: number;
+  ts_code: string;
+  name?: string | null;
+  fund_type?: string | null;
+  management?: string | null;
+  nav_date?: string | null; // 该基金最新净值日期
+  unit_nav?: number | null; // 最新单位净值
+  accum_nav?: number | null; // 最新累计净值
+  chg_1m?: number | null; // 近 1 月涨跌幅 %
+  chg_3m?: number | null; // 近 3 月涨跌幅 %
+  chg_6m?: number | null; // 近 6 月涨跌幅 %
+  chg_1y?: number | null; // 近 1 年涨跌幅 %
+  chg_ytd?: number | null; // 今年来涨跌幅 %
+};
+
+export type PublicFundNavResponse = {
+  nav_date: string; // 全市场最新净值日期
+  total: number;
+  page: number;
+  page_size: number;
+  sort_by: string;
+  sort_order: string;
+  items: PublicFundNavItem[];
+};
+
+export async function fetchNavOverview(
+  page = 1,
+  pageSize = 50,
+  sortBy?: string | null,
+  sortOrder: 'asc' | 'desc' = 'desc',
+): Promise<PublicFundNavResponse> {
+  const resp = await apiClient.get<PublicFundNavResponse>('/api/v1/public-fund/nav-overview', {
+    params: {
+      page,
+      page_size: pageSize,
+      ...(sortBy ? { sort_by: sortBy, sort_order: sortOrder } : {}),
+    },
+  });
+  return resp.data;
+}
+
+export type PublicFundPortfolioHolding = {
+  ratio?: number | null; // 占基金股票市值比 %
+  mkv?: number | null; // 持股市值（元）
+  rank?: number | null; // 该报告期内排名
+};
+
+export type PublicFundPortfolioStockItem = {
+  symbol: string;
+  name?: string | null;
+  industry?: string | null;
+  holdings: Record<string, PublicFundPortfolioHolding>; // report_date → 持仓数据
+};
+
+export type PublicFundPortfolioDetailResponse = {
+  ts_code: string;
+  name?: string | null;
+  periods: string[]; // 最近 4 个报告期（新 → 旧）
+  items: PublicFundPortfolioStockItem[];
+};
+
+export async function fetchFundPortfolioDetail(
+  tsCode: string,
+): Promise<PublicFundPortfolioDetailResponse> {
+  const resp = await apiClient.get<PublicFundPortfolioDetailResponse>(
+    '/api/v1/public-fund/portfolio-fund-detail',
+    { params: { ts_code: tsCode } },
+  );
+  return resp.data;
+}

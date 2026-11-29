@@ -39,6 +39,8 @@ from api.v1.schemas.market import (
     HkStockListResponse,
     HkStockKLineResponse,
     HkStockRealtimeResponse,
+    VixCurvePoint,
+    VixCurveResponse,
 )
 from src.services.hk_ggt_monitor_service import HkGgtMonitorService
 from src.services.hk_stock_service import HkStockService
@@ -587,3 +589,75 @@ def poll_hk_ggt_rt() -> HkGgtPollResponse:
     except Exception as exc:
         logger.error("hk-ggt poll failed: %s", exc, exc_info=True)
         raise HTTPException(status_code=500, detail={"error": "internal_error", "message": str(exc)}) from exc
+
+
+# ── 美股 VIX 恐慌指数曲线（Tushare vix_index） ─────────────────────
+
+_VIX_CACHE: dict = {}
+_VIX_CACHE_TTL = 600  # 秒
+
+
+@router.get(
+    "/vix-curve",
+    response_model=VixCurveResponse,
+    responses={500: {"model": ErrorResponse}},
+    summary="美股 VIX 恐慌指数日收盘曲线",
+)
+def get_vix_curve(
+    start_date: str = Query(..., description="起始日期 YYYY-MM-DD"),
+    end_date: str = Query(..., description="结束日期 YYYY-MM-DD"),
+) -> VixCurveResponse:
+    """按日期区间返回 VIX 日收盘序列（升序），供回测资金曲线叠加对比。"""
+    import time as _time
+
+    from data_provider.tushare_fetcher import TushareFetcher
+
+    start = start_date.replace("-", "")
+    end = end_date.replace("-", "")
+    cache_key = (start, end)
+    cached = _VIX_CACHE.get(cache_key)
+    if cached is not None and _time.time() - cached[0] < _VIX_CACHE_TTL:
+        return cached[1]
+
+    api = TushareFetcher.get_instance()._api
+    if api is None:
+        raise HTTPException(status_code=500, detail={"error": "internal_error", "message": "Tushare API 未初始化"})
+
+    try:
+        frames = []
+        offset = 0
+        while True:
+            df = api.vix_index(start_date=start, end_date=end, offset=offset)
+            if df is None or df.empty:
+                break
+            frames.append(df)
+            if len(df) < 300:  # 单次返回上限 300 行
+                break
+            offset += 300
+    except Exception as exc:
+        logger.error("vix_index fetch failed [%s, %s]: %s", start_date, end_date, exc)
+        raise HTTPException(status_code=500, detail={"error": "internal_error", "message": str(exc)}) from exc
+
+    points: list[VixCurvePoint] = []
+    for df in frames:
+        for _, row in df.iterrows():
+            raw = str(row.get("trade_date", ""))
+            if len(raw) != 8:
+                continue
+            close = row.get("close")
+            if close is None or close != close:  # NaN 过滤
+                continue
+            pct = row.get("pct_change")
+            points.append(
+                VixCurvePoint(
+                    date=f"{raw[:4]}-{raw[4:6]}-{raw[6:]}",
+                    close=float(close),
+                    pct_change=(float(pct) if pct is not None and pct == pct else None),
+                )
+            )
+    points.sort(key=lambda p: p.date)
+
+    resp = VixCurveResponse(start_date=start_date, end_date=end_date, total=len(points), points=points)
+    _VIX_CACHE.clear()
+    _VIX_CACHE[cache_key] = (_time.time(), resp)
+    return resp

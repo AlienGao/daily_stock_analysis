@@ -2564,6 +2564,56 @@ def main(argv: Optional[List[str]] = None) -> int:
             except Exception as exc:
                 logger.warning("国际指数数据更新失败: %s", exc)
 
+            # ── 公募基金数据更新 ──
+            logger.info("更新公募基金基础数据（fund_basic，份额合并口径）…")
+            try:
+                from scripts.backfill_public_fund import main as backfill_public_fund_main
+                old_argv_pf = list(_sys.argv)
+                _sys.argv = ['backfill_public_fund.py']
+                backfill_public_fund_main()
+                _sys.argv = old_argv_pf
+            except Exception as exc:
+                logger.warning("公募基金数据更新失败: %s", exc)
+
+            # ── 公募基金持仓更新（季度披露，仅拉取表中缺失的报告期） ──
+            logger.info("更新公募基金持仓数据（fund_portfolio）…")
+            try:
+                import scripts.backfill_public_fund_portfolio as _pfp_mod
+                old_argv_pfp = list(_sys.argv)
+                _sys.argv = ['backfill_public_fund_portfolio.py', '--if-missing']
+                _pfp_mod.main()
+                _sys.argv = old_argv_pfp
+
+                # 新报告期入库后，联动刷新配套数据：股票名称索引（新上市股票）与同花顺行业映射
+                if _pfp_mod.LAST_NEW_PERIODS:
+                    logger.info("公募持仓新增报告期 %s，同步刷新股票名称索引与行业映射…", _pfp_mod.LAST_NEW_PERIODS)
+                    _pfp_repo = Path(__file__).resolve().parent
+                    for _pfp_script in ("refresh_stock_index.py", "build_ths_industry_map.py"):
+                        try:
+                            _pfp_ret = subprocess.run(
+                                [_sys.executable, str(_pfp_repo / "scripts" / _pfp_script)],
+                                cwd=str(_pfp_repo), capture_output=True, text=True, timeout=3600,
+                            )
+                            if _pfp_ret.returncode == 0:
+                                logger.info("%s 刷新完成", _pfp_script)
+                            else:
+                                logger.warning("%s 刷新失败(code=%d): %s", _pfp_script, _pfp_ret.returncode, (_pfp_ret.stderr or "")[-500:])
+                        except Exception as _pfp_exc:
+                            logger.warning("%s 刷新异常: %s", _pfp_script, _pfp_exc)
+            except Exception as exc:
+                logger.warning("公募基金持仓数据更新失败: %s", exc)
+
+            # ── 公募基金净值更新（fund_nav，取最近 10 个自然日补齐最新净值） ──
+            logger.info("更新公募基金净值数据（fund_nav）…")
+            try:
+                import scripts.backfill_public_fund_nav as _pfn_mod
+                old_argv_pfn = list(_sys.argv)
+                _sys.argv = ['backfill_public_fund_nav.py', '--recent-days', '10']
+                _pfn_mod.main()
+                _sys.argv = old_argv_pfn
+            except Exception as exc:
+                logger.warning("公募基金净值数据更新失败: %s", exc)
+
             raise _ModeExit(0)
 
         # 模式: 因子权重优化

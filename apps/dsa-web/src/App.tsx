@@ -28,6 +28,7 @@ const FactorBacktestPage = lazy(() => import('./pages/FactorBacktestPage'));
 const FactorTuningPage = lazy(() => import('./pages/FactorTuningPage'));
 const LightGBMPage = lazy(() => import('./pages/LightGBMPage'));
 const BrokerRecommendPage = lazy(() => import('./pages/BrokerRecommendPage'));
+const PublicFundPage = lazy(() => import('./pages/PublicFundPage'));
 const InstitutionSurveyPage = lazy(() => import('./pages/InstitutionSurveyPage'));
 const HfqNewHighPage = lazy(() => import('./pages/HfqNewHighPage'));
 const EtfNewHighPage = lazy(() => import('./pages/EtfNewHighPage'));
@@ -107,6 +108,7 @@ const routeChildren = [
   { path: '/lgb', element: <LightGBMPage /> },
   { path: '/screening', element: <StockScreeningPage /> },
   { path: '/broker-recommend', element: <BrokerRecommendPage /> },
+  { path: '/public-fund', element: <PublicFundPage /> },
   { path: '/institution-survey', element: <InstitutionSurveyPage /> },
   { path: '/new-highs', element: <HfqNewHighPage /> },
   { path: '/etf-new-highs', element: <EtfNewHighPage /> },

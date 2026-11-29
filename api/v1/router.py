@@ -28,6 +28,7 @@ from api.v1.endpoints import (
     history,
     intelligence,
     portfolio,
+    public_fund,
     research,
     stocks,
     system_config,
@@ -53,6 +54,7 @@ if os.getenv("PORTFOLIO_MODULE_ENABLED", "false").strip().lower() == "true":
     router.include_router(portfolio.router, prefix="/portfolio", tags=["Portfolio"])
 
 router.include_router(broker_recommend.router, prefix="/broker-recommend", tags=["BrokerRecommend"])
+router.include_router(public_fund.router, prefix="/public-fund", tags=["PublicFund"])
 router.include_router(alerts.router, prefix="/alerts", tags=["Alerts"])
 router.include_router(data.router, prefix="/data", tags=["Data"])
 router.include_router(research.router, prefix="/research", tags=["Research"])

@@ -2115,6 +2115,168 @@ class FundAdjFactor(Base):
         return f"<FundAdjFactor(code={self.code}, date={self.trade_date}, factor={self.adj_factor})>"
 
 
+class PublicFund(Base):
+    """公募基金基础信息（按基金合并，A/C 等份额算一只）。
+
+    数据来源：Tushare fund_basic API。
+    仅存存续基金（status=L 或缺失），同一基金的多个份额按名称合并，
+    ts_code 取代表份额（优先 A 份额，否则取最早成立者），
+    p_value/amount 为全部存续份额加总，share_codes 记录全部份额代码。
+    按 ts_code 唯一。
+    """
+
+    __tablename__ = 'public_fund'
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    ts_code = Column(String(12), nullable=False, unique=True, index=True)
+    pre_name = Column(String(100))          # 基金简称
+    name = Column(String(200))              # 基金全称
+    management = Column(String(100))        # 管理人
+    fund_owner = Column(String(100))        # 基金管理人
+    custodian = Column(String(100))         # 托管人
+    trustee = Column(String(100))           # 受托人
+    fund_type = Column(String(20))          # 投资类型
+    investment_type = Column(String(20))    # 投资风格
+    issue_type = Column(String(20))         # 发行类型
+    market = Column(String(10))             # E场内 / D场外
+    status = Column(String(2))              # D退市 / I发行 / L上市
+    found_date = Column(Date)               # 成立日期
+    due_date = Column(Date)                 # 到期日期
+    list_date = Column(Date)                # 上市时间
+    issue_date = Column(Date)               # 发行日期
+    delist_date = Column(Date)              # 退市日期
+    issue_amount = Column(Float)            # 发行份额（万份）
+    amount = Column(Float)                  # 基金份额（万份）
+    p_value = Column(Float)                 # 资产净值（万元）
+    m_fee = Column(Float)                   # 管理费
+    c_fee = Column(Float)                   # 托管费
+    duration_year = Column(Float)           # 存续期（年）
+    min_amount = Column(Float)              # 起购金额（万元）
+    exp_return = Column(Float)              # 预期年化收益率
+    benchmark = Column(String(200))         # 业绩基准
+    share_codes = Column(Text)              # 全部存续份额代码（JSON 数组）
+    share_count = Column(Integer)           # 存续份额数量
+    created_at = Column(DateTime, default=datetime.now)
+    updated_at = Column(DateTime, default=datetime.now, onupdate=datetime.now)
+
+    __table_args__ = (
+        Index('ix_public_fund_fund_type', 'fund_type'),
+        Index('ix_public_fund_status', 'status'),
+    )
+
+    def to_dict(self) -> Dict[str, Any]:
+        fmt = lambda d: d.strftime("%Y-%m-%d") if hasattr(d, "strftime") else (str(d) if d else None)
+        return {
+            "ts_code": self.ts_code,
+            "pre_name": self.pre_name,
+            "name": self.name,
+            "management": self.management,
+            "fund_owner": self.fund_owner,
+            "custodian": self.custodian,
+            "trustee": self.trustee,
+            "fund_type": self.fund_type,
+            "investment_type": self.investment_type,
+            "issue_type": self.issue_type,
+            "market": self.market,
+            "status": self.status,
+            "found_date": fmt(self.found_date),
+            "due_date": fmt(self.due_date),
+            "list_date": fmt(self.list_date),
+            "issue_date": fmt(self.issue_date),
+            "delist_date": fmt(self.delist_date),
+            "issue_amount": self.issue_amount,
+            "amount": self.amount,
+            "p_value": self.p_value,
+            "m_fee": self.m_fee,
+            "c_fee": self.c_fee,
+            "duration_year": self.duration_year,
+            "min_amount": self.min_amount,
+            "exp_return": self.exp_return,
+            "benchmark": self.benchmark,
+            "share_codes": self.share_codes,
+            "share_count": self.share_count,
+        }
+
+
+class PublicFundPortfolio(Base):
+    """公募基金持仓（季度披露，含一/三季报前十大重仓与中/年报全量持仓）。
+
+    数据来源：Tushare fund_portfolio API（按报告期 period 分页拉取全量）。
+    ts_code 为份额级基金代码；按 (fund_ts_code, symbol, report_date) 唯一。
+    """
+
+    __tablename__ = 'public_fund_portfolio'
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    fund_ts_code = Column(String(12), nullable=False, index=True)  # 基金代码（份额级）
+    symbol = Column(String(12), nullable=False, index=True)        # 股票代码（如 600519.SH）
+    report_date = Column(Date, nullable=False, index=True)         # 报告期（如 2026-09-30）
+    ann_date = Column(Date)                                        # 公告日期
+    amount = Column(Float)                                         # 持股数量（股）
+    mkv = Column(Float)                                            # 持股市值（元）
+    stk_mkv_ratio = Column(Float)                                  # 占基金股票市值比（%）
+    stk_float_ratio = Column(Float)                                # 占股票流通市值比（%）
+    created_at = Column(DateTime, default=datetime.now)
+
+    __table_args__ = (
+        UniqueConstraint('fund_ts_code', 'symbol', 'report_date', name='uix_pfp_fund_symbol_date'),
+        Index('ix_pfp_fund_ts_code_report_date', 'fund_ts_code', 'report_date'),
+    )
+
+    def to_dict(self) -> Dict[str, Any]:
+        fmt = lambda d: d.strftime("%Y-%m-%d") if hasattr(d, "strftime") else (str(d) if d else None)
+        return {
+            "fund_ts_code": self.fund_ts_code,
+            "symbol": self.symbol,
+            "report_date": fmt(self.report_date),
+            "ann_date": fmt(self.ann_date),
+            "amount": self.amount,
+            "mkv": self.mkv,
+            "stk_mkv_ratio": self.stk_mkv_ratio,
+            "stk_float_ratio": self.stk_float_ratio,
+        }
+
+
+class PublicFundNav(Base):
+    """公募基金净值（份额级，日线）。
+
+    数据来源：Tushare fund_nav API（按 nav_date 全市场分页拉取）。
+    按 (ts_code, nav_date) 唯一。adj_nav 为复权净值（分红再投资口径），
+    区间收益率计算优先使用；缺复权值时依次退化用 accum_nav / unit_nav。
+    """
+
+    __tablename__ = 'public_fund_nav'
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    ts_code = Column(String(12), nullable=False, index=True)   # 基金份额代码（如 000001.OF）
+    nav_date = Column(Date, nullable=False)                    # 净值日期
+    ann_date = Column(Date)                                    # 公告日期
+    unit_nav = Column(Float)                                   # 单位净值
+    accum_nav = Column(Float)                                  # 累计净值
+    adj_nav = Column(Float)                                    # 复权净值
+    created_at = Column(DateTime, default=datetime.now)
+    updated_at = Column(DateTime, default=datetime.now, onupdate=datetime.now)
+
+    __table_args__ = (
+        UniqueConstraint('ts_code', 'nav_date', name='uix_pfn_ts_code_nav_date'),
+        Index('ix_pfn_ts_code_nav_date', 'ts_code', 'nav_date'),
+        # 覆盖索引：区间涨跌幅查询（GROUP BY ts_code + MAX(nav_date) 裸列取锚点净值）不回表
+        Index('ix_pfn_ts_nav_cover', 'ts_code', 'nav_date', 'unit_nav', 'accum_nav', 'adj_nav'),
+        Index('ix_pfn_nav_date_cover', 'nav_date', 'ts_code', 'unit_nav', 'accum_nav', 'adj_nav'),
+    )
+
+    def to_dict(self) -> Dict[str, Any]:
+        fmt = lambda d: d.strftime("%Y-%m-%d") if hasattr(d, "strftime") else (str(d) if d else None)
+        return {
+            "ts_code": self.ts_code,
+            "nav_date": fmt(self.nav_date),
+            "ann_date": fmt(self.ann_date),
+            "unit_nav": self.unit_nav,
+            "accum_nav": self.accum_nav,
+            "adj_nav": self.adj_nav,
+        }
+
+
 class GlobalIndexDaily(Base):
     """全球主要指数日线行情。
 

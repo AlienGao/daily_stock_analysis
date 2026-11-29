@@ -563,3 +563,16 @@ class AIndexConstituentResponse(BaseModel):
     index_code: str
     total: int
     items: List[AIndexConstituentItem] = Field(default_factory=list)
+
+
+class VixCurvePoint(BaseModel):
+    date: str
+    close: float
+    pct_change: Optional[float] = None
+
+
+class VixCurveResponse(BaseModel):
+    start_date: str
+    end_date: str
+    total: int
+    points: List[VixCurvePoint] = Field(default_factory=list)
