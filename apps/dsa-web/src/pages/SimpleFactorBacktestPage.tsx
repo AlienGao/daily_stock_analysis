@@ -1674,7 +1674,7 @@ const SimpleFactorBacktestPage: React.FC = () => {
                       />
                       <YAxis
                         tick={{ fontSize: 11, fill: '#888' }}
-                        domain={['auto', 'auto']}
+                        domain={['auto', (dataMax: number) => Math.max(30, dataMax)]}
                       />
                       <Tooltip
                         formatter={(value) => [`${Number(value).toFixed(2)}`, 'VIX']}
@@ -1683,11 +1683,27 @@ const SimpleFactorBacktestPage: React.FC = () => {
                         labelStyle={{ color: '#ccc' }}
                         itemStyle={{ color: '#fbbf24' }}
                       />
+                      {/* 恐慌程度分界参考线：20 = 担忧 / 30 = 恐慌 */}
+                      <ReferenceLine
+                        y={20}
+                        stroke="#facc15"
+                        strokeDasharray="4 4"
+                        label={{ value: '20', position: 'right', fill: '#facc15', fontSize: 11 }}
+                      />
+                      <ReferenceLine
+                        y={30}
+                        stroke="#f87171"
+                        strokeDasharray="4 4"
+                        label={{ value: '30', position: 'right', fill: '#f87171', fontSize: 11 }}
+                      />
                       <Line type="monotone" dataKey="close" stroke="#fbbf24" dot={false} strokeWidth={1.2} />
                     </LineChart>
                   </ResponsiveContainer>
                   <p className="text-secondary-text mt-1 text-xs">
                     VIX 为标普 500 期权隐含波动率指数，上升 = 美股恐慌升温，通常对应 A 股风险偏好收缩
+                  </p>
+                  <p className="text-secondary-text mt-1 text-xs">
+                    20—30：市场担忧上升，波动预期增强。高于30：市场出现明显恐慌。高于40：通常意味着重大危机级别，市场处于极度恐慌状态。
                   </p>
                 </Card>
               )}
