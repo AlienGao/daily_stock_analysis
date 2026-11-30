@@ -4,20 +4,66 @@
 from __future__ import annotations
 
 import logging
+import threading
 import time
 from datetime import date, datetime, timedelta
-from typing import List, Optional
+from typing import Dict, List, Optional
 
 from fastapi import APIRouter, HTTPException, Query
 from pydantic import BaseModel
 from sqlalchemy import bindparam, case, func
 
 from src.data.stock_index_loader import get_index_stock_name
-from src.storage import DatabaseManager, PublicFund, PublicFundPortfolio, PublicFundNav, ThsIndustryMap
+from src.storage import (
+    DatabaseManager,
+    IndustryMarginDaily,
+    MarginDetail,
+    PublicFund,
+    PublicFundPortfolio,
+    PublicFundNav,
+    ThsIndustryMap,
+)
 
 logger = logging.getLogger(__name__)
 
 router = APIRouter()
+
+# ── 个股名称解析（名称索引优先，未覆盖回退 Tushare stock_basic） ─────
+_STOCK_BASIC_NAME_CACHE: dict = {"ts": 0.0, "map": {}}
+_STOCK_BASIC_NAME_TTL = 86400  # 秒，股票名称极少变动
+
+
+def _stock_basic_name_map() -> Dict[str, str]:
+    """Tushare stock_basic 全量 ts_code→名称（进程内缓存 24h），失败返回已有缓存。"""
+    if _STOCK_BASIC_NAME_CACHE["map"] and time.time() - _STOCK_BASIC_NAME_CACHE["ts"] < _STOCK_BASIC_NAME_TTL:
+        return _STOCK_BASIC_NAME_CACHE["map"]
+    try:
+        from data_provider.tushare_fetcher import TushareFetcher
+
+        df = TushareFetcher.get_instance()._api.stock_basic(fields="ts_code,name")
+        m = {
+            str(r.ts_code).strip(): str(r.name).strip()
+            for r in df.itertuples(index=False)
+            if r.name and str(r.name).strip() not in ("nan", "None")
+        }
+        if m:
+            _STOCK_BASIC_NAME_CACHE.update(ts=time.time(), map=m)
+            logger.info("stock_basic 名称表已缓存 %d 条", len(m))
+        return _STOCK_BASIC_NAME_CACHE["map"]
+    except Exception as exc:
+        logger.warning("拉取 stock_basic 名称表失败（保留已有缓存）: %s", exc)
+        return _STOCK_BASIC_NAME_CACHE["map"]
+
+
+def _resolve_stock_name(symbol: str) -> Optional[str]:
+    """名称解析：前端股票名称索引优先，未覆盖（如新上市股）回退 stock_basic。"""
+    try:
+        name = get_index_stock_name(symbol)
+    except Exception:
+        name = None
+    if name:
+        return name
+    return _stock_basic_name_map().get(str(symbol).strip()) or None
 
 # 行业聚合结果缓存：key=(report_date, top_stocks) → (时间戳, response)
 _INDUSTRY_CACHE: dict = {}
@@ -39,12 +85,15 @@ class PublicFundPortfolioTopItem(BaseModel):
     prev_mkv: Optional[float] = None  # 上期持仓市值（元）
     mkv_change_pct: Optional[float] = None  # 持仓市值环比变化（%）
     fund_count_change: Optional[int] = None  # 持仓基金数环比变化（个）
+    rzye: Optional[float] = None  # 融资余额（元，最新交易日）
+    rzye_change_pct: Optional[float] = None  # 较上一交易日涨跌（%）
     report_date: str
 
 
 class PublicFundPortfolioTopResponse(BaseModel):
     report_date: str
     prev_report_date: Optional[str] = None  # 环比对比的上期报告期
+    margin_date: Optional[str] = None  # 融资余额数据日（最新交易日）
     total_rows: int  # 报告期持仓明细总行数
     total_symbols: int  # 报告期个股总数（分页 total）
     page: int = 1
@@ -61,6 +110,48 @@ def _parse_period(period: str) -> date:
         except ValueError:
             continue
     raise HTTPException(status_code=400, detail=f"非法报告期格式: {period}")
+
+
+# 个股融资余额（margin_detail 最新两个交易日）缓存：key=最新交易日 str → (时间戳, 最新map, 上期map)
+_MARGIN_TOP_CACHE: dict = {}
+_MARGIN_TOP_CACHE_TTL = 600  # 秒
+
+
+def _latest_margin_maps(session) -> tuple[str | None, dict[str, float], dict[str, float]]:
+    """个股融资余额：返回 (最新交易日 YYYYMMDD, code→最新rzye, code→上一交易日rzye)，单位元。
+
+    数据来自 margin_detail（盘后定时任务逐日 upsert，(code, trade_date) 唯一，
+    code 为 6 位裸代码）。两日合计约 9k 行，按 trade_date 索引查询毫秒级。
+    """
+    latest = session.query(func.max(MarginDetail.trade_date)).scalar()
+    if latest is None:
+        return None, {}, {}
+    cached = _MARGIN_TOP_CACHE.get(str(latest))
+    if cached is not None and time.time() - cached[0] < _MARGIN_TOP_CACHE_TTL:
+        return str(latest), cached[1], cached[2]
+
+    prev = (
+        session.query(func.max(MarginDetail.trade_date))
+        .filter(MarginDetail.trade_date < latest)
+        .scalar()
+    )
+    dates = [d for d in (latest, prev) if d]
+    rows = (
+        session.query(MarginDetail.code, MarginDetail.trade_date, MarginDetail.rzye)
+        .filter(MarginDetail.trade_date.in_(dates))
+        .all()
+    )
+    cur_map: dict[str, float] = {}
+    prev_map: dict[str, float] = {}
+    for code, td, rzye in rows:
+        if rzye is None:
+            continue
+        bucket = cur_map if td == latest else prev_map
+        bucket[str(code).strip()] = float(rzye)
+
+    _MARGIN_TOP_CACHE.clear()
+    _MARGIN_TOP_CACHE[str(latest)] = (time.time(), cur_map, prev_map)
+    return str(latest), cur_map, prev_map
 
 
 @router.get("/portfolio-top", response_model=PublicFundPortfolioTopResponse)
@@ -81,7 +172,15 @@ def get_portfolio_top(
         ),
         else_=None,
     )
-    _SORT_FIELDS = {"total_mkv", "mkv_change_pct", "fund_count", "fund_count_change", "share_change_pp"}
+    _SORT_FIELDS = {
+        "total_mkv",
+        "mkv_change_pct",
+        "fund_count",
+        "fund_count_change",
+        "share_change_pp",
+        "rzye",
+        "rzye_change_pct",
+    }
     if sort_by is not None and sort_by not in _SORT_FIELDS:
         raise HTTPException(status_code=400, detail=f"非法排序字段: {sort_by}，可选 {sorted(_SORT_FIELDS)}")
     sort_key = sort_by if sort_by is not None else "total_mkv"
@@ -151,6 +250,8 @@ def get_portfolio_top(
             for code, name in session.query(ThsIndustryMap.stock_code, ThsIndustryMap.industry_name).all()
         }
 
+        margin_date, cur_margin, prev_margin = _latest_margin_maps(session)
+
     items: List[PublicFundPortfolioTopItem] = []
     report_date_str = report_day.strftime("%Y-%m-%d") if hasattr(report_day, "strftime") else str(report_day)
     prev_date_str = None
@@ -173,14 +274,14 @@ def get_portfolio_top(
             round(prev_mkv / prev_total_mkv_all * 100, 3)
             if prev_mkv is not None and prev_total_mkv_all > 0 else None
         )
-        try:
-            name = get_index_stock_name(symbol)
-        except Exception:  # 名称解析失败不阻断
-            name = None
+        name = _resolve_stock_name(symbol)
+        bare_code = symbol.split(".")[0].strip()
+        rzye_val = cur_margin.get(bare_code)
+        prev_rzye_val = prev_margin.get(bare_code)
         records.append({
             "symbol": symbol,
             "name": name,
-            "industry": industry_map.get(symbol.split(".")[0].strip()),
+            "industry": industry_map.get(bare_code),
             "fund_count": cur_fund_count,
             "total_mkv": cur_mkv,
             "avg_stk_mkv_ratio": (float(row.avg_ratio) if row.avg_ratio is not None else None),
@@ -198,6 +299,12 @@ def get_portfolio_top(
             ),
             "fund_count_change": (
                 cur_fund_count - prev_fund_count if prev_fund_count is not None else None
+            ),
+            "rzye": rzye_val,
+            "rzye_change_pct": (
+                round((rzye_val / prev_rzye_val - 1) * 100, 2)
+                if rzye_val is not None and prev_rzye_val is not None and prev_rzye_val > 0
+                else None
             ),
         })
 
@@ -221,6 +328,7 @@ def get_portfolio_top(
     return PublicFundPortfolioTopResponse(
         report_date=report_date_str,
         prev_report_date=prev_date_str,
+        margin_date=margin_date,
         total_rows=total_rows,
         total_symbols=total_symbols,
         page=page,
@@ -408,11 +516,7 @@ def get_portfolio_industry(
         prev_ind_mkv = prev_ind["mkv"] if prev_ind else None
         stock_items: List[PublicFundIndustryStockItem] = []
         for j, (symbol, agg) in enumerate(stocks_sorted, 1):
-            name = None
-            try:
-                name = get_index_stock_name(symbol)
-            except Exception:
-                name = None
+            name = _resolve_stock_name(symbol)
             prev = prev_stock_agg.get(symbol)
             prev_ind_share = (
                 round(prev["mkv"] / prev_ind_mkv * 100, 2)
@@ -561,6 +665,202 @@ def get_portfolio_industry_trend(
             points=[PublicFundIndustryTrendPoint(report_date=d, share_pct=sp) for d, sp in points],
         ))
     return PublicFundIndustryTrendResponse(periods=list(cache_key), items=items)
+
+
+# ── 行业两融余额网格（margin_detail → 行业聚合，近 N 自然日） ──────
+
+class PublicFundIndustryMarginResponse(BaseModel):
+    latest_date: str  # 最新交易日
+    dates: List[str]  # 窗口内交易日（升序）
+    industries: List[str]  # 行业列表（按最新余额降序）
+    values: Dict[str, Dict[str, float]]  # 行业 → 日期 → 融资余额（亿元）
+    changes: Dict[str, Dict[str, Optional[float]]]  # 行业 → 日期 → 较上一交易日涨跌（%），None=无上期
+
+
+_MARGIN_CACHE: dict = {}
+_MARGIN_CACHE_TTL = 600  # 秒
+
+# ── 行业两融自动补数（交易日打开时若数据滞后则增量回填） ──────────
+_MARGIN_BACKFILL_LOCK = threading.Lock()
+_MARGIN_STALE_CHECK = {"ts": 0.0}  # 新鲜度检查节流（10 分钟内不重复查交易日历）
+_MARGIN_STALE_CHECK_TTL = 600
+
+
+def _expected_margin_latest(today: date) -> Optional[date]:
+    """两融数据应已可得的最新交易日 = 今天之前的最近一个交易日。
+
+    两融明细 T+1 盘前公布，因此任何时刻最新可得数据即为上一交易日（或更早）。
+    """
+    try:
+        from data_provider.tushare_fetcher import TushareFetcher
+
+        api = TushareFetcher.get_instance()._api
+        df = api.trade_cal(
+            exchange="SSE",
+            start_date=(today - timedelta(days=15)).strftime("%Y%m%d"),
+            end_date=today.strftime("%Y%m%d"),
+            is_open="1",
+        )
+        past = sorted(
+            datetime.strptime(str(d).strip(), "%Y%m%d").date()
+            for d in df["cal_date"].tolist()
+            if datetime.strptime(str(d).strip(), "%Y%m%d").date() < today
+        )
+        return past[-1] if past else None
+    except Exception as exc:
+        logger.warning("获取交易日历失败，跳过行业两融新鲜度检查: %s", exc)
+        return None
+
+
+def _auto_backfill_industry_margin(latest_db: date, expected: date) -> int:
+    """补齐 (latest_db, expected] 区间缺失的行业两融数据，返回入库行数。
+
+    复用 scripts/backfill_industry_margin 的拉取/聚合/入库函数（含锁重试），
+    单日缺失约 1~2 秒，失败的天跳过不影响已有数据（UPSERT 可重跑）。
+    """
+    import scripts.backfill_industry_margin as bf
+    from data_provider.tushare_fetcher import TushareFetcher
+
+    db = DatabaseManager()
+    industry_map = bf.load_industry_map(db)
+    fetcher = TushareFetcher.get_instance()
+    days = bf.fetch_trade_days(fetcher, latest_db + timedelta(days=1), expected)
+    saved_total = 0
+    for day_str in days:
+        try:
+            rows = bf.fetch_margin_day(fetcher, day_str)
+        except Exception as exc:
+            logger.warning("行业两融自动补数 trade_date=%s 拉取失败: %s", day_str, exc)
+            continue
+        if not rows:
+            # T+1 尚未公布（早间）属正常，跳过
+            continue
+        day, agg = bf.aggregate_day(rows, industry_map)
+        if day is None or not agg:
+            continue
+        saved_total += bf.upsert_industry_margin(db, day, agg)
+        time.sleep(0.15)
+    return saved_total
+
+
+def _maybe_auto_backfill_margin(latest_db: date) -> bool:
+    """打开行业两融时检查数据新鲜度：落后则自动补齐，返回是否发生了补数。
+
+    - 节流：10 分钟内只做一次交易日历检查；
+    - 交易日 08:30 前不触发（T+1 数据可能尚未公布，避免空拉）；
+    - 并发保护：进程锁，同一时刻只允许一个请求在补数，其余直接返回现有数据。
+    """
+    now = datetime.now()
+    if now.hour < 8 or (now.hour == 8 and now.minute < 30):
+        return False
+    if time.time() - _MARGIN_STALE_CHECK["ts"] < _MARGIN_STALE_CHECK_TTL:
+        return False
+    if not _MARGIN_BACKFILL_LOCK.acquire(blocking=False):
+        return False
+    try:
+        _MARGIN_STALE_CHECK["ts"] = time.time()
+        expected = _expected_margin_latest(now.date())
+        if expected is None or latest_db >= expected:
+            return False
+        logger.info(
+            "行业两融数据滞后（库内最新 %s，应已有 %s），自动补数…",
+            latest_db, expected,
+        )
+        saved = _auto_backfill_industry_margin(latest_db, expected)
+        if saved > 0:
+            logger.info("行业两融自动补数完成，入库 %d 行", saved)
+            _MARGIN_CACHE.clear()
+            return True
+        return False
+    finally:
+        _MARGIN_BACKFILL_LOCK.release()
+
+
+@router.get("/industry-margin", response_model=PublicFundIndustryMarginResponse)
+def get_industry_margin(
+    days: int = Query(30, ge=5, le=120, description="回看自然日数（默认 30）"),
+) -> PublicFundIndustryMarginResponse:
+    """行业两融余额网格：x 轴日期、y 轴行业，含逐日较上一交易日涨跌。
+
+    数据来自 industry_margin_daily（margin_detail 按行业聚合，仅已映射个股）。
+    首列涨跌基于窗口前一个交易日计算，保证第一列也有红绿背景。
+    """
+    db = DatabaseManager()
+    with db.get_session() as session:
+        def _query_dates() -> list:
+            # 窗口：最近 days 自然日内的交易日 + 前一交易日（用于首列涨跌）
+            return [
+                r[0] for r in session.query(IndustryMarginDaily.trade_date)
+                .distinct().order_by(IndustryMarginDaily.trade_date.desc())
+                .limit(days + 1).all()
+            ]
+
+        all_dates = _query_dates()
+        if not all_dates:
+            raise HTTPException(status_code=404, detail="industry_margin_daily 无数据，请先运行 scripts/backfill_industry_margin.py")
+
+        latest = all_dates[0]
+        # 交易日打开时自动补数：库内数据落后则增量回填并重查窗口
+        if _maybe_auto_backfill_margin(latest):
+            all_dates = _query_dates()
+            latest = all_dates[0]
+        # 升序，含窗口前一交易日（extra），首列涨跌基于它计算
+        window_dates = list(reversed(all_dates))
+        keys_all = [d.strftime("%Y-%m-%d") for d in window_dates]
+        date_keys = keys_all[1:]  # 展示窗口丢掉 extra 前一日
+
+        rows = (
+            session.query(
+                IndustryMarginDaily.trade_date,
+                IndustryMarginDaily.industry_name,
+                IndustryMarginDaily.rzye,
+            )
+            .filter(IndustryMarginDaily.trade_date.in_(window_dates))
+            .all()
+        )
+
+    values: Dict[str, Dict[str, float]] = {}
+    for trade_date, ind, rzye in rows:
+        if rzye is None:
+            continue
+        key = trade_date.strftime("%Y-%m-%d")
+        values.setdefault(ind, {})[key] = round(rzye / 1e8, 2)  # 元 → 亿元
+
+    # 涨跌：对每个行业按时间序列计算较上一交易日变化（%）
+    changes: Dict[str, Dict[str, Optional[float]]] = {}
+    for ind, series in values.items():
+        chg: Dict[str, Optional[float]] = {}
+        prev: Optional[float] = None
+        for key in keys_all:
+            cur = series.get(key)
+            chg[key] = (
+                round((cur / prev - 1) * 100, 2)
+                if cur is not None and prev is not None and prev > 0
+                else None
+            )
+            if cur is not None:
+                prev = cur
+        changes[ind] = {k: chg[k] for k in date_keys}
+
+    industries = sorted(
+        values.keys(),
+        key=lambda ind: values[ind].get(date_keys[-1], 0),
+        reverse=True,
+    )
+
+    resp = PublicFundIndustryMarginResponse(
+        latest_date=(latest.strftime("%Y-%m-%d") if hasattr(latest, "strftime") else str(latest)),
+        dates=date_keys,
+        industries=industries,
+        values=values,
+        changes=changes,
+    )
+    cache_key = ("industry-margin", days, resp.latest_date)
+    cached = _MARGIN_CACHE.get(cache_key)
+    if cached is None or time.time() - cached[0] > _MARGIN_CACHE_TTL:
+        _MARGIN_CACHE.clear()
+        _MARGIN_CACHE[cache_key] = (time.time(), resp)
+    return resp
 
 
 # ── 基金净值总览（fund_nav，区间涨跌幅） ──────────────────────────
@@ -883,7 +1183,7 @@ def get_fund_portfolio_detail(ts_code: str = Query(..., description="基金代�
             sym = str(r.symbol).strip()
             item = items.setdefault(
                 sym,
-                {"symbol": sym, "name": get_index_stock_name(sym),
+                {"symbol": sym, "name": _resolve_stock_name(sym),
                  "industry": industry_map.get(sym.split(".")[0].strip()),
                  "holdings": {}},
             )

@@ -2614,6 +2614,17 @@ def main(argv: Optional[List[str]] = None) -> int:
             except Exception as exc:
                 logger.warning("公募基金净值数据更新失败: %s", exc)
 
+            # ── 行业两融余额更新（margin_detail → 按行业聚合，取最近 7 个自然日） ──
+            logger.info("更新行业两融余额数据（margin_detail）…")
+            try:
+                import scripts.backfill_industry_margin as _im_mod
+                old_argv_im = list(_sys.argv)
+                _sys.argv = ['backfill_industry_margin.py', '--recent-days', '7']
+                _im_mod.main()
+                _sys.argv = old_argv_im
+            except Exception as exc:
+                logger.warning("行业两融余额数据更新失败: %s", exc)
+
             raise _ModeExit(0)
 
         # 模式: 因子权重优化

@@ -15,12 +15,15 @@ export type PublicFundPortfolioTopItem = {
   prev_mkv?: number | null;
   mkv_change_pct?: number | null; // 市值环比 %
   fund_count_change?: number | null; // 基金数环比变化
+  rzye?: number | null; // 融资余额（元，最新交易日）
+  rzye_change_pct?: number | null; // 融资余额较上一交易日涨跌 %
   report_date: string;
 };
 
 export type PublicFundPortfolioTopResponse = {
   report_date: string;
   prev_report_date?: string | null;
+  margin_date?: string | null; // 融资余额数据日（最新交易日）
   total_rows: number;
   total_symbols: number;
   page: number;
@@ -91,6 +94,21 @@ export async function fetchPortfolioIndustry(
 ): Promise<PublicFundIndustryResponse> {
   const resp = await apiClient.get<PublicFundIndustryResponse>('/api/v1/public-fund/portfolio-industry', {
     params: { top_stocks: topStocks },
+  });
+  return resp.data;
+}
+
+export type PublicFundIndustryMarginResponse = {
+  latest_date: string; // 最新交易日
+  dates: string[]; // 窗口内交易日（升序）
+  industries: string[]; // 行业列表（按最新余额降序）
+  values: Record<string, Record<string, number>>; // 行业 → 日期 → 融资余额（亿元）
+  changes: Record<string, Record<string, number | null>>; // 行业 → 日期 → 较上一交易日涨跌 %
+};
+
+export async function fetchIndustryMargin(days = 30): Promise<PublicFundIndustryMarginResponse> {
+  const resp = await apiClient.get<PublicFundIndustryMarginResponse>('/api/v1/public-fund/industry-margin', {
+    params: { days },
   });
   return resp.data;
 }

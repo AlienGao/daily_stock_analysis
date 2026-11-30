@@ -1,5 +1,5 @@
 import type React from 'react';
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { Segmented, Table } from 'antd';
 import type { ColumnsType } from 'antd/es/table';
 import { Line, LineChart, ResponsiveContainer, Tooltip, XAxis, YAxis } from 'recharts';
@@ -7,11 +7,13 @@ import { Landmark, Loader2, RefreshCw } from 'lucide-react';
 import { AppPage, Button, EmptyState } from '../components/common';
 import {
   fetchFundPortfolioDetail,
+  fetchIndustryMargin,
   fetchIndustryTrend,
   fetchNavOverview,
   fetchPortfolioIndustry,
   fetchPortfolioTop,
   type PublicFundIndustryItem,
+  type PublicFundIndustryMarginResponse,
   type PublicFundIndustryResponse,
   type PublicFundIndustryTrendPoint,
   type PublicFundNavItem,
@@ -48,6 +50,15 @@ const ChangeText: React.FC<{ value?: number | null; unit?: '%' | 'pp' | 'count' 
   const sign = value > 0 ? '+' : '';
   const text = unit === 'count' ? `${sign}${value}` : `${sign}${value.toFixed(2)}${unit === 'pp' ? 'pp' : '%'}`;
   return <span className={`font-mono text-sm ${color}`}>{text}</span>;
+};
+
+// 红涨绿跌单元格背景（颜色深浅随涨跌幅度加深；scale 为满色阶的涨跌 % 基准）
+const marginCellBg = (chg?: number | null, scale = 10): string | undefined => {
+  if (chg == null || Number.isNaN(chg) || chg === 0) return undefined;
+  const alpha = Math.min(0.12 + (Math.abs(chg) / scale) * 0.45, 0.55);
+  return chg > 0
+    ? `rgba(239, 68, 68, ${alpha.toFixed(3)})`
+    : `rgba(16, 185, 129, ${alpha.toFixed(3)})`;
 };
 
 // ── 个股 Top 100 视图 ──────────────────────────────────────────
@@ -140,6 +151,28 @@ const stockColumns: ColumnsType<PublicFundPortfolioTopItem> = [
     sorter: () => 0,
     sortDirections: ['descend', 'ascend'] as ('descend' | 'ascend')[],
     render: (v?: number | null) => <ChangeText value={v} unit="pp" />,
+  },
+  {
+    title: '融资余额（亿元）',
+    dataIndex: 'rzye',
+    key: 'rzye',
+    width: 140,
+    align: 'right',
+    sorter: () => 0, // 服务端排序（见 Table onChange）
+    sortDirections: ['descend', 'ascend'] as ('descend' | 'ascend')[],
+    onCell: (row) => ({ style: { backgroundColor: marginCellBg(row.rzye_change_pct) } }),
+    render: (v: number | null | undefined, row: PublicFundPortfolioTopItem) => (
+      <span
+        className="font-mono text-sm font-medium text-foreground"
+        title={
+          row.rzye_change_pct != null
+            ? `较上一交易日 ${row.rzye_change_pct > 0 ? '+' : ''}${row.rzye_change_pct.toFixed(2)}%`
+            : ''
+        }
+      >
+        {fmtYi(v)}
+      </span>
+    ),
   },
   {
     title: '平均占基金股票市值比',
@@ -446,7 +479,7 @@ const navColumns: ColumnsType<PublicFundNavItem> = [
   },
 ];
 
-type ViewKey = 'funds' | 'stocks' | 'industry';
+type ViewKey = 'funds' | 'stocks' | 'industry' | 'margin';
 
 // ── 基金展开：最近 4 个报告期重仓股变化 ──────────────────────
 
@@ -693,13 +726,95 @@ const IndustryTrendChart: React.FC<{ industry: string }> = ({ industry }) => {
   );
 };
 
+// ── 行业两融余额网格（x 轴日期 / y 轴行业，红涨绿跌背景） ──────────
+type MarginRow = { industry: string; values: Record<string, number>; chg: Record<string, number | null> };
+
+const IndustryMarginGrid: React.FC<{ data: PublicFundIndustryMarginResponse }> = ({ data }) => {
+  const wrapRef = useRef<HTMLDivElement>(null);
+
+  // 默认水平滚动到最新日期（最右列）
+  useEffect(() => {
+    const raf = requestAnimationFrame(() => {
+      const el = wrapRef.current?.querySelector<HTMLElement>('.ant-table-body');
+      if (el) el.scrollLeft = el.scrollWidth;
+    });
+    return () => cancelAnimationFrame(raf);
+  }, [data]);
+
+  const lastDate = data.dates[data.dates.length - 1];
+  const rows: MarginRow[] = data.industries.map((ind) => ({
+    industry: ind,
+    values: data.values[ind] ?? {},
+    chg: data.changes[ind] ?? {},
+  }));
+  const columns: ColumnsType<MarginRow> = [
+    {
+      title: '行业',
+      dataIndex: 'industry',
+      key: 'industry',
+      fixed: 'left',
+      width: 130,
+      sorter: (a, b) => (a.values[lastDate] ?? 0) - (b.values[lastDate] ?? 0),
+      render: (ind: string, row) => (
+        <div className="flex flex-col leading-tight">
+          <span className="text-sm font-medium text-foreground">{ind}</span>
+          <span className="font-mono text-xs text-secondary-text">
+            {row.values[lastDate] != null ? `${row.values[lastDate].toLocaleString('zh-CN')} 亿` : '--'}
+          </span>
+        </div>
+      ),
+    },
+    ...data.dates.map((date) => ({
+      title: <span className="font-mono">{date.slice(5)}</span>,
+      key: date,
+      width: 84,
+      align: 'right' as const,
+      onCell: (row: MarginRow) => ({ style: { backgroundColor: marginCellBg(row.chg[date], 6) } }),
+      render: (_: unknown, row: MarginRow) => {
+        const v = row.values[date];
+        const chg = row.chg[date];
+        return (
+          <span
+            className="font-mono text-xs text-foreground"
+            title={chg != null ? `${chg > 0 ? '+' : ''}${chg.toFixed(2)}%` : ''}
+          >
+            {v != null ? v.toFixed(1) : '--'}
+          </span>
+        );
+      },
+    })),
+  ];
+  return (
+    <div ref={wrapRef} className="space-y-2">
+      <div className="text-xs text-secondary-text">
+        行业融资余额网格（亿元）· <span className="text-red-400">红</span> = 较上一交易日上涨，
+        <span className="text-green-400">绿</span> = 下降，颜色深浅代表幅度 ·
+        数据来源：Tushare margin_detail（按同花顺行业聚合，仅统计已映射个股，ETF/未映射标的不计入）·
+        两融数据 T+1 公布，最新交易日 <span className="font-mono">{data.latest_date}</span>，
+        悬停单元格可看精确涨跌
+      </div>
+      <Table<MarginRow>
+        rowKey="industry"
+        columns={columns}
+        dataSource={rows}
+        size="small"
+        sticky
+        pagination={false}
+        scroll={{ x: 130 + data.dates.length * 84, y: 'calc(100vh - 320px)' }}
+      />
+    </div>
+  );
+};
+
 const PublicFundPage: React.FC = () => {
   const [view, setView] = useState<ViewKey>('funds');
   const [data, setData] = useState<PublicFundPortfolioTopResponse | null>(null);
   const [industryData, setIndustryData] = useState<PublicFundIndustryResponse | null>(null);
   const [navData, setNavData] = useState<PublicFundNavResponse | null>(null);
+  const [marginData, setMarginData] = useState<PublicFundIndustryMarginResponse | null>(null);
   const [isLoading, setIsLoading] = useState(true);
   const [navLoading, setNavLoading] = useState(false);
+  const [marginLoading, setMarginLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [page, setPage] = useState(1);
   const [pageSize, setPageSize] = useState(50);
@@ -752,9 +867,30 @@ const PublicFundPage: React.FC = () => {
     if (view === 'funds') void loadFunds();
   }, [view, loadFunds]);
 
+  const loadMargin = useCallback(async () => {
+    setMarginLoading(true);
+    try {
+      const resp = await fetchIndustryMargin(30);
+      setMarginData(resp);
+      setError(null);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : '加载失败');
+    } finally {
+      setMarginLoading(false);
+    }
+  }, []);
+
+  // 仅在切到行业两融视图时请求（结果缓存，切换回不再重复拉）
+  useEffect(() => {
+    if (view === 'margin' && !marginData) void loadMargin();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [view, loadMargin]);
+
   const activeReportDate = view === 'funds'
     ? navData?.nav_date
-    : view === 'industry' ? industryData?.report_date : data?.report_date;
+    : view === 'margin'
+      ? null
+      : view === 'industry' ? industryData?.report_date : data?.report_date;
 
   return (
     <AppPage className="max-w-none px-2 md:px-3">
@@ -775,6 +911,7 @@ const PublicFundPage: React.FC = () => {
                 { label: '基金全量', value: 'funds' },
                 { label: '个股全量', value: 'stocks' },
                 { label: '行业仓位', value: 'industry' },
+                { label: '行业两融', value: 'margin' },
               ]}
             />
             <Button variant="secondary" size="sm" disabled={isLoading} onClick={() => void load()}>
@@ -898,6 +1035,20 @@ const PublicFundPage: React.FC = () => {
               />
             </>
           )
+        ) : view === 'margin' ? (
+          marginLoading && !marginData ? (
+            <div className="flex items-center justify-center py-16 text-secondary-text">
+              <Loader2 className="mr-2 h-4 w-4 animate-spin" />
+              加载中…
+            </div>
+          ) : !marginData ? (
+            <EmptyState
+              title="暂无行业两融数据"
+              description="industry_margin_daily 表为空，请先运行 scripts/backfill_industry_margin.py"
+            />
+          ) : (
+            <IndustryMarginGrid data={marginData} />
+          )
         ) : !data || data.items.length === 0 ? (
           <EmptyState
             title="暂无公募持仓数据"
@@ -913,7 +1064,12 @@ const PublicFundPage: React.FC = () => {
               ) : (
                 <> · 暂无上期数据，环比不可用</>
               )}
-              · 数据来源：Tushare fund_portfolio
+              {data.margin_date ? (
+                <> · 融资余额数据日 <span className="font-mono">{data.margin_date}</span>，
+                <span className="text-red-400">红</span> = 较上一交易日上涨，
+                <span className="text-green-400">绿</span> = 下降</>
+              ) : null}
+              · 数据来源：Tushare fund_portfolio / margin_detail
               <span className="ml-1 text-tertiary-text">
                 （季报仅披露前十大重仓，与中/年报全量持仓的环比数值偏保守，仅供参考）
               </span>

@@ -2277,6 +2277,30 @@ class PublicFundNav(Base):
         }
 
 
+class IndustryMarginDaily(Base):
+    """行业融资余额（按同花顺行业聚合，日线）。
+
+    数据来源：Tushare margin_detail API（逐交易日全市场两融明细，rzye 单位元），
+    按 ths_industry_map 将个股映射到行业后 sum(rzye) 聚合，仅统计已映射个股
+    （ETF、北交所等未映射标的不计入）。按 (trade_date, industry_name) 唯一。
+    """
+
+    __tablename__ = 'industry_margin_daily'
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    trade_date = Column(Date, nullable=False)                  # 交易日
+    industry_name = Column(String(64), nullable=False)         # 同花顺行业名称
+    rzye = Column(Float)                                       # 融资余额合计（元）
+    stock_count = Column(Integer)                              # 参与聚合的个股数
+    created_at = Column(DateTime, default=datetime.now)
+    updated_at = Column(DateTime, default=datetime.now, onupdate=datetime.now)
+
+    __table_args__ = (
+        UniqueConstraint('trade_date', 'industry_name', name='uix_imd_date_industry'),
+        Index('ix_imd_trade_date', 'trade_date'),
+    )
+
+
 class GlobalIndexDaily(Base):
     """全球主要指数日线行情。
 
