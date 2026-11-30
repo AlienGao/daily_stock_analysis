@@ -58,6 +58,8 @@ export type PublicFundIndustryStockItem = {
   prev_mkv?: number | null;
   mkv_change_pct?: number | null;
   fund_count_change?: number | null;
+  prev_industry_share_pct?: number | null;
+  industry_share_change_pp?: number | null;
 };
 
 export type PublicFundIndustryItem = {
@@ -127,6 +129,7 @@ export type PublicFundNavItem = {
   nav_date?: string | null; // 该基金最新净值日期
   unit_nav?: number | null; // 最新单位净值
   accum_nav?: number | null; // 最新累计净值
+  chg_1w?: number | null; // 近 1 周涨跌幅 %
   chg_1m?: number | null; // 近 1 月涨跌幅 %
   chg_3m?: number | null; // 近 3 月涨跌幅 %
   chg_6m?: number | null; // 近 6 月涨跌幅 %

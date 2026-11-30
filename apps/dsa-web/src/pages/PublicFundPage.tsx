@@ -292,6 +292,16 @@ const industryStockColumns: ColumnsType<PublicFundIndustryItem['top_stocks'][num
     ),
   },
   {
+    title: '占比环比',
+    dataIndex: 'industry_share_change_pp',
+    key: 'industry_share_change_pp',
+    width: 95,
+    align: 'right',
+    sorter: (a, b) =>
+      (a.industry_share_change_pp ?? -9999) - (b.industry_share_change_pp ?? -9999),
+    render: (v?: number | null) => <ChangeText value={v} unit="pp" />,
+  },
+  {
     title: '持仓基金数',
     dataIndex: 'fund_count',
     key: 'fund_count',
@@ -378,6 +388,15 @@ const navColumns: ColumnsType<PublicFundNavItem> = [
     render: (d: string | null | undefined) => (
       <span className="font-mono text-xs text-secondary-text">{d || '--'}</span>
     ),
+  },
+  {
+    title: '近一周',
+    dataIndex: 'chg_1w',
+    key: 'chg_1w',
+    width: 90,
+    align: 'right',
+    ...chgSorter,
+    render: (v?: number | null) => <ChangeText value={v} />,
   },
   {
     title: '近1月',

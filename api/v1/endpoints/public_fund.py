@@ -243,6 +243,8 @@ class PublicFundIndustryStockItem(BaseModel):
     prev_mkv: Optional[float] = None
     mkv_change_pct: Optional[float] = None  # 持仓市值环比变化（%）
     fund_count_change: Optional[int] = None
+    prev_industry_share_pct: Optional[float] = None  # 上期占该行业比（%）
+    industry_share_change_pp: Optional[float] = None  # 占该行业比环比变化（百分点）
 
 
 class PublicFundIndustryItem(BaseModel):
@@ -402,6 +404,8 @@ def get_portfolio_industry(
         stocks_sorted = sorted(bucket["stocks"], key=lambda s: s[1]["mkv"], reverse=True)
         if top_stocks > 0:
             stocks_sorted = stocks_sorted[:top_stocks]
+        prev_ind = prev_industry_agg.get(ind)
+        prev_ind_mkv = prev_ind["mkv"] if prev_ind else None
         stock_items: List[PublicFundIndustryStockItem] = []
         for j, (symbol, agg) in enumerate(stocks_sorted, 1):
             name = None
@@ -410,6 +414,12 @@ def get_portfolio_industry(
             except Exception:
                 name = None
             prev = prev_stock_agg.get(symbol)
+            prev_ind_share = (
+                round(prev["mkv"] / prev_ind_mkv * 100, 2)
+                if prev is not None and prev_ind_mkv is not None and prev_ind_mkv > 0
+                else None
+            )
+            cur_ind_share = round(agg["mkv"] / ind_mkv * 100, 2)
             stock_items.append(PublicFundIndustryStockItem(
                 rank=j,
                 symbol=symbol,
@@ -417,16 +427,19 @@ def get_portfolio_industry(
                 fund_count=agg["fund_count"],
                 total_mkv=agg["mkv"],
                 avg_stk_mkv_ratio=agg["avg_ratio"],
-                industry_share_pct=round(agg["mkv"] / ind_mkv * 100, 2),
+                industry_share_pct=cur_ind_share,
                 prev_fund_count=(prev["fund_count"] if prev else None),
                 prev_mkv=(prev["mkv"] if prev else None),
                 mkv_change_pct=_mkv_chg(agg["mkv"], prev["mkv"] if prev else None),
                 fund_count_change=(
                     agg["fund_count"] - prev["fund_count"] if prev else None
                 ),
+                prev_industry_share_pct=prev_ind_share,
+                industry_share_change_pp=(
+                    round(cur_ind_share - prev_ind_share, 2) if prev_ind_share is not None else None
+                ),
             ))
         # 行业环比
-        prev_ind = prev_industry_agg.get(ind)
         prev_ind_mkv = prev_ind["mkv"] if prev_ind else None
         prev_share = (
             round(prev_ind_mkv / prev_total_mkv * 100, 2)
@@ -555,10 +568,11 @@ def get_portfolio_industry_trend(
 _NAV_CACHE: dict = {}  # key: 最新净值日期 str → (时间戳, records 列表)
 _NAV_CACHE_TTL = 600  # 秒
 
-_NAV_SORT_FIELDS = {"chg_1m", "chg_3m", "chg_6m", "chg_1y", "chg_ytd"}
+_NAV_SORT_FIELDS = {"chg_1w", "chg_1m", "chg_3m", "chg_6m", "chg_1y", "chg_ytd"}
 
 # 区间 → 回看自然日数（锚点日 = 最新净值日期 - N 天，取该日或之前最近一条净值）
 _NAV_ANCHOR_OFFSETS = {
+    "chg_1w": 7,
     "chg_1m": 30,
     "chg_3m": 91,
     "chg_6m": 182,
@@ -582,6 +596,7 @@ class PublicFundNavItem(BaseModel):
     nav_date: Optional[str] = None  # 该基金最新净值日期
     unit_nav: Optional[float] = None  # 最新单位净值
     accum_nav: Optional[float] = None  # 最新累计净值
+    chg_1w: Optional[float] = None  # 近 1 周涨跌幅（%）
     chg_1m: Optional[float] = None  # 近 1 月涨跌幅（%）
     chg_3m: Optional[float] = None  # 近 3 月涨跌幅（%）
     chg_6m: Optional[float] = None  # 近 6 月涨跌幅（%）
