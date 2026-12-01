@@ -113,6 +113,30 @@ export async function fetchIndustryMargin(days = 30): Promise<PublicFundIndustry
   return resp.data;
 }
 
+export type PublicFundIndustryStockMarginItem = {
+  code: string; // 6 位裸代码
+  name?: string | null;
+  values: Record<string, number | null>; // 日期 → 融资余额（亿元），无两融数据为 null
+  changes: Record<string, number | null>; // 日期 → 较上一交易日涨跌 %，首列为 null
+};
+
+export type PublicFundIndustryStocksMarginResponse = {
+  industry: string;
+  dates: string[]; // 展示窗口内交易日（升序，YYYY-MM-DD）
+  items: PublicFundIndustryStockMarginItem[]; // 按最新融资余额降序
+};
+
+export async function fetchIndustryMarginStocks(
+  industry: string,
+  days = 30,
+): Promise<PublicFundIndustryStocksMarginResponse> {
+  const resp = await apiClient.get<PublicFundIndustryStocksMarginResponse>(
+    '/api/v1/public-fund/industry-margin-stocks',
+    { params: { industry, days } },
+  );
+  return resp.data;
+}
+
 export type PublicFundIndustryTrendPoint = {
   report_date: string;
   share_pct: number; // 行业仓位占比 %

@@ -8,6 +8,7 @@ import { AppPage, Button, EmptyState } from '../components/common';
 import {
   fetchFundPortfolioDetail,
   fetchIndustryMargin,
+  fetchIndustryMarginStocks,
   fetchIndustryTrend,
   fetchNavOverview,
   fetchPortfolioIndustry,
@@ -15,6 +16,7 @@ import {
   type PublicFundIndustryItem,
   type PublicFundIndustryMarginResponse,
   type PublicFundIndustryResponse,
+  type PublicFundIndustryStocksMarginResponse,
   type PublicFundIndustryTrendPoint,
   type PublicFundNavItem,
   type PublicFundNavResponse,
@@ -63,7 +65,13 @@ const marginCellBg = (chg?: number | null, scale = 10): string | undefined => {
 
 // ── 个股 Top 100 视图 ──────────────────────────────────────────
 
-const stockColumns: ColumnsType<PublicFundPortfolioTopItem> = [
+// 融资余额数据日（YYYYMMDD）→ 列头小字标注（MM-DD）
+const marginDateLabel = (marginDate?: string | null) => {
+  const s = String(marginDate || '');
+  return s.length >= 8 ? `${s.slice(4, 6)}-${s.slice(6, 8)}` : '';
+};
+
+const stockColumns = (marginDate?: string | null): ColumnsType<PublicFundPortfolioTopItem> => [
   {
     title: '#',
     dataIndex: 'rank',
@@ -153,7 +161,14 @@ const stockColumns: ColumnsType<PublicFundPortfolioTopItem> = [
     render: (v?: number | null) => <ChangeText value={v} unit="pp" />,
   },
   {
-    title: '融资余额（亿元）',
+    title: (
+      <div className="flex flex-col items-end leading-tight">
+        <span>融资余额（亿元）</span>
+        <span className="text-[10px] font-normal text-tertiary-text">
+          {marginDateLabel(marginDate) || '数据日'}
+        </span>
+      </div>
+    ) as React.ReactNode,
     dataIndex: 'rzye',
     key: 'rzye',
     width: 140,
@@ -729,6 +744,133 @@ const IndustryTrendChart: React.FC<{ industry: string }> = ({ industry }) => {
 // ── 行业两融余额网格（x 轴日期 / y 轴行业，红涨绿跌背景） ──────────
 type MarginRow = { industry: string; values: Record<string, number>; chg: Record<string, number | null> };
 
+// 行业展开：行业内所有个股逐日融资余额（与外层网格同款红涨绿跌）
+// 客户端缓存：避免重复展开同一行业时重复请求
+const industryStocksMarginCache = new Map<string, PublicFundIndustryStocksMarginResponse>();
+
+const IndustryStocksPanel: React.FC<{ industry: string; days: number }> = ({ industry, days }) => {
+  const [data, setData] = useState<PublicFundIndustryStocksMarginResponse | null>(
+    industryStocksMarginCache.get(industry) ?? null,
+  );
+  const [isLoading, setIsLoading] = useState(!industryStocksMarginCache.has(industry));
+  const [error, setError] = useState<string | null>(null);
+  const wrapRef = useRef<HTMLDivElement>(null);
+
+  // 默认水平滚动到最新日期（最右列），数据加载完成后执行一次
+  useEffect(() => {
+    if (!data) return;
+    const raf = requestAnimationFrame(() => {
+      const el = wrapRef.current?.querySelector<HTMLElement>('.ant-table-body');
+      if (el) el.scrollLeft = el.scrollWidth;
+    });
+    return () => cancelAnimationFrame(raf);
+  }, [data]);
+
+  useEffect(() => {
+    const cached = industryStocksMarginCache.get(industry);
+    if (cached) {
+      setData(cached);
+      setIsLoading(false);
+      setError(null);
+      return;
+    }
+    let alive = true;
+    setIsLoading(true);
+    setError(null);
+    fetchIndustryMarginStocks(industry, days)
+      .then((d) => {
+        industryStocksMarginCache.set(industry, d);
+        if (alive) setData(d);
+      })
+      .catch((e) => {
+        if (alive) setError(e instanceof Error ? e.message : '加载失败');
+      })
+      .finally(() => {
+        if (alive) setIsLoading(false);
+      });
+    return () => {
+      alive = false;
+    };
+  }, [industry, days]);
+
+  if (isLoading) {
+    return (
+      <div className="flex items-center py-3 text-xs text-secondary-text">
+        <Loader2 className="mr-1.5 h-3.5 w-3.5 animate-spin" />
+        加载行业内个股融资余额…
+      </div>
+    );
+  }
+  if (error) {
+    return <div className="py-3 text-xs text-tertiary-text">个股融资余额加载失败：{error}</div>;
+  }
+  if (!data || data.items.length === 0) {
+    return <div className="py-3 text-xs text-tertiary-text">该行业暂无已映射个股</div>;
+  }
+
+  const columns: ColumnsType<PublicFundIndustryStocksMarginResponse['items'][number]> = [
+    {
+      title: '代码',
+      dataIndex: 'code',
+      key: 'code',
+      fixed: 'left' as const,
+      width: 90,
+      sorter: (a, b) => a.code.localeCompare(b.code),
+      render: (c: string) => <span className="font-mono text-xs">{c}</span>,
+    },
+    {
+      title: '名称',
+      dataIndex: 'name',
+      key: 'name',
+      fixed: 'left' as const,
+      width: 110,
+      sorter: (a, b) => (a.name ?? '').localeCompare(b.name ?? ''),
+      render: (n: string | null | undefined, row) => (
+        <span className="text-sm text-foreground" title={row.code}>{n || row.code}</span>
+      ),
+    },
+    ...data.dates.map((date) => ({
+      title: <span className="font-mono">{date.slice(5)}</span>,
+      key: date,
+      width: 84,
+      align: 'right' as const,
+      onCell: (row: PublicFundIndustryStocksMarginResponse['items'][number]) => ({
+        style: { backgroundColor: marginCellBg(row.changes[date], 6) },
+      }),
+      render: (_: unknown, row: PublicFundIndustryStocksMarginResponse['items'][number]) => {
+        const v = row.values[date];
+        const chg = row.changes[date];
+        return (
+          <span
+            className="font-mono text-xs text-foreground"
+            title={chg != null ? `${chg > 0 ? '+' : ''}${chg.toFixed(2)}%` : ''}
+          >
+            {v != null ? v.toFixed(1) : '--'}
+          </span>
+        );
+      },
+    })),
+  ];
+
+  return (
+    <div ref={wrapRef} className="px-1 py-1">
+      <div className="mb-1.5 text-xs text-secondary-text">
+        <span className="font-medium text-foreground">{data.industry}</span>
+        {' · '}{data.items.length} 只个股逐日融资余额（亿元，按最新余额降序）·
+        无两融标的显示 -- · 悬停单元格可看精确涨跌
+      </div>
+      <Table<PublicFundIndustryStocksMarginResponse['items'][number]>
+        rowKey="code"
+        columns={columns}
+        dataSource={data.items}
+        size="small"
+        pagination={false}
+        scroll={{ x: 200 + data.dates.length * 84, y: 320 }}
+      />
+    </div>
+  );
+};
+
 const IndustryMarginGrid: React.FC<{ data: PublicFundIndustryMarginResponse }> = ({ data }) => {
   const wrapRef = useRef<HTMLDivElement>(null);
 
@@ -791,7 +933,7 @@ const IndustryMarginGrid: React.FC<{ data: PublicFundIndustryMarginResponse }> =
         <span className="text-green-400">绿</span> = 下降，颜色深浅代表幅度 ·
         数据来源：Tushare margin_detail（按同花顺行业聚合，仅统计已映射个股，ETF/未映射标的不计入）·
         两融数据 T+1 公布，最新交易日 <span className="font-mono">{data.latest_date}</span>，
-        悬停单元格可看精确涨跌
+        悬停单元格可看精确涨跌 · 点击行首箭头展开行业内个股明细
       </div>
       <Table<MarginRow>
         rowKey="industry"
@@ -800,6 +942,12 @@ const IndustryMarginGrid: React.FC<{ data: PublicFundIndustryMarginResponse }> =
         size="small"
         sticky
         pagination={false}
+        expandable={{
+          defaultExpandAllRows: false,
+          expandedRowRender: (record) => (
+            <IndustryStocksPanel industry={record.industry} days={data.dates.length} />
+          ),
+        }}
         scroll={{ x: 130 + data.dates.length * 84, y: 'calc(100vh - 320px)' }}
       />
     </div>
@@ -1076,7 +1224,7 @@ const PublicFundPage: React.FC = () => {
             </div>
             <Table<PublicFundPortfolioTopItem>
               rowKey="symbol"
-              columns={stockColumns}
+              columns={stockColumns(data.margin_date)}
               dataSource={data.items}
               size="small"
               loading={isLoading}

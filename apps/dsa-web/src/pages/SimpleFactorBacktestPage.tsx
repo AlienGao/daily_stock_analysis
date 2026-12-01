@@ -852,6 +852,20 @@ const SimpleFactorBacktestPage: React.FC = () => {
     return vixCurve.filter((p) => p.date >= startDate && p.date <= endDate);
   }, [vixCurve, brushRange, chartData]);
 
+  // 当前可见区间 VIX 历史点位的 3% 分位（低于该点位的交易日仅占 3%）
+  const vixPct3 = useMemo(() => {
+    const vals = visibleVixData
+      .map((p) => p.close)
+      .filter((v) => Number.isFinite(v))
+      .sort((a, b) => a - b);
+    const n = vals.length;
+    if (n < 20) return null; // 样本太少不画分位线
+    const pos = 0.03 * (n - 1);
+    const lo = Math.floor(pos);
+    const hi = Math.ceil(pos);
+    return lo === hi ? vals[lo] : vals[lo] + (vals[hi] - vals[lo]) * (pos - lo);
+  }, [visibleVixData]);
+
   const chartLatestMeta = useMemo(
     () => buildCapitalCurveChartMeta(chartData),
     [chartData],
@@ -1696,6 +1710,20 @@ const SimpleFactorBacktestPage: React.FC = () => {
                         strokeDasharray="4 4"
                         label={{ value: '30', position: 'right', fill: '#f87171', fontSize: 11 }}
                       />
+                      {/* 当前区间历史点位 3% 分位线 */}
+                      {vixPct3 != null && (
+                        <ReferenceLine
+                          y={vixPct3}
+                          stroke="#22d3ee"
+                          strokeDasharray="2 4"
+                          label={{
+                            value: `3%分位 ${vixPct3.toFixed(2)}`,
+                            position: 'right',
+                            fill: '#22d3ee',
+                            fontSize: 11,
+                          }}
+                        />
+                      )}
                       <Line type="monotone" dataKey="close" stroke="#fbbf24" dot={false} strokeWidth={1.2} />
                     </LineChart>
                   </ResponsiveContainer>

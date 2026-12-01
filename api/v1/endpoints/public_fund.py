@@ -126,6 +126,14 @@ def _latest_margin_maps(session) -> tuple[str | None, dict[str, float], dict[str
     latest = session.query(func.max(MarginDetail.trade_date)).scalar()
     if latest is None:
         return None, {}, {}
+    # 交易日打开时自动补数：库内落后则增量回填 margin_detail 并重取最新
+    try:
+        _maybe_auto_backfill_margin_detail(str(latest))
+    except Exception as exc:
+        logger.warning("个股两融自动补数异常（不影响本次返回）: %s", exc)
+    latest = session.query(func.max(MarginDetail.trade_date)).scalar()
+    if latest is None:
+        return None, {}, {}
     cached = _MARGIN_TOP_CACHE.get(str(latest))
     if cached is not None and time.time() - cached[0] < _MARGIN_TOP_CACHE_TTL:
         return str(latest), cached[1], cached[2]
@@ -684,6 +692,7 @@ _MARGIN_CACHE_TTL = 600  # 秒
 _MARGIN_BACKFILL_LOCK = threading.Lock()
 _MARGIN_STALE_CHECK = {"ts": 0.0}  # 新鲜度检查节流（10 分钟内不重复查交易日历）
 _MARGIN_STALE_CHECK_TTL = 600
+_MARGIN_DETAIL_STALE_CHECK = {"ts": 0.0}  # 个股两融（margin_detail）检查节流
 
 
 def _expected_margin_latest(today: date) -> Optional[date]:
@@ -732,8 +741,8 @@ def _auto_backfill_industry_margin(latest_db: date, expected: date) -> int:
         except Exception as exc:
             logger.warning("行业两融自动补数 trade_date=%s 拉取失败: %s", day_str, exc)
             continue
-        if not rows:
-            # T+1 尚未公布（早间）属正常，跳过
+        if not rows or not _margin_day_looks_complete(db, day_str, rows):
+            # T+1 尚未公布（早间）或披露中只拉到部分数据，跳过避免写入残缺行业聚合
             continue
         day, agg = bf.aggregate_day(rows, industry_map)
         if day is None or not agg:
@@ -772,6 +781,146 @@ def _maybe_auto_backfill_margin(latest_db: date) -> bool:
             _MARGIN_CACHE.clear()
             return True
         return False
+    finally:
+        _MARGIN_BACKFILL_LOCK.release()
+
+
+def _margin_day_looks_complete(db, day_str: str, rows: list[dict]) -> bool:
+    """检查单日两融明细是否已完整披露。
+
+    两融明细 T+1 早间分批披露，过早拉取只能拿到部分个股。以库内最近一个
+    有数据交易日的行数为基准，本次行数不足其 90% 视为披露中，跳过本次写入
+    （下次打开会重新触发补数）。
+    """
+    with db.get_session() as session:
+        latest_day = (
+            session.query(func.max(MarginDetail.trade_date))
+            .filter(MarginDetail.trade_date < day_str)
+            .scalar()
+        )
+        prev_total = (
+            session.query(func.count(MarginDetail.code))
+            .filter(MarginDetail.trade_date == latest_day)
+            .scalar()
+            if latest_day else None
+        )
+    ref = prev_total or 4000
+    if len(rows) < ref * 0.9:
+        logger.info(
+            "两融明细 trade_date=%s 仅 %d 行（基准 %d），疑似披露中，跳过本次写入",
+            day_str, len(rows), ref,
+        )
+        return False
+    return True
+
+
+def _auto_backfill_margin_detail(latest_db: str, expected: date) -> int:
+    """补齐 (latest_db, expected] 区间的个股两融明细（margin_detail），返回入库行数。
+
+    复用 backfill_industry_margin 的 fetch_margin_day（分页拉全市场单日明细），
+    按 (code, trade_date) UPSERT（source=auto），单日约 4.5k 行。
+    """
+    import scripts.backfill_industry_margin as bf
+    from data_provider.tushare_fetcher import TushareFetcher
+    from sqlalchemy.dialects.sqlite import insert as sqlite_insert
+
+    fetcher = TushareFetcher.get_instance()
+    start = datetime.strptime(latest_db, "%Y%m%d").date() + timedelta(days=1)
+    days = bf.fetch_trade_days(fetcher, start, expected)
+    db = DatabaseManager()
+    industry_map = bf.load_industry_map(db)  # 供补数后同步重算行业聚合
+    saved_total = 0
+    for day_str in days:
+        try:
+            rows = bf.fetch_margin_day(fetcher, day_str)
+        except Exception as exc:
+            logger.warning("个股两融自动补数 trade_date=%s 拉取失败: %s", day_str, exc)
+            continue
+        if not rows or not _margin_day_looks_complete(db, day_str, rows):
+            # T+1 尚未公布（早间）或披露中只拉到部分数据，跳过等下次触发
+            continue
+        records = []
+        for row in rows:
+            code = str(row.get("ts_code") or "").strip().split(".")[0]
+            if not code:
+                continue
+            records.append({
+                "code": code,
+                "trade_date": day_str,
+                "rzye": row.get("rzye"),
+                "rzmre": row.get("rzmre"),
+                "rzche": row.get("rzche"),
+                "rqye": row.get("rqye"),
+                "rqmcl": row.get("rqmcl"),
+                "rqchl": row.get("rqchl"),
+                "rqyl": row.get("rqyl"),
+                "source": "auto",
+            })
+        if not records:
+            continue
+        with db.get_session() as session:
+            for i in range(0, len(records), 500):
+                chunk = records[i:i + 500]
+                stmt = sqlite_insert(MarginDetail).values(chunk)
+                stmt = stmt.on_conflict_do_update(
+                    index_elements=["code", "trade_date"],
+                    set_={
+                        "rzye": stmt.excluded.rzye,
+                        "rzmre": stmt.excluded.rzmre,
+                        "rzche": stmt.excluded.rzche,
+                        "rqye": stmt.excluded.rqye,
+                        "rqmcl": stmt.excluded.rqmcl,
+                        "rqchl": stmt.excluded.rqchl,
+                        "rqyl": stmt.excluded.rqyl,
+                        "source": stmt.excluded.source,
+                        "updated_at": datetime.now(),
+                    },
+                )
+                session.execute(stmt)
+            session.commit()
+        saved_total += len(records)
+        logger.info("个股两融自动补数 trade_date=%s 入库 %d 行", day_str, len(records))
+        # 个股明细已完整入库，同步重算该日行业聚合（覆盖此前可能的部分披露残缺值）
+        try:
+            day, agg = bf.aggregate_day(rows, industry_map)
+            if day is not None and agg:
+                fixed = bf.upsert_industry_margin(db, day, agg)
+                logger.info("行业两融聚合随个股补数重算 trade_date=%s，%d 行业", day_str, fixed)
+        except Exception as exc:
+            logger.warning("行业聚合重算失败 trade_date=%s: %s", day_str, exc)
+        time.sleep(0.15)
+    return saved_total
+
+
+def _maybe_auto_backfill_margin_detail(latest_db: str) -> None:
+    """打开个股全量时检查 margin_detail 新鲜度：交易日数据滞后则自动补齐。
+
+    与行业两融同款保护：交易日 08:30 前不触发（T+1 未公布）、10 分钟节流、
+    复用 _MARGIN_BACKFILL_LOCK 并发保护（两个补数互斥，避免叠加 API 限频压力）。
+    """
+    now = datetime.now()
+    if now.hour < 8 or (now.hour == 8 and now.minute < 30):
+        return
+    if time.time() - _MARGIN_DETAIL_STALE_CHECK["ts"] < _MARGIN_STALE_CHECK_TTL:
+        return
+    if not _MARGIN_BACKFILL_LOCK.acquire(blocking=False):
+        return
+    try:
+        _MARGIN_DETAIL_STALE_CHECK["ts"] = time.time()
+        expected = _expected_margin_latest(now.date())
+        if expected is None:
+            return
+        expected_str = expected.strftime("%Y%m%d")
+        if str(latest_db) >= expected_str:
+            return
+        logger.info(
+            "个股两融数据滞后（库内最新 %s，应已有 %s），自动补数…",
+            latest_db, expected_str,
+        )
+        saved = _auto_backfill_margin_detail(str(latest_db), expected)
+        if saved > 0:
+            logger.info("个股两融自动补数完成，入库 %d 行", saved)
+            _MARGIN_TOP_CACHE.clear()
     finally:
         _MARGIN_BACKFILL_LOCK.release()
 
@@ -861,6 +1010,105 @@ def get_industry_margin(
         _MARGIN_CACHE.clear()
         _MARGIN_CACHE[cache_key] = (time.time(), resp)
     return resp
+
+
+class IndustryMarginStockItem(BaseModel):
+    code: str  # 6 位裸代码
+    name: Optional[str] = None
+    values: Dict[str, Optional[float]]  # 日期 → 融资余额（亿元），无数据为 None
+    changes: Dict[str, Optional[float]]  # 日期 → 较上一交易日涨跌（%），首列/无上期为 None
+
+
+class PublicFundIndustryStocksResponse(BaseModel):
+    industry: str
+    dates: List[str]  # 展示窗口内交易日（升序，不含首列基准日）
+    items: List[IndustryMarginStockItem]  # 按最新融资余额降序
+
+
+@router.get("/industry-margin-stocks", response_model=PublicFundIndustryStocksResponse)
+def get_industry_margin_stocks(
+    industry: str = Query(..., description="同花顺行业名称"),
+    days: int = Query(30, ge=5, le=120, description="回看自然日数（与行业两融网格一致）"),
+) -> PublicFundIndustryStocksResponse:
+    """行业两融行展开：该行业包含的所有个股逐日融资余额（margin_detail + ths_industry_map）。
+
+    个股全集取自 ths_industry_map（行业内全部已映射个股，含无两融标的，值显示 --）；
+    余额来自 margin_detail（(code, trade_date) 唯一）。首列涨跌基于窗口前一交易日。
+    """
+    db = DatabaseManager()
+    with db.get_session() as session:
+        codes = [
+            str(r[0]).strip()
+            for r in session.query(ThsIndustryMap.stock_code)
+            .filter(ThsIndustryMap.industry_name == industry)
+            .all()
+        ]
+        if not codes:
+            raise HTTPException(status_code=404, detail=f"行业「{industry}」无已映射个股")
+
+        # 与行业两融网格同款窗口：days+1 个交易日（首日仅作涨跌基准）
+        all_dates = [
+            r[0] for r in session.query(MarginDetail.trade_date)
+            .distinct().order_by(MarginDetail.trade_date.desc())
+            .limit(days + 1).all()
+        ]
+        if not all_dates:
+            raise HTTPException(status_code=404, detail="margin_detail 无数据")
+        window_dates = list(reversed(all_dates))
+        # margin_detail.trade_date 为 YYYYMMDD 字符串，输出统一格式化为 YYYY-MM-DD
+        raw_keys_all = [d if isinstance(d, str) else d.strftime("%Y%m%d") for d in window_dates]
+        _fmt_date = lambda k: f"{k[:4]}-{k[4:6]}-{k[6:8]}"
+        date_keys = [_fmt_date(k) for k in raw_keys_all[1:]]  # 展示窗口丢掉基准日
+
+        rows = (
+            session.query(MarginDetail.code, MarginDetail.trade_date, MarginDetail.rzye)
+            .filter(MarginDetail.code.in_(codes), MarginDetail.trade_date.in_(window_dates))
+            .all()
+        )
+
+    # 裸代码 → 名称（Tushare stock_basic，进程内缓存）
+    bare_names = {k.split(".")[0]: v for k, v in _stock_basic_name_map().items()}
+
+    # code → 日期 → 余额（元）
+    raw: Dict[str, Dict[str, float]] = {}
+    for code, td, rzye in rows:
+        if rzye is None:
+            continue
+        key = td if isinstance(td, str) else td.strftime("%Y%m%d")
+        raw.setdefault(str(code).strip(), {})[key] = float(rzye)
+
+    items: List[IndustryMarginStockItem] = []
+    for code in set(codes) | set(raw.keys()):
+        series = raw.get(code, {})
+        values = {
+            _fmt_date(k): (round(series[k] / 1e8, 2) if series.get(k) is not None else None)
+            for k in raw_keys_all[1:]
+        }
+        chg: Dict[str, Optional[float]] = {}
+        prev: Optional[float] = None
+        for k in raw_keys_all:
+            cur = series.get(k)
+            chg[_fmt_date(k)] = (
+                round((cur / prev - 1) * 100, 2)
+                if cur is not None and prev is not None and prev > 0
+                else None
+            )
+            if cur is not None:
+                prev = cur
+        items.append(IndustryMarginStockItem(
+            code=code,
+            name=bare_names.get(code),
+            values=values,
+            changes={k: chg[k] for k in date_keys},
+        ))
+
+    items.sort(
+        key=lambda it: (
+            -(it.values.get(date_keys[-1]) or 0),
+            it.code,
+        ),
+    )
+    return PublicFundIndustryStocksResponse(industry=industry, dates=date_keys, items=items)
 
 
 # ── 基金净值总览（fund_nav，区间涨跌幅） ──────────────────────────
