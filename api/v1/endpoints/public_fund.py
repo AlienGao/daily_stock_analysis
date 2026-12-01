@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import logging
+import re
 import threading
 import time
 from datetime import date, datetime, timedelta
@@ -11,7 +12,7 @@ from typing import Dict, List, Optional
 
 from fastapi import APIRouter, HTTPException, Query
 from pydantic import BaseModel
-from sqlalchemy import bindparam, case, func
+from sqlalchemy import bindparam, case, func, or_
 
 from src.data.stock_index_loader import get_index_stock_name
 from src.storage import (
@@ -100,6 +101,7 @@ class PublicFundPortfolioTopResponse(BaseModel):
     page_size: int = 100
     sort_by: Optional[str] = None  # 当前排序字段
     sort_order: str = "desc"
+    keyword: Optional[str] = None  # 模糊搜索关键词（匹配代码/名称/行业）
     items: List[PublicFundPortfolioTopItem]
 
 
@@ -169,6 +171,7 @@ def get_portfolio_top(
     period: Optional[str] = Query(None, description="报告期 YYYY-MM-DD / YYYYMMDD，默认取最新"),
     sort_by: Optional[str] = Query(None, description="排序字段: total_mkv/mkv_change_pct/fund_count/fund_count_change，默认 total_mkv"),
     sort_order: str = Query("desc", pattern="^(asc|desc)$", description="排序方向"),
+    keyword: Optional[str] = Query(None, max_length=40, description="模糊搜索：代码/名称/行业（不区分大小写，包含匹配）"),
 ):
     """全量个股持仓（服务端分页 + 服务端排序，含环比）。"""
     db = DatabaseManager()
@@ -322,6 +325,18 @@ def get_portfolio_top(
             return float("-inf") if reverse else float("inf")
         return v
 
+    # 关键词模糊过滤（代码/名称/行业，不区分大小写）
+    kw = (keyword or "").strip().lower()
+    matched_symbols = len(records)
+    if kw:
+        records = [
+            r for r in records
+            if kw in r["symbol"].lower()
+            or kw in (r["name"] or "").lower()
+            or kw in (r["industry"] or "").lower()
+        ]
+        matched_symbols = len(records)
+
     records.sort(key=lambda r: _skey(r[sort_key]), reverse=reverse)
 
     items: List[PublicFundPortfolioTopItem] = []
@@ -338,11 +353,13 @@ def get_portfolio_top(
         prev_report_date=prev_date_str,
         margin_date=margin_date,
         total_rows=total_rows,
-        total_symbols=total_symbols,
+        # 搜索时以匹配数作为分页 total，避免翻页总页数与实际不符
+        total_symbols=matched_symbols if kw else total_symbols,
         page=page,
         page_size=page_size,
         sort_by=sort_key,
         sort_order=sort_order,
+        keyword=kw or None,
         items=items,
     )
 
@@ -687,6 +704,221 @@ class PublicFundIndustryMarginResponse(BaseModel):
 
 _MARGIN_CACHE: dict = {}
 _MARGIN_CACHE_TTL = 600  # 秒
+
+# ── ETF 两融余额网格（margin_detail 中 ETF 部分，按品种分组） ──────
+
+_ETF_CODE_PREFIXES = ("51", "56", "58", "15")  # 沪 51/56/58 + 深 15
+
+_ETF_GROUP_PATTERNS: list[tuple[str, "re.Pattern[str]"]] = [
+    ("债券", re.compile(r"债|存单|短融")),
+    ("货币", re.compile(r"货币|现金|货ETF")),
+    ("商品", re.compile(r"黄金(?!产业|股票)|白银|豆粕|原油|能源化工|饲料|生猪|期货")),
+    ("跨境", re.compile(r"纳斯达克|标普|纳指|道琼斯|美国|日经|德国|法国|沙特|亚太|东南亚|港股|香港|恒生|中概|H股|沪港深|全球|海外|新兴市场|中东|亚洲")),
+    ("宽基", re.compile(r"沪深300|中证500|中证800|中证1000|中证2000|中证A500|中证A50|中证A100|中证100|上证50|上证180|上证指数|科创板50|科创50|科创100|科创综指|创业板|深证100|深证成指|北证50|双创|基本面50|中证全指指数")),
+]
+_ETF_GROUPS = ["宽基", "行业主题", "跨境", "商品", "债券", "货币"]
+
+# 指数标签提取（按序首个命中；用于「按指数合并」聚合同一标的的多家公司产品）
+# 顺序敏感：长/特异指数在前（创业板50 先于创业板、中证1000 先于中证100）
+_ETF_INDEX_PATTERNS: list[tuple[str, "re.Pattern[str]"]] = [
+    # 跨境
+    ("恒生科技", re.compile(r"恒生科技")),
+    ("恒生互联网", re.compile(r"恒生互联网")),
+    ("恒生医疗", re.compile(r"恒生医疗")),
+    ("恒生红利", re.compile(r"恒生红利")),
+    ("恒生", re.compile(r"恒生|恒指")),
+    ("纳斯达克100", re.compile(r"纳斯达克|纳指")),
+    ("标普消费", re.compile(r"标普消费")),
+    ("标普500", re.compile(r"标普")),
+    ("中概互联", re.compile(r"中概|中国互联网")),
+    ("H股", re.compile(r"H股|国企指数")),
+    ("沪港深", re.compile(r"沪港深")),
+    ("日经225", re.compile(r"日经")),
+    ("德国DAX", re.compile(r"德国")),
+    ("法国CAC40", re.compile(r"法国")),
+    ("沙特", re.compile(r"沙特")),
+    ("亚太精选", re.compile(r"亚太")),
+    # 商品
+    ("黄金产业", re.compile(r"黄金产业|黄金股票")),
+    ("黄金", re.compile(r"黄金")),
+    ("白银", re.compile(r"白银")),
+    ("豆粕", re.compile(r"豆粕")),
+    ("原油", re.compile(r"原油")),
+    ("能源化工", re.compile(r"能源化工")),
+    ("饲料", re.compile(r"饲料")),
+    ("生猪", re.compile(r"生猪")),
+    # 债券
+    ("短融", re.compile(r"短融")),
+    ("可转债", re.compile(r"可转债|转债")),
+    ("政金债", re.compile(r"政金债|政策性金融债")),
+    ("30年国债", re.compile(r"30年国债|三十年国债")),
+    ("国债", re.compile(r"国债")),
+    # 宽基
+    ("沪深300", re.compile(r"沪深300")),
+    ("中证2000", re.compile(r"中证2000")),
+    ("中证1000", re.compile(r"中证1000")),
+    ("中证800", re.compile(r"中证800")),
+    ("中证500", re.compile(r"中证500")),
+    ("中证A500", re.compile(r"中证A500")),
+    ("中证A50", re.compile(r"中证A50")),
+    ("中证A100", re.compile(r"中证A100")),
+    ("中证100", re.compile(r"中证100")),
+    ("上证50", re.compile(r"上证50")),
+    ("上证180", re.compile(r"上证180")),
+    ("科创50", re.compile(r"科创板50|科创50")),
+    ("科创100", re.compile(r"科创板100|科创100")),
+    ("科创综指", re.compile(r"科创综指")),
+    ("创业板50", re.compile(r"创业板50")),
+    ("创业板", re.compile(r"创业板")),
+    ("深证100", re.compile(r"深证100")),
+    ("北证50", re.compile(r"北证50")),
+    ("双创", re.compile(r"双创|科创创业")),
+    ("基本面50", re.compile(r"基本面50")),
+    # 行业主题（常见大品种）
+    ("证券", re.compile(r"证券公司|证券")),
+    ("银行", re.compile(r"银行")),
+    ("半导体", re.compile(r"半导体")),
+    ("芯片", re.compile(r"芯片")),
+    ("医疗", re.compile(r"医疗")),
+    ("医药", re.compile(r"医药")),
+    ("生物科技", re.compile(r"生物科技|生物医药")),
+    ("创新药", re.compile(r"创新药")),
+    ("军工", re.compile(r"军工")),
+    ("光伏", re.compile(r"光伏")),
+    ("新能源车", re.compile(r"新能源车|新能源汽车|智能汽车|电动车")),
+    ("新能源", re.compile(r"新能源")),
+    ("白酒", re.compile(r"白酒")),
+    ("酒", re.compile(r"酒")),
+    ("消费", re.compile(r"消费")),
+    ("计算机", re.compile(r"计算机")),
+    ("人工智能", re.compile(r"人工智能|AI")),
+    ("机器人", re.compile(r"机器人")),
+    ("云计算", re.compile(r"云计算|大数据")),
+    ("游戏", re.compile(r"游戏|动漫")),
+    ("传媒", re.compile(r"传媒")),
+    ("通信", re.compile(r"通信")),
+    ("5G", re.compile(r"5G")),
+    ("钢铁", re.compile(r"钢铁")),
+    ("煤炭", re.compile(r"煤炭")),
+    ("基建", re.compile(r"基建")),
+    ("房地产", re.compile(r"房地产|地产")),
+    ("电池", re.compile(r"电池")),
+    ("化工", re.compile(r"化工")),
+    ("保险", re.compile(r"保险")),
+    ("家电", re.compile(r"家电")),
+    ("电力", re.compile(r"电力|公用事业")),
+    ("养殖", re.compile(r"养殖|畜牧")),
+    ("有色金属(行业)", re.compile(r"有色")),
+]
+
+
+def _etf_index_label(name: Optional[str]) -> Optional[str]:
+    """从基金名称提取跟踪指数标签（首个命中），未命中返回 None。"""
+    if not name:
+        return None
+    for label, pat in _ETF_INDEX_PATTERNS:
+        if pat.search(name):
+            return label
+    return None
+
+
+def _merge_etf_by_index(items: List[PublicFundEtfMarginItem]) -> List[PublicFundEtfMarginItem]:
+    """同一跟踪指数的多家公司 ETF 合并为一行：余额逐日加总，涨跌由加总值重算。
+
+    分组键 = (品种分组, 指数标签)；未命中指数规则的 ETF 保持单只展示。
+    合并行的 code 取指数标签（跨组同名时追加组名保证唯一）。
+    """
+    agg: dict[tuple[str, str], dict] = {}
+    for it in items:
+        label = _etf_index_label(it.name) or it.name or it.code
+        key = (it.group, label)
+        bucket = agg.setdefault(key, {
+            "group": it.group, "label": label, "count": 0,
+            "values": {}, "dates": list(it.values.keys()),
+        })
+        bucket["count"] += 1
+        for d, v in it.values.items():
+            if v is not None:
+                bucket["values"][d] = bucket["values"].get(d, 0.0) + v
+
+    merged: List[PublicFundEtfMarginItem] = []
+    used_codes: set[str] = set()
+    for (group, label), b in agg.items():
+        code = label
+        if code in used_codes:  # 跨组同名指数（如行业/商品都含某标签）时保证唯一
+            code = f"{label}（{group}）"
+        used_codes.add(code)
+        values: Dict[str, Optional[float]] = {}
+        changes: Dict[str, Optional[float]] = {}
+        prev: Optional[float] = None
+        for d in b["dates"]:
+            v = b["values"].get(d)
+            values[d] = round(v, 2) if v is not None else None
+            changes[d] = (
+                round((v / prev - 1) * 100, 2)
+                if v is not None and prev is not None and prev > 0
+                else None
+            )
+            if v is not None:
+                prev = v
+        merged.append(PublicFundEtfMarginItem(
+            code=code,
+            name=label,
+            group=group,
+            etf_count=b["count"],
+            values=values,
+            changes=changes,
+        ))
+    return merged
+
+_ETF_NAMES_CACHE: dict = {"ts": 0.0, "names": {}}  # 基金名称缓存（24h）
+_ETF_NAMES_CACHE_TTL = 86400
+
+
+def _classify_etf(name: Optional[str]) -> str:
+    if name:
+        for group, pat in _ETF_GROUP_PATTERNS:
+            if pat.search(name):
+                return group
+    return "行业主题"
+
+
+def _etf_names() -> dict[str, str]:
+    """ETF 代码（6 位）→ 基金名称，来自 Tushare fund_basic（进程内缓存 24h）。"""
+    if time.time() - _ETF_NAMES_CACHE["ts"] < _ETF_NAMES_CACHE_TTL and _ETF_NAMES_CACHE["names"]:
+        return _ETF_NAMES_CACHE["names"]
+    try:
+        from data_provider.tushare_fetcher import TushareFetcher
+        api = TushareFetcher.get_instance()._api
+        df = api.fund_basic(market="E", fields="ts_code,name")
+        names = {
+            str(ts).split(".")[0].strip(): str(nm).strip()
+            for ts, nm in zip(df["ts_code"], df["name"])
+            if ts and nm
+        }
+        if names:
+            _ETF_NAMES_CACHE["ts"] = time.time()
+            _ETF_NAMES_CACHE["names"] = names
+        return names
+    except Exception as exc:
+        logger.warning("获取 ETF 名称失败（fund_basic）: %s", exc)
+        return _ETF_NAMES_CACHE["names"]
+
+
+class PublicFundEtfMarginItem(BaseModel):
+    code: str
+    name: Optional[str] = None
+    group: str
+    etf_count: int = 1  # 合并展示时为该指数下产品数，单只视图恒为 1
+    values: Dict[str, Optional[float]]  # 日期 → 融资余额（亿元）
+    changes: Dict[str, Optional[float]]  # 日期 → 较上一交易日涨跌（%），None=无上期
+
+
+class PublicFundEtfMarginResponse(BaseModel):
+    latest_date: str
+    dates: List[str]  # 展示窗口交易日（升序）
+    groups: List[str]
+    items: List[PublicFundEtfMarginItem]  # 按最新余额降序
 
 # ── 行业两融自动补数（交易日打开时若数据滞后则增量回填） ──────────
 _MARGIN_BACKFILL_LOCK = threading.Lock()
@@ -1111,6 +1343,99 @@ def get_industry_margin_stocks(
     return PublicFundIndustryStocksResponse(industry=industry, dates=date_keys, items=items)
 
 
+@router.get("/etf-margin", response_model=PublicFundEtfMarginResponse)
+def get_etf_margin(
+    days: int = Query(30, ge=2, le=90, description="展示交易日窗口长度"),
+    merged: bool = Query(False, description="按跟踪指数合并（不同基金公司同一指数的产品余额逐日加总）"),
+):
+    """ETF 两融余额网格：margin_detail 中全部 ETF（沪 51/56/58、深 15），按品种分组。
+
+    交易所两融披露天然包含 ETF，数据随 margin_detail 盘后任务/自动补数同步更新。
+    首列涨跌基于窗口前一交易日（取 days+1 个交易日切窗口，与行业网格口径一致）。
+    """
+    db = DatabaseManager()
+    with db.get_session() as session:
+        # 交易日打开时顺手检查新鲜度（10 分钟节流，滞后自动补数；异常不影响返回）
+        try:
+            latest_db = session.query(func.max(MarginDetail.trade_date)).scalar()
+            if latest_db:
+                _maybe_auto_backfill_margin_detail(str(latest_db))
+                latest_db = session.query(func.max(MarginDetail.trade_date)).scalar()
+        except Exception as exc:
+            logger.warning("ETF 两融新鲜度检查失败（跳过补数）: %s", exc)
+            latest_db = session.query(func.max(MarginDetail.trade_date)).scalar()
+
+        all_dates = [
+            r[0] for r in session.query(MarginDetail.trade_date)
+            .filter(MarginDetail.trade_date.isnot(None))
+            .distinct().order_by(MarginDetail.trade_date.desc())
+            .limit(days + 1).all()
+        ]
+        if not all_dates:
+            raise HTTPException(status_code=404, detail="margin_detail 无数据")
+
+        window = all_dates[: days + 1]  # 含基准日，用于首列涨跌
+        rows = (
+            session.query(MarginDetail.code, MarginDetail.trade_date, MarginDetail.rzye)
+            .filter(
+                MarginDetail.trade_date.in_(window),
+                or_(*[MarginDetail.code.like(f"{p}%") for p in _ETF_CODE_PREFIXES]),
+                MarginDetail.rzye.isnot(None),
+            )
+            .all()
+        )
+
+    names = _etf_names()
+    series: dict[str, dict[str, float]] = {}
+    for code, td, rzye in rows:
+        if rzye is None:
+            continue
+        key = str(td)
+        series.setdefault(str(code).strip(), {})[key] = float(rzye)
+
+    def _fmt_date(k: str) -> str:
+        return f"{k[:4]}-{k[4:6]}-{k[6:]}" if len(k) == 8 else k
+
+    # window 降序取回；升序后 [0] 为基准日（只用于首列涨跌），其余进展示窗口
+    asc = list(reversed(window))
+    display_dates = [_fmt_date(k) for k in asc[1:]]
+    items: List[PublicFundEtfMarginItem] = []
+    for code, ser in series.items():
+        values: Dict[str, Optional[float]] = {}
+        changes: Dict[str, Optional[float]] = {}
+        prev: Optional[float] = None
+        for k in asc:
+            cur = ser.get(k)
+            if k != asc[0]:  # 基准日只用于首列涨跌，不进展示窗口
+                d = _fmt_date(k)
+                values[d] = round(cur / 1e8, 2) if cur is not None else None
+                changes[d] = (
+                    round((cur / prev - 1) * 100, 2)
+                    if cur is not None and prev is not None and prev > 0
+                    else None
+                )
+            if cur is not None:
+                prev = cur
+        items.append(PublicFundEtfMarginItem(
+            code=code,
+            name=names.get(code),
+            group=_classify_etf(names.get(code)),
+            values=values,
+            changes=changes,
+        ))
+
+    if merged:
+        items = _merge_etf_by_index(items)
+
+    items.sort(key=lambda it: (-(it.values.get(display_dates[-1]) or 0), it.code))
+    return PublicFundEtfMarginResponse(
+        latest_date=_fmt_date(all_dates[0]),
+        dates=display_dates,
+        groups=_ETF_GROUPS,
+        items=items,
+    )
+
+
 # ── 基金净值总览（fund_nav，区间涨跌幅） ──────────────────────────
 
 _NAV_CACHE: dict = {}  # key: 最新净值日期 str → (时间戳, records 列表)
@@ -1159,6 +1484,7 @@ class PublicFundNavResponse(BaseModel):
     page_size: int = 50
     sort_by: str = "chg_ytd"
     sort_order: str = "desc"
+    keyword: Optional[str] = None  # 模糊搜索关键词（匹配基金代码/名称）
     items: List[PublicFundNavItem]
 
 
@@ -1463,6 +1789,7 @@ def get_nav_overview(
     page_size: int = Query(50, ge=1, le=200, description="每页条数"),
     sort_by: Optional[str] = Query(None, description=f"排序字段: {sorted(_NAV_SORT_FIELDS)}，默认 chg_ytd"),
     sort_order: str = Query("desc", pattern="^(asc|desc)$", description="排序方向"),
+    keyword: Optional[str] = Query(None, max_length=40, description="模糊搜索：基金代码/名称（不区分大小写，包含匹配）"),
 ):
     """全量基金净值总览（服务端分页 + 服务端排序，含近 1 月/3 月/6 月/1 年/3 年/今年来涨跌幅）。"""
     db = DatabaseManager()
@@ -1494,6 +1821,15 @@ def get_nav_overview(
             return float("-inf") if reverse else float("inf")
         return v
 
+    # 关键词模糊过滤（基金代码/名称，不区分大小写）
+    kw = (keyword or "").strip().lower()
+    if kw:
+        records = [
+            r for r in records
+            if kw in (r.get("ts_code") or "").lower()
+            or kw in (r.get("name") or "").lower()
+        ]
+
     records.sort(key=lambda r: _skey(r.get(sort_key)), reverse=reverse)
 
     page_records = records[(page - 1) * page_size: page * page_size]
@@ -1508,5 +1844,6 @@ def get_nav_overview(
         page_size=page_size,
         sort_by=sort_key,
         sort_order=sort_order,
+        keyword=kw or None,
         items=items,
     )

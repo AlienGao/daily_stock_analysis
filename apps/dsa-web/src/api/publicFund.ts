@@ -38,12 +38,14 @@ export async function fetchPortfolioTop(
   pageSize = 50,
   sortBy?: string | null,
   sortOrder: 'asc' | 'desc' = 'desc',
+  keyword?: string | null,
 ): Promise<PublicFundPortfolioTopResponse> {
   const resp = await apiClient.get<PublicFundPortfolioTopResponse>('/api/v1/public-fund/portfolio-top', {
     params: {
       page,
       page_size: pageSize,
       ...(sortBy ? { sort_by: sortBy, sort_order: sortOrder } : {}),
+      ...(keyword ? { keyword } : {}),
     },
   });
   return resp.data;
@@ -137,6 +139,29 @@ export async function fetchIndustryMarginStocks(
   return resp.data;
 }
 
+export type PublicFundEtfMarginItem = {
+  code: string;
+  name?: string | null;
+  group: string;
+  etf_count: number; // 合并展示时为该指数下产品数，单只视图恒为 1
+  values: Record<string, number | null>; // 日期 → 融资余额（亿元）
+  changes: Record<string, number | null>; // 日期 → 较上一交易日涨跌 %
+};
+
+export type PublicFundEtfMarginResponse = {
+  latest_date: string;
+  dates: string[]; // 展示窗口交易日（升序）
+  groups: string[];
+  items: PublicFundEtfMarginItem[]; // 按最新余额降序
+};
+
+export async function fetchEtfMargin(days = 30, merged = false): Promise<PublicFundEtfMarginResponse> {
+  const resp = await apiClient.get<PublicFundEtfMarginResponse>('/api/v1/public-fund/etf-margin', {
+    params: { days, merged },
+  });
+  return resp.data;
+}
+
 export type PublicFundIndustryTrendPoint = {
   report_date: string;
   share_pct: number; // 行业仓位占比 %
@@ -186,6 +211,7 @@ export type PublicFundNavResponse = {
   page_size: number;
   sort_by: string;
   sort_order: string;
+  keyword?: string | null;
   items: PublicFundNavItem[];
 };
 
@@ -194,12 +220,14 @@ export async function fetchNavOverview(
   pageSize = 50,
   sortBy?: string | null,
   sortOrder: 'asc' | 'desc' = 'desc',
+  keyword?: string | null,
 ): Promise<PublicFundNavResponse> {
   const resp = await apiClient.get<PublicFundNavResponse>('/api/v1/public-fund/nav-overview', {
     params: {
       page,
       page_size: pageSize,
       ...(sortBy ? { sort_by: sortBy, sort_order: sortOrder } : {}),
+      ...(keyword ? { keyword } : {}),
     },
   });
   return resp.data;

@@ -1,11 +1,12 @@
 import type React from 'react';
-import { useCallback, useEffect, useRef, useState } from 'react';
-import { Segmented, Table } from 'antd';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { Input, Segmented, Table } from 'antd';
 import type { ColumnsType } from 'antd/es/table';
 import { Line, LineChart, ResponsiveContainer, Tooltip, XAxis, YAxis } from 'recharts';
-import { Landmark, Loader2, RefreshCw } from 'lucide-react';
+import { Landmark, Loader2, RefreshCw, Search } from 'lucide-react';
 import { AppPage, Button, EmptyState } from '../components/common';
 import {
+  fetchEtfMargin,
   fetchFundPortfolioDetail,
   fetchIndustryMargin,
   fetchIndustryMarginStocks,
@@ -18,6 +19,8 @@ import {
   type PublicFundIndustryResponse,
   type PublicFundIndustryStocksMarginResponse,
   type PublicFundIndustryTrendPoint,
+  type PublicFundEtfMarginItem,
+  type PublicFundEtfMarginResponse,
   type PublicFundNavItem,
   type PublicFundNavResponse,
   type PublicFundPortfolioDetailResponse,
@@ -414,7 +417,7 @@ const navColumns: ColumnsType<PublicFundNavItem> = [
     title: '基金类型',
     dataIndex: 'fund_type',
     key: 'fund_type',
-    width: 110,
+    width: 85,
     render: (t: string | null | undefined) =>
       t ? <span className="text-sm text-secondary-text">{t}</span> : <span className="text-xs text-tertiary-text">--</span>,
   },
@@ -423,7 +426,6 @@ const navColumns: ColumnsType<PublicFundNavItem> = [
     dataIndex: 'unit_nav',
     key: 'unit_nav',
     width: 95,
-    align: 'right',
     render: (v: number | null | undefined) => (
       <span className="font-mono text-sm">{fmtNav(v)}</span>
     ),
@@ -494,7 +496,7 @@ const navColumns: ColumnsType<PublicFundNavItem> = [
   },
 ];
 
-type ViewKey = 'funds' | 'stocks' | 'industry' | 'margin';
+type ViewKey = 'funds' | 'stocks' | 'industry' | 'margin' | 'etf';
 
 // ── 基金展开：最近 4 个报告期重仓股变化 ──────────────────────
 
@@ -954,12 +956,145 @@ const IndustryMarginGrid: React.FC<{ data: PublicFundIndustryMarginResponse }> =
   );
 };
 
+// ── ETF 两融余额网格（按品种分组，红涨绿跌背景） ──────────────────
+const EtfMarginGrid: React.FC<{
+  data: PublicFundEtfMarginResponse;
+  keyword: string;
+  merged: boolean;
+  onToggleMerged: (m: boolean) => void;
+}> = ({ data, keyword, merged, onToggleMerged }) => {
+  const wrapRef = useRef<HTMLDivElement>(null);
+  const [group, setGroup] = useState<string>('全部');
+
+  // 默认水平滚动到最新日期（最右列）
+  useEffect(() => {
+    const raf = requestAnimationFrame(() => {
+      const el = wrapRef.current?.querySelector<HTMLElement>('.ant-table-body');
+      if (el) el.scrollLeft = el.scrollWidth;
+    });
+    return () => cancelAnimationFrame(raf);
+  }, [data, group, keyword]);
+
+  const lastDate = data.dates[data.dates.length - 1];
+  const kw = keyword.toLowerCase();
+  const rows = data.items.filter((it) => {
+    if (group !== '全部' && it.group !== group) return false;
+    if (kw && !it.code.toLowerCase().includes(kw) && !(it.name ?? '').toLowerCase().includes(kw)) return false;
+    return true;
+  });
+
+  const groupCounts = useMemo(() => {
+    const kw2 = keyword.toLowerCase();
+    const cnt: Record<string, number> = { 全部: 0 };
+    for (const it of data.items) {
+      if (kw2 && !it.code.toLowerCase().includes(kw2) && !(it.name ?? '').toLowerCase().includes(kw2)) continue;
+      cnt['全部'] = (cnt['全部'] ?? 0) + 1;
+      cnt[it.group] = (cnt[it.group] ?? 0) + 1;
+    }
+    return cnt;
+  }, [data, keyword]);
+
+  const columns: ColumnsType<PublicFundEtfMarginItem> = [
+    {
+      title: '代码',
+      dataIndex: 'code',
+      key: 'code',
+      fixed: 'left',
+      width: 92,
+      sorter: (a, b) => a.code.localeCompare(b.code),
+      render: (c: string) => <span className="font-mono text-sm text-foreground">{c}</span>,
+    },
+    {
+      title: '名称',
+      dataIndex: 'name',
+      key: 'name',
+      fixed: 'left',
+      width: 170,
+      sorter: (a, b) => (a.values[lastDate] ?? 0) - (b.values[lastDate] ?? 0),
+      render: (n: string | null | undefined, row) => (
+        <div className="flex flex-col leading-tight">
+          <span className="text-sm text-foreground">
+            {n ?? '--'}
+            {merged && row.etf_count > 1 ? (
+              <span className="ml-1 text-xs text-secondary-text">({row.etf_count}只)</span>
+            ) : null}
+          </span>
+          <span className="font-mono text-xs text-secondary-text">
+            {row.values[lastDate] != null ? `${row.values[lastDate].toLocaleString('zh-CN')} 亿` : '--'}
+            {' · '}{row.group}
+          </span>
+        </div>
+      ),
+    },
+    ...data.dates.map((date) => ({
+      title: <span className="font-mono">{date.slice(5)}</span>,
+      key: date,
+      width: 84,
+      align: 'right' as const,
+      onCell: (row: PublicFundEtfMarginItem) => ({
+        style: { backgroundColor: marginCellBg(row.changes[date], 6) },
+      }),
+      render: (_: unknown, row: PublicFundEtfMarginItem) => {
+        const v = row.values[date];
+        const chg = row.changes[date];
+        return (
+          <span
+            className="font-mono text-xs text-foreground"
+            title={chg != null ? `${chg > 0 ? '+' : ''}${chg.toFixed(2)}%` : ''}
+          >
+            {v != null ? v.toFixed(1) : '--'}
+          </span>
+        );
+      },
+    })),
+  ];
+
+  return (
+    <div ref={wrapRef} className="space-y-2">
+      <div className="flex flex-wrap items-center gap-2">
+        <Segmented<string>
+          value={group}
+          onChange={(v) => setGroup(v)}
+          options={[{ label: `全部 (${groupCounts['全部'] ?? 0})`, value: '全部' },
+            ...data.groups.map((g) => ({ label: `${g} (${groupCounts[g] ?? 0})`, value: g }))]}
+        />
+        <Segmented<boolean>
+          value={merged}
+          onChange={(v) => onToggleMerged(v)}
+          options={[
+            { label: '单只', value: false },
+            { label: '按指数合并', value: true },
+          ]}
+        />
+        <span className="text-xs text-secondary-text">
+          ETF 融资余额网格（亿元）· <span className="text-red-400">红</span> = 较上一交易日上涨，
+          <span className="text-green-400">绿</span> = 下降，颜色深浅代表幅度 ·
+          两融数据 T+1 公布，最新交易日 <span className="font-mono">{data.latest_date}</span>，
+          悬停单元格可看精确涨跌
+        </span>
+      </div>
+      <Table<PublicFundEtfMarginItem>
+        rowKey="code"
+        columns={columns}
+        dataSource={rows}
+        size="small"
+        sticky
+        pagination={false}
+        scroll={{ x: 270 + data.dates.length * 84, y: 'calc(100vh - 360px)' }}
+      />
+    </div>
+  );
+};
+
 const PublicFundPage: React.FC = () => {
   const [view, setView] = useState<ViewKey>('funds');
   const [data, setData] = useState<PublicFundPortfolioTopResponse | null>(null);
   const [industryData, setIndustryData] = useState<PublicFundIndustryResponse | null>(null);
   const [navData, setNavData] = useState<PublicFundNavResponse | null>(null);
   const [marginData, setMarginData] = useState<PublicFundIndustryMarginResponse | null>(null);
+  const [etfData, setEtfData] = useState<PublicFundEtfMarginResponse | null>(null);
+  const [etfLoading, setEtfLoading] = useState(false);
+  const [etfMerged, setEtfMerged] = useState(false);
   const [isLoading, setIsLoading] = useState(true);
   const [navLoading, setNavLoading] = useState(false);
   const [marginLoading, setMarginLoading] = useState(false);
@@ -973,13 +1108,26 @@ const PublicFundPage: React.FC = () => {
   const [navPageSize, setNavPageSize] = useState(50);
   const [navSortBy, setNavSortBy] = useState<string | null>('chg_ytd');
   const [navSortOrder, setNavSortOrder] = useState<'asc' | 'desc'>('desc');
+  // 模糊搜索（所有视图共用一个输入框）：searchText 即时回显，keyword 防抖后生效
+  // 个股全量/基金全量走服务端过滤；行业仓位/行业两融数据全量在内存，前端过滤
+  const [searchText, setSearchText] = useState('');
+  const [keyword, setKeyword] = useState('');
+
+  useEffect(() => {
+    const timer = setTimeout(() => {
+      setKeyword(searchText.trim());
+      setPage(1);
+      setNavPage(1);
+    }, 400);
+    return () => clearTimeout(timer);
+  }, [searchText]);
 
   const load = useCallback(async () => {
     setIsLoading(true);
     setError(null);
     try {
       const [topResp, indResp] = await Promise.all([
-        fetchPortfolioTop(page, pageSize, sortBy, sortOrder),
+        fetchPortfolioTop(page, pageSize, sortBy, sortOrder, keyword || null),
         view === 'stocks' && industryData ? Promise.resolve(industryData) : fetchPortfolioIndustry(0).catch(() => null),
       ]);
       setData(topResp);
@@ -991,7 +1139,7 @@ const PublicFundPage: React.FC = () => {
     }
     // industryData 仅用于判断是否已加载，避免翻页时重复请求
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [page, pageSize, sortBy, sortOrder]);
+  }, [page, pageSize, sortBy, sortOrder, keyword]);
 
   useEffect(() => {
     void load();
@@ -1000,7 +1148,7 @@ const PublicFundPage: React.FC = () => {
   const loadFunds = useCallback(async () => {
     setNavLoading(true);
     try {
-      const resp = await fetchNavOverview(navPage, navPageSize, navSortBy, navSortOrder);
+      const resp = await fetchNavOverview(navPage, navPageSize, navSortBy, navSortOrder, keyword || null);
       setNavData(resp);
       setError(null);
     } catch (err) {
@@ -1008,7 +1156,7 @@ const PublicFundPage: React.FC = () => {
     } finally {
       setNavLoading(false);
     }
-  }, [navPage, navPageSize, navSortBy, navSortOrder]);
+  }, [navPage, navPageSize, navSortBy, navSortOrder, keyword]);
 
   // 仅在切到基金全量视图或其分页/排序变化时请求
   useEffect(() => {
@@ -1034,11 +1182,67 @@ const PublicFundPage: React.FC = () => {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [view, loadMargin]);
 
+  const loadEtfMargin = useCallback(async (merged = false) => {
+    setEtfLoading(true);
+    try {
+      const resp = await fetchEtfMargin(30, merged);
+      setEtfData(resp);
+      setError(null);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : '加载失败');
+    } finally {
+      setEtfLoading(false);
+    }
+  }, []);
+
+  // 仅在切到 ETF 两融视图时请求（结果缓存，切换回不再重复拉）
+  useEffect(() => {
+    if (view === 'etf' && !etfData) void loadEtfMargin(etfMerged);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [view, loadEtfMargin]);
+
+  // 合并方式切换时重新取数
+  const toggleEtfMerged = useCallback((m: boolean) => {
+    setEtfMerged(m);
+    void loadEtfMargin(m);
+  }, [loadEtfMargin]);
+
   const activeReportDate = view === 'funds'
     ? navData?.nav_date
-    : view === 'margin'
+    : view === 'margin' || view === 'etf'
       ? null
       : view === 'industry' ? industryData?.report_date : data?.report_date;
+
+  // 行业仓位：前端模糊过滤行业名称（数据全量在内存，无需请求）
+  const filteredIndustryData = useMemo(() => {
+    const kw = keyword.toLowerCase();
+    if (!kw || !industryData) return industryData;
+    return {
+      ...industryData,
+      industries: industryData.industries.filter((i) => i.industry.toLowerCase().includes(kw)),
+    };
+  }, [industryData, keyword]);
+
+  // 行业两融：前端模糊过滤行业名称
+  const filteredMarginData = useMemo(() => {
+    const kw = keyword.toLowerCase();
+    if (!kw || !marginData) return marginData;
+    const inds = marginData.industries.filter((i) => i.toLowerCase().includes(kw));
+    return {
+      ...marginData,
+      industries: inds,
+      values: Object.fromEntries(inds.map((i) => [i, marginData.values[i]])),
+      changes: Object.fromEntries(inds.map((i) => [i, marginData.changes[i]])),
+    };
+  }, [marginData, keyword]);
+
+  const searchPlaceholder = view === 'funds'
+    ? '搜索基金代码/名称'
+    : view === 'stocks'
+      ? '搜索代码/名称/行业'
+      : view === 'etf'
+        ? '搜索ETF代码/名称'
+        : '搜索行业';
 
   return (
     <AppPage className="max-w-none px-2 md:px-3">
@@ -1058,11 +1262,21 @@ const PublicFundPage: React.FC = () => {
               options={[
                 { label: '基金全量', value: 'funds' },
                 { label: '个股全量', value: 'stocks' },
-                { label: '行业仓位', value: 'industry' },
                 { label: '行业两融', value: 'margin' },
+                { label: 'ETF两融', value: 'etf' },
+                { label: '行业仓位', value: 'industry' },
               ]}
             />
-            <Button variant="secondary" size="sm" disabled={isLoading} onClick={() => void load()}>
+            <div className="w-44 shrink-0">
+              <Input
+                allowClear
+                value={searchText}
+                onChange={(e) => setSearchText(e.target.value)}
+                placeholder={searchPlaceholder}
+                prefix={<Search className="h-3.5 w-3.5 shrink-0 text-tertiary-text" />}
+              />
+            </div>
+            <Button variant="secondary" size="sm" disabled={isLoading} onClick={() => void load()} className="shrink-0 whitespace-nowrap">
               <RefreshCw className={`mr-1.5 h-3.5 w-3.5 ${isLoading ? 'animate-spin' : ''}`} />
               刷新
             </Button>
@@ -1083,15 +1297,26 @@ const PublicFundPage: React.FC = () => {
               <Loader2 className="mr-2 h-4 w-4 animate-spin" />
               加载中…
             </div>
-          ) : !navData || navData.items.length === 0 ? (
+          ) : !navData ? (
             <EmptyState
               title="暂无基金净值数据"
               description="public_fund_nav 表为空，请先运行 scripts/backfill_public_fund_nav.py"
             />
+          ) : navData.items.length === 0 ? (
+            <EmptyState
+              title="无匹配基金"
+              description={`没有基金匹配关键词「${navData.keyword ?? ''}」，请更换关键词或清空搜索`}
+            />
           ) : (
             <>
               <div className="text-xs text-secondary-text">
-                共 {navData.total.toLocaleString('zh-CN')} 只基金 · 最新净值日期{' '}
+                {navData.keyword ? (
+                  <>关键词「<span className="font-medium text-foreground">{navData.keyword}</span>」匹配{' '}
+                  <span className="font-medium text-foreground">{navData.total.toLocaleString('zh-CN')}</span> 只基金</>
+                ) : (
+                  <>共 {navData.total.toLocaleString('zh-CN')} 只基金</>
+                )}
+                {' '}· 最新净值日期{' '}
                 <span className="font-mono">{navData.nav_date}</span> ·
                 区间涨跌幅按复权净值计算（口径异常自动退化用累计/单位净值） · 红涨绿跌
               </div>
@@ -1142,10 +1367,22 @@ const PublicFundPage: React.FC = () => {
               title="暂无行业仓位数据"
               description="行业聚合失败或 public_fund_portfolio 表为空"
             />
+          ) : filteredIndustryData.industries.length === 0 ? (
+            <EmptyState
+              title="无匹配行业"
+              description={`没有行业匹配关键词「${keyword}」，请更换关键词或清空搜索`}
+            />
           ) : (
             <>
               <div className="text-xs text-secondary-text">
-                公募持仓总市值 {fmtYi(industryData.total_mkv)} 亿元 · {industryData.industries.length} 个行业 ·
+                公募持仓总市值 {fmtYi(industryData.total_mkv)} 亿元 ·{' '}
+                {keyword ? (
+                  <>关键词「<span className="font-medium text-foreground">{keyword}</span>」匹配{' '}
+                  <span className="font-medium text-foreground">{filteredIndustryData.industries.length}</span> 个行业
+                  （共 {industryData.industries.length} 个）</>
+                ) : (
+                  <>{industryData.industries.length} 个行业</>
+                )} ·
                 行业分类：同花顺（已映射 {industryData.mapped_symbols.toLocaleString('zh-CN')} 只，
                 未分类 {industryData.unmapped_symbols.toLocaleString('zh-CN')} 只）· 点击行首箭头展开重仓个股
                 {industryData.prev_report_date ? (
@@ -1157,7 +1394,7 @@ const PublicFundPage: React.FC = () => {
               <Table<PublicFundIndustryItem>
                 rowKey="industry"
                 columns={industryColumns}
-                dataSource={industryData.industries}
+                dataSource={filteredIndustryData.industries}
                 size="small"
                 loading={isLoading}
                 pagination={false}
@@ -1194,8 +1431,27 @@ const PublicFundPage: React.FC = () => {
               title="暂无行业两融数据"
               description="industry_margin_daily 表为空，请先运行 scripts/backfill_industry_margin.py"
             />
+          ) : filteredMarginData.industries.length === 0 ? (
+            <EmptyState
+              title="无匹配行业"
+              description={`没有行业匹配关键词「${keyword}」，请更换关键词或清空搜索`}
+            />
           ) : (
-            <IndustryMarginGrid data={marginData} />
+            <IndustryMarginGrid data={filteredMarginData} />
+          )
+        ) : view === 'etf' ? (
+          etfLoading && !etfData ? (
+            <div className="flex items-center justify-center py-16 text-secondary-text">
+              <Loader2 className="mr-2 h-4 w-4 animate-spin" />
+              加载中…
+            </div>
+          ) : !etfData || etfData.items.length === 0 ? (
+            <EmptyState
+              title="暂无 ETF 两融数据"
+              description="margin_detail 表中无 ETF 记录（沪 51/56/58、深 15 开头代码）"
+            />
+          ) : (
+            <EtfMarginGrid data={etfData} keyword={keyword} merged={etfMerged} onToggleMerged={toggleEtfMerged} />
           )
         ) : !data || data.items.length === 0 ? (
           <EmptyState
@@ -1205,8 +1461,14 @@ const PublicFundPage: React.FC = () => {
         ) : (
           <>
             <div className="text-xs text-secondary-text">
-              共 {data.total_symbols.toLocaleString('zh-CN')} 只个股 · {data.total_rows.toLocaleString('zh-CN')} 条持仓记录 ·
-              按持仓市值降序
+              {data.keyword ? (
+                <>关键词「<span className="font-medium text-foreground">{data.keyword}</span>」匹配{' '}
+                <span className="font-medium text-foreground">{data.total_symbols.toLocaleString('zh-CN')}</span> 只个股 ·
+                （全报告期 {data.total_rows.toLocaleString('zh-CN')} 条持仓记录）</>
+              ) : (
+                <>共 {data.total_symbols.toLocaleString('zh-CN')} 只个股 · {data.total_rows.toLocaleString('zh-CN')} 条持仓记录 ·
+                按持仓市值降序</>
+              )}
               {data.prev_report_date ? (
                 <> · 环比对比报告期 <span className="font-mono">{data.prev_report_date}</span></>
               ) : (
