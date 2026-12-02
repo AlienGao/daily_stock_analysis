@@ -2,6 +2,7 @@ import type React from 'react';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Input, Segmented, Table } from 'antd';
 import type { ColumnsType } from 'antd/es/table';
+import { pinyin } from 'pinyin-pro';
 import { Line, LineChart, ResponsiveContainer, Tooltip, XAxis, YAxis } from 'recharts';
 import { Landmark, Loader2, RefreshCw, Search } from 'lucide-react';
 import { AppPage, Button, EmptyState } from '../components/common';
@@ -66,6 +67,28 @@ const marginCellBg = (chg?: number | null, scale = 10): string | undefined => {
     : `rgba(16, 185, 129, ${alpha.toFixed(3)})`;
 };
 
+// ── 拼音搜索（首字母 / 全拼），如 zjxc / zhongji 命中「中际旭创」 ──
+const pinyinCache = new Map<string, [string, string]>();
+const pinyinKeys = (name: string): [string, string] => {
+  let hit = pinyinCache.get(name);
+  if (!hit) {
+    const base = { toneType: 'none' as const, type: 'array' as const, nonZh: 'consecutive' as const };
+    const full = pinyin(name, base).join('').toLowerCase();
+    const ini = pinyin(name, { ...base, pattern: 'first' }).join('').toLowerCase();
+    hit = [ini, full];
+    pinyinCache.set(name, hit);
+  }
+  return hit;
+};
+
+// 关键词匹配文本：原文包含 或 首字母串/全拼串包含（kw 需已转小写）
+const matchKw = (kw: string, text?: string | null): boolean => {
+  if (!text) return false;
+  if (text.toLowerCase().includes(kw)) return true;
+  const [ini, full] = pinyinKeys(text);
+  return ini.includes(kw) || full.includes(kw);
+};
+
 // ── 个股 Top 100 视图 ──────────────────────────────────────────
 
 // 融资余额数据日（YYYYMMDD）→ 列头小字标注（MM-DD）
@@ -85,18 +108,15 @@ const stockColumns = (marginDate?: string | null): ColumnsType<PublicFundPortfol
     ),
   },
   {
-    title: '代码',
-    dataIndex: 'symbol',
-    key: 'symbol',
-    width: 110,
-    render: (symbol: string) => <span className="font-mono text-xs">{symbol}</span>,
-  },
-  {
-    title: '名称',
+    title: '名称 / 代码',
     dataIndex: 'name',
     key: 'name',
+    width: 130,
     render: (name: string | null | undefined, row) => (
-      <span className="font-medium text-foreground">{name || row.symbol}</span>
+      <div className="flex flex-col leading-tight">
+        <span className="font-medium text-foreground">{name || row.symbol}</span>
+        <span className="font-mono text-xs text-secondary-text">{row.symbol}</span>
+      </div>
     ),
   },
   {
@@ -191,6 +211,16 @@ const stockColumns = (marginDate?: string | null): ColumnsType<PublicFundPortfol
         {fmtYi(v)}
       </span>
     ),
+  },
+  {
+    title: '融资余额涨跌',
+    dataIndex: 'rzye_change_pct',
+    key: 'rzye_change_pct',
+    width: 120,
+    align: 'right',
+    sorter: () => 0, // 服务端排序（见 Table onChange），no-op 防止本地重排
+    sortDirections: ['descend', 'ascend'] as ('descend' | 'ascend')[],
+    render: (v?: number | null) => <ChangeText value={v} />,
   },
   {
     title: '平均占基金股票市值比',
@@ -979,7 +1009,7 @@ const EtfMarginGrid: React.FC<{
   const kw = keyword.toLowerCase();
   const rows = data.items.filter((it) => {
     if (group !== '全部' && it.group !== group) return false;
-    if (kw && !it.code.toLowerCase().includes(kw) && !(it.name ?? '').toLowerCase().includes(kw)) return false;
+    if (kw && !it.code.toLowerCase().includes(kw) && !matchKw(kw, it.name)) return false;
     return true;
   });
 
@@ -987,7 +1017,7 @@ const EtfMarginGrid: React.FC<{
     const kw2 = keyword.toLowerCase();
     const cnt: Record<string, number> = { 全部: 0 };
     for (const it of data.items) {
-      if (kw2 && !it.code.toLowerCase().includes(kw2) && !(it.name ?? '').toLowerCase().includes(kw2)) continue;
+      if (kw2 && !it.code.toLowerCase().includes(kw2) && !matchKw(kw2, it.name)) continue;
       cnt['全部'] = (cnt['全部'] ?? 0) + 1;
       cnt[it.group] = (cnt[it.group] ?? 0) + 1;
     }
@@ -1213,21 +1243,21 @@ const PublicFundPage: React.FC = () => {
       ? null
       : view === 'industry' ? industryData?.report_date : data?.report_date;
 
-  // 行业仓位：前端模糊过滤行业名称（数据全量在内存，无需请求）
+  // 行业仓位：前端模糊过滤行业名称（数据全量在内存，无需请求；支持拼音）
   const filteredIndustryData = useMemo(() => {
     const kw = keyword.toLowerCase();
     if (!kw || !industryData) return industryData;
     return {
       ...industryData,
-      industries: industryData.industries.filter((i) => i.industry.toLowerCase().includes(kw)),
+      industries: industryData.industries.filter((i) => matchKw(kw, i.industry)),
     };
   }, [industryData, keyword]);
 
-  // 行业两融：前端模糊过滤行业名称
+  // 行业两融：前端模糊过滤行业名称（支持拼音）
   const filteredMarginData = useMemo(() => {
     const kw = keyword.toLowerCase();
     if (!kw || !marginData) return marginData;
-    const inds = marginData.industries.filter((i) => i.toLowerCase().includes(kw));
+    const inds = marginData.industries.filter((i) => matchKw(kw, i));
     return {
       ...marginData,
       industries: inds,

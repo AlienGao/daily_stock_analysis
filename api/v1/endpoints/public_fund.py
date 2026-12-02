@@ -8,6 +8,7 @@ import re
 import threading
 import time
 from datetime import date, datetime, timedelta
+from functools import lru_cache
 from typing import Dict, List, Optional
 
 from fastapi import APIRouter, HTTPException, Query
@@ -65,6 +66,30 @@ def _resolve_stock_name(symbol: str) -> Optional[str]:
     if name:
         return name
     return _stock_basic_name_map().get(str(symbol).strip()) or None
+
+
+@lru_cache(maxsize=30000)
+def _pinyin_keys(name: str) -> tuple[str, str]:
+    """中文名 → (首字母串, 全拼串)，如 '中际旭创' → ('zjxc', 'zhongjixuchuang')。"""
+    try:
+        from pypinyin import lazy_pinyin
+
+        parts = [p for p in lazy_pinyin(name) if p]
+        full = "".join(parts).lower()
+        initials = "".join(p[0] for p in parts).lower()
+        return initials, full
+    except Exception:
+        return "", ""
+
+
+def _kw_match_pinyin(kw: str, name: Optional[str]) -> bool:
+    """关键词匹配中文名：原文包含 或 首字母串/全拼串包含（kw 需已转小写）。"""
+    if not kw or not name:
+        return False
+    if kw in name.lower():
+        return True
+    ini, full = _pinyin_keys(name)
+    return (bool(ini) and kw in ini) or (bool(full) and kw in full)
 
 # 行业聚合结果缓存：key=(report_date, top_stocks) → (时间戳, response)
 _INDUSTRY_CACHE: dict = {}
@@ -325,15 +350,15 @@ def get_portfolio_top(
             return float("-inf") if reverse else float("inf")
         return v
 
-    # 关键词模糊过滤（代码/名称/行业，不区分大小写）
+    # 关键词模糊过滤（代码/名称/行业，不区分大小写；中文名支持拼音首字母与全拼）
     kw = (keyword or "").strip().lower()
     matched_symbols = len(records)
     if kw:
         records = [
             r for r in records
             if kw in r["symbol"].lower()
-            or kw in (r["name"] or "").lower()
-            or kw in (r["industry"] or "").lower()
+            or _kw_match_pinyin(kw, r.get("name"))
+            or _kw_match_pinyin(kw, r.get("industry"))
         ]
         matched_symbols = len(records)
 
@@ -1459,6 +1484,95 @@ _NAV_WINDOW_DAYS = 60
 # 最新净值扫描窗口：存续基金正常每日披露，30 天未披露视为无最新净值
 _NAV_LATEST_WINDOW_DAYS = 30
 
+# ── 基金净值自动补数（与两融同款保护） ──────────────────────────
+_NAV_BACKFILL_LOCK = threading.Lock()
+_NAV_STALE_CHECK = {"ts": 0.0}  # 新鲜度检查节流
+_NAV_STALE_CHECK_TTL = 600
+
+
+def _nav_day_rows_look_complete(db, day: date, rows: list) -> bool:
+    """完整性检查：本次拉到的行数 < 库内前一交易日 90% 视为披露中，跳过写入。
+
+    基金净值在 T 日晚间至 T+1 陆续披露，过早拉取会得到残缺日且不再刷新。
+    """
+    with db.get_session() as session:
+        prev_day = (
+            session.query(func.max(PublicFundNav.nav_date))
+            .filter(PublicFundNav.nav_date < day)
+            .scalar()
+        )
+        if prev_day is None:
+            return True
+        prev_cnt = (
+            session.query(func.count())
+            .select_from(PublicFundNav)
+            .filter(PublicFundNav.nav_date == prev_day)
+            .scalar() or 0
+        )
+    if prev_cnt <= 0:
+        return True
+    return len(rows) >= prev_cnt * 0.9
+
+
+def _auto_backfill_nav(latest_db: date, expected: date) -> int:
+    """从库内最新净值日起逐日拉取 fund_nav 入库（复用回填脚本的拉取与 UPSERT）。"""
+    from data_provider.tushare_fetcher import TushareFetcher
+    import scripts.backfill_public_fund_nav as bf
+
+    fetcher = TushareFetcher.get_instance()
+    db = DatabaseManager()
+    days = bf.fetch_trade_days(fetcher, latest_db, expected)  # 升序 YYYYMMDD
+    saved_total = 0
+    for day_str in days:
+        d = datetime.strptime(day_str, "%Y%m%d").date()
+        try:
+            rows = bf.fetch_nav_day(fetcher, day_str)
+        except Exception as exc:
+            logger.warning("fund_nav 拉取失败 nav_date=%s: %s", day_str, exc)
+            continue
+        if not rows:
+            continue
+        if not _nav_day_rows_look_complete(db, d, rows):
+            logger.info("基金净值披露中，暂不写入 nav_date=%s（%d 行 < 前日 90%%）", day_str, len(rows))
+            break
+        saved_total += bf.upsert_nav_day(db, rows)
+        logger.info("基金净值自动补数 nav_date=%s 入库 %d 行", day_str, saved_total)
+        time.sleep(0.15)
+    return saved_total
+
+
+def _maybe_auto_backfill_nav(latest_db: date) -> None:
+    """打开基金全量时检查 public_fund_nav 新鲜度：落后最近交易日则自动补齐。
+
+    与两融补数同款保护：交易日 08:30 前不触发（T 日净值 T 晚至 T+1 陆续披露）、
+    10 分钟节流、独立进程锁；披露中（行数 < 前日 90%）跳过当日不写入。
+    """
+    now = datetime.now()
+    if now.hour < 8 or (now.hour == 8 and now.minute < 30):
+        return
+    if time.time() - _NAV_STALE_CHECK["ts"] < _NAV_STALE_CHECK_TTL:
+        return
+    if not _NAV_BACKFILL_LOCK.acquire(blocking=False):
+        return
+    try:
+        _NAV_STALE_CHECK["ts"] = time.time()
+        expected = _expected_margin_latest(now.date())
+        if expected is None:
+            return
+        if latest_db >= expected:
+            return
+        gap_days = (expected - latest_db).days
+        if gap_days > 40:  # 长期未更新时避免单请求巨量拉取，走手动脚本回填
+            logger.warning("基金净值滞后 %d 天，超出自动补数范围，请手动回填", gap_days)
+            return
+        logger.info("基金净值滞后（库内最新 %s，应已有 %s），自动补数…", latest_db, expected)
+        saved = _auto_backfill_nav(latest_db, expected)
+        if saved > 0:
+            logger.info("基金净值自动补数完成，入库 %d 行", saved)
+            _NAV_CACHE.clear()
+    finally:
+        _NAV_BACKFILL_LOCK.release()
+
 
 class PublicFundNavItem(BaseModel):
     rank: int
@@ -1803,6 +1917,15 @@ def get_nav_overview(
         latest_day = session.query(func.max(PublicFundNav.nav_date)).scalar()
     if latest_day is None:
         raise HTTPException(status_code=404, detail="public_fund_nav 表无数据，请先回填净值")
+
+    # 新鲜度检查：净值落后最近交易日则自动补数（异常不影响本次返回）
+    try:
+        _maybe_auto_backfill_nav(latest_day)
+        with db.get_session() as session:
+            latest_day = session.query(func.max(PublicFundNav.nav_date)).scalar() or latest_day
+    except Exception as exc:
+        logger.warning("基金净值新鲜度检查失败（跳过补数）: %s", exc)
+
     latest_day_str = latest_day.strftime("%Y-%m-%d") if hasattr(latest_day, "strftime") else str(latest_day)
 
     cache_key = latest_day_str
@@ -1821,13 +1944,13 @@ def get_nav_overview(
             return float("-inf") if reverse else float("inf")
         return v
 
-    # 关键词模糊过滤（基金代码/名称，不区分大小写）
+    # 关键词模糊过滤（基金代码/名称，不区分大小写；名称支持拼音首字母与全拼）
     kw = (keyword or "").strip().lower()
     if kw:
         records = [
             r for r in records
             if kw in (r.get("ts_code") or "").lower()
-            or kw in (r.get("name") or "").lower()
+            or _kw_match_pinyin(kw, r.get("name"))
         ]
 
     records.sort(key=lambda r: _skey(r.get(sort_key)), reverse=reverse)
