@@ -722,6 +722,7 @@ def get_portfolio_industry_trend(
 class PublicFundIndustryMarginResponse(BaseModel):
     latest_date: str  # 最新交易日
     dates: List[str]  # 窗口内交易日（升序）
+    base_date: Optional[str] = None  # 窗口前一交易日（values 内含其数据，用于首列涨跌）
     industries: List[str]  # 行业列表（按最新余额降序）
     values: Dict[str, Dict[str, float]]  # 行业 → 日期 → 融资余额（亿元）
     changes: Dict[str, Dict[str, Optional[float]]]  # 行业 → 日期 → 较上一交易日涨跌（%），None=无上期
@@ -860,11 +861,15 @@ def _merge_etf_by_index(items: List[PublicFundEtfMarginItem]) -> List[PublicFund
         bucket = agg.setdefault(key, {
             "group": it.group, "label": label, "count": 0,
             "values": {}, "dates": list(it.values.keys()),
+            "base": 0.0, "has_base": False,
         })
         bucket["count"] += 1
         for d, v in it.values.items():
             if v is not None:
                 bucket["values"][d] = bucket["values"].get(d, 0.0) + v
+        if it.base_value is not None:
+            bucket["base"] += it.base_value
+            bucket["has_base"] = True
 
     merged: List[PublicFundEtfMarginItem] = []
     used_codes: set[str] = set()
@@ -893,6 +898,7 @@ def _merge_etf_by_index(items: List[PublicFundEtfMarginItem]) -> List[PublicFund
             etf_count=b["count"],
             values=values,
             changes=changes,
+            base_value=round(b["base"], 2) if b["has_base"] else None,
         ))
     return merged
 
@@ -937,6 +943,14 @@ class PublicFundEtfMarginItem(BaseModel):
     etf_count: int = 1  # 合并展示时为该指数下产品数，单只视图恒为 1
     values: Dict[str, Optional[float]]  # 日期 → 融资余额（亿元）
     changes: Dict[str, Optional[float]]  # 日期 → 较上一交易日涨跌（%），None=无上期
+    base_value: Optional[float] = None  # 窗口基准日余额（亿元），供前端对任意子集合计首列环比
+
+
+class PublicFundEtfMarginTotals(BaseModel):
+    """全部 ETF 融资余额每日合计（亿元）与逐日环比（%）。"""
+
+    values: Dict[str, Optional[float]]
+    changes: Dict[str, Optional[float]]
 
 
 class PublicFundEtfMarginResponse(BaseModel):
@@ -944,6 +958,7 @@ class PublicFundEtfMarginResponse(BaseModel):
     dates: List[str]  # 展示窗口交易日（升序）
     groups: List[str]
     items: List[PublicFundEtfMarginItem]  # 按最新余额降序
+    totals: PublicFundEtfMarginTotals
 
 # ── 行业两融自动补数（交易日打开时若数据滞后则增量回填） ──────────
 _MARGIN_BACKFILL_LOCK = threading.Lock()
@@ -1022,6 +1037,7 @@ def _maybe_auto_backfill_margin(latest_db: date) -> bool:
     if time.time() - _MARGIN_STALE_CHECK["ts"] < _MARGIN_STALE_CHECK_TTL:
         return False
     if not _MARGIN_BACKFILL_LOCK.acquire(blocking=False):
+        logger.warning("行业两融补数锁被占用（另一补数进行中），本次跳过新鲜度检查")
         return False
     try:
         _MARGIN_STALE_CHECK["ts"] = time.time()
@@ -1037,6 +1053,7 @@ def _maybe_auto_backfill_margin(latest_db: date) -> bool:
             logger.info("行业两融自动补数完成，入库 %d 行", saved)
             _MARGIN_CACHE.clear()
             return True
+        logger.warning("行业两融自动补数未入库任何行（上游可能尚未发布或限频），10 分钟后重试")
         return False
     finally:
         _MARGIN_BACKFILL_LOCK.release()
@@ -1161,6 +1178,7 @@ def _maybe_auto_backfill_margin_detail(latest_db: str) -> None:
     if time.time() - _MARGIN_DETAIL_STALE_CHECK["ts"] < _MARGIN_STALE_CHECK_TTL:
         return
     if not _MARGIN_BACKFILL_LOCK.acquire(blocking=False):
+        logger.warning("个股两融补数锁被占用（另一补数进行中），本次跳过新鲜度检查")
         return
     try:
         _MARGIN_DETAIL_STALE_CHECK["ts"] = time.time()
@@ -1178,6 +1196,8 @@ def _maybe_auto_backfill_margin_detail(latest_db: str) -> None:
         if saved > 0:
             logger.info("个股两融自动补数完成，入库 %d 行", saved)
             _MARGIN_TOP_CACHE.clear()
+        else:
+            logger.warning("个股两融自动补数未入库任何行（上游可能尚未发布或限频），10 分钟后重试")
     finally:
         _MARGIN_BACKFILL_LOCK.release()
 
@@ -1257,6 +1277,7 @@ def get_industry_margin(
     resp = PublicFundIndustryMarginResponse(
         latest_date=(latest.strftime("%Y-%m-%d") if hasattr(latest, "strftime") else str(latest)),
         dates=date_keys,
+        base_date=keys_all[0],
         industries=industries,
         values=values,
         changes=changes,
@@ -1425,6 +1446,7 @@ def get_etf_margin(
     asc = list(reversed(window))
     display_dates = [_fmt_date(k) for k in asc[1:]]
     items: List[PublicFundEtfMarginItem] = []
+    base_key = asc[0]
     for code, ser in series.items():
         values: Dict[str, Optional[float]] = {}
         changes: Dict[str, Optional[float]] = {}
@@ -1441,13 +1463,37 @@ def get_etf_margin(
                 )
             if cur is not None:
                 prev = cur
+        base = ser.get(base_key)
         items.append(PublicFundEtfMarginItem(
             code=code,
             name=names.get(code),
             group=_classify_etf(names.get(code)),
             values=values,
             changes=changes,
+            base_value=round(base / 1e8, 2) if base is not None else None,
         ))
+
+    # 每日合计：全部 ETF 余额逐日加总（亿元），涨跌由加总值环比计算（首列基于基准日）
+    total_values: Dict[str, Optional[float]] = {}
+    total_changes: Dict[str, Optional[float]] = {}
+    prev_total: Optional[float] = None
+    for k in asc:
+        cur = 0.0
+        has = False
+        for ser in series.values():
+            v = ser.get(k)
+            if v is not None:
+                cur += v
+                has = True
+        d = _fmt_date(k)
+        total_values[d] = round(cur / 1e8, 2) if has else None
+        total_changes[d] = (
+            round((cur / prev_total - 1) * 100, 2)
+            if has and prev_total is not None and prev_total > 0
+            else None
+        )
+        if has:
+            prev_total = cur
 
     if merged:
         items = _merge_etf_by_index(items)
@@ -1458,6 +1504,7 @@ def get_etf_margin(
         dates=display_dates,
         groups=_ETF_GROUPS,
         items=items,
+        totals=PublicFundEtfMarginTotals(values=total_values, changes=total_changes),
     )
 
 
@@ -1553,6 +1600,7 @@ def _maybe_auto_backfill_nav(latest_db: date) -> None:
     if time.time() - _NAV_STALE_CHECK["ts"] < _NAV_STALE_CHECK_TTL:
         return
     if not _NAV_BACKFILL_LOCK.acquire(blocking=False):
+        logger.warning("基金净值补数锁被占用（另一补数进行中），本次跳过新鲜度检查")
         return
     try:
         _NAV_STALE_CHECK["ts"] = time.time()
@@ -1570,6 +1618,8 @@ def _maybe_auto_backfill_nav(latest_db: date) -> None:
         if saved > 0:
             logger.info("基金净值自动补数完成，入库 %d 行", saved)
             _NAV_CACHE.clear()
+        else:
+            logger.warning("基金净值自动补数未入库任何行（上游可能尚未发布或限频），10 分钟后重试")
     finally:
         _NAV_BACKFILL_LOCK.release()
 

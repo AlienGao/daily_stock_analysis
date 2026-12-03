@@ -921,6 +921,45 @@ const IndustryMarginGrid: React.FC<{ data: PublicFundIndustryMarginResponse }> =
     values: data.values[ind] ?? {},
     chg: data.changes[ind] ?? {},
   }));
+
+  // 每日合计：统计当前过滤后的行业（随搜索关键词联动）；
+  // 首列环比基于基准日合计（base_date），后续列由相邻合计环比
+  const totals = useMemo(() => {
+    const values: Record<string, number | null> = {};
+    for (const d of data.dates) {
+      let s = 0;
+      let has = false;
+      for (const row of rows) {
+        const v = row.values[d];
+        if (v != null) {
+          s += v;
+          has = true;
+        }
+      }
+      values[d] = has ? s : null;
+    }
+    const changes: Record<string, number | null> = {};
+    let prev: number | null = null;
+    if (data.base_date) {
+      let s = 0;
+      let has = false;
+      for (const row of rows) {
+        const v = row.values[data.base_date];
+        if (v != null) {
+          s += v;
+          has = true;
+        }
+      }
+      prev = has ? s : null;
+    }
+    for (const d of data.dates) {
+      const cur = values[d];
+      changes[d] = cur != null && prev != null && prev > 0 ? (cur / prev - 1) * 100 : null;
+      if (cur != null) prev = cur;
+    }
+    return { values, changes };
+  }, [rows, data]);
+
   const columns: ColumnsType<MarginRow> = [
     {
       title: '行业',
@@ -964,6 +1003,7 @@ const IndustryMarginGrid: React.FC<{ data: PublicFundIndustryMarginResponse }> =
         行业融资余额网格（亿元）· <span className="text-red-400">红</span> = 较上一交易日上涨，
         <span className="text-green-400">绿</span> = 下降，颜色深浅代表幅度 ·
         数据来源：Tushare margin_detail（按同花顺行业聚合，仅统计已映射个股，ETF/未映射标的不计入）·
+        底部「每日合计」统计当前筛选的行业（随搜索联动）·
         两融数据 T+1 公布，最新交易日 <span className="font-mono">{data.latest_date}</span>，
         悬停单元格可看精确涨跌 · 点击行首箭头展开行业内个股明细
       </div>
@@ -981,6 +1021,43 @@ const IndustryMarginGrid: React.FC<{ data: PublicFundIndustryMarginResponse }> =
           ),
         }}
         scroll={{ x: 130 + data.dates.length * 84, y: 'calc(100vh - 320px)' }}
+        summary={() => (
+          <Table.Summary fixed>
+            <Table.Summary.Row>
+              {/* 展开箭头列占位（antd 为 expandable 表格自动插入，约 48px），否则合计行整体左移一列 */}
+              <Table.Summary.Cell index={0} />
+              <Table.Summary.Cell index={1} align="left">
+                <span className="text-sm font-medium text-foreground">
+                  每日合计
+                </span>
+              </Table.Summary.Cell>
+              {data.dates.map((date) => {
+                const chg = totals.changes[date];
+                const v = totals.values[date];
+                return (
+                  <Table.Summary.Cell
+                    key={date}
+                    index={data.dates.indexOf(date) + 2}
+                    align="right"
+                  >
+                    {/* antd v6 Summary.Cell 不透传 style，用内层填充铺满背景 */}
+                    <div
+                      className="-m-2 p-2"
+                      style={{ backgroundColor: marginCellBg(chg, 6) }}
+                    >
+                      <span
+                        className="font-mono text-xs font-medium text-foreground"
+                        title={chg != null ? `较上一交易日 ${chg > 0 ? '+' : ''}${chg.toFixed(2)}%` : ''}
+                      >
+                        {v != null ? v.toFixed(1) : '--'}
+                      </span>
+                    </div>
+                  </Table.Summary.Cell>
+                );
+              })}
+            </Table.Summary.Row>
+          </Table.Summary>
+        )}
       />
     </div>
   );
@@ -1012,6 +1089,35 @@ const EtfMarginGrid: React.FC<{
     if (kw && !it.code.toLowerCase().includes(kw) && !matchKw(kw, it.name)) return false;
     return true;
   });
+
+  // 每日合计：统计当前过滤后的行（随分组 Tab / 搜索关键词联动）；
+  // 首列环比基于基准日合计（各行 base_value 加总），后续列由相邻合计环比
+  const totals = useMemo(() => {
+    const values: Record<string, number | null> = {};
+    for (const d of data.dates) {
+      let s = 0;
+      let has = false;
+      for (const it of rows) {
+        const v = it.values[d];
+        if (v != null) {
+          s += v;
+          has = true;
+        }
+      }
+      values[d] = has ? s : null;
+    }
+    const changes: Record<string, number | null> = {};
+    let prev: number | null = null;
+    for (const it of rows) {
+      if (it.base_value != null) prev = (prev ?? 0) + it.base_value;
+    }
+    for (const d of data.dates) {
+      const cur = values[d];
+      changes[d] = cur != null && prev != null && prev > 0 ? (cur / prev - 1) * 100 : null;
+      if (cur != null) prev = cur;
+    }
+    return { values, changes };
+  }, [rows, data]);
 
   const groupCounts = useMemo(() => {
     const kw2 = keyword.toLowerCase();
@@ -1099,6 +1205,7 @@ const EtfMarginGrid: React.FC<{
         <span className="text-xs text-secondary-text">
           ETF 融资余额网格（亿元）· <span className="text-red-400">红</span> = 较上一交易日上涨，
           <span className="text-green-400">绿</span> = 下降，颜色深浅代表幅度 ·
+          底部「每日合计」统计当前筛选的数据（随分组与搜索联动）·
           两融数据 T+1 公布，最新交易日 <span className="font-mono">{data.latest_date}</span>，
           悬停单元格可看精确涨跌
         </span>
@@ -1111,6 +1218,44 @@ const EtfMarginGrid: React.FC<{
         sticky
         pagination={false}
         scroll={{ x: 270 + data.dates.length * 84, y: 'calc(100vh - 360px)' }}
+        summary={() => (
+          <Table.Summary fixed>
+            <Table.Summary.Row>
+              <Table.Summary.Cell index={0} align="left">
+                <span className="text-xs font-medium text-foreground">Σ</span>
+              </Table.Summary.Cell>
+              <Table.Summary.Cell index={1} align="left">
+                <span className="text-sm font-medium text-foreground">
+                  每日合计（当前 {rows.length} 条）
+                </span>
+              </Table.Summary.Cell>
+              {data.dates.map((date) => {
+                const chg = totals.changes[date];
+                const v = totals.values[date];
+                return (
+                  <Table.Summary.Cell
+                    key={date}
+                    index={data.dates.indexOf(date) + 2}
+                    align="right"
+                  >
+                    {/* antd v6 Summary.Cell 不透传 style，用内层填充铺满背景 */}
+                    <div
+                      className="-m-2 p-2"
+                      style={{ backgroundColor: marginCellBg(chg, 6) }}
+                    >
+                      <span
+                        className="font-mono text-xs font-medium text-foreground"
+                        title={chg != null ? `较上一交易日 ${chg > 0 ? '+' : ''}${chg.toFixed(2)}%` : ''}
+                      >
+                        {v != null ? v.toFixed(1) : '--'}
+                      </span>
+                    </div>
+                  </Table.Summary.Cell>
+                );
+              })}
+            </Table.Summary.Row>
+          </Table.Summary>
+        )}
       />
     </div>
   );

@@ -678,5 +678,15 @@
     "total_days": 111,
     "final_capital": 3986676.0,
     "initial_capital": 5000000.0
+  },
+  {
+    "date": "20261203",
+    "mode": "postmarket",
+    "cumulative_return": -0.1779652,
+    "win_rate": 0.4699828473413379,
+    "total_trades": 583,
+    "total_days": 141,
+    "final_capital": 4110174.0,
+    "initial_capital": 5000000.0
   }
 ]

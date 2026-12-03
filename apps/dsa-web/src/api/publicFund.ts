@@ -103,6 +103,7 @@ export async function fetchPortfolioIndustry(
 export type PublicFundIndustryMarginResponse = {
   latest_date: string; // 最新交易日
   dates: string[]; // 窗口内交易日（升序）
+  base_date?: string | null; // 窗口前一交易日（values 内含其数据，用于首列涨跌）
   industries: string[]; // 行业列表（按最新余额降序）
   values: Record<string, Record<string, number>>; // 行业 → 日期 → 融资余额（亿元）
   changes: Record<string, Record<string, number | null>>; // 行业 → 日期 → 较上一交易日涨跌 %
@@ -146,6 +147,12 @@ export type PublicFundEtfMarginItem = {
   etf_count: number; // 合并展示时为该指数下产品数，单只视图恒为 1
   values: Record<string, number | null>; // 日期 → 融资余额（亿元）
   changes: Record<string, number | null>; // 日期 → 较上一交易日涨跌 %
+  base_value?: number | null; // 窗口基准日余额（亿元），供子集合计首列环比
+};
+
+export type PublicFundEtfMarginTotals = {
+  values: Record<string, number | null>; // 每日合计（亿元）
+  changes: Record<string, number | null>; // 较上一交易日（%）
 };
 
 export type PublicFundEtfMarginResponse = {
@@ -153,6 +160,7 @@ export type PublicFundEtfMarginResponse = {
   dates: string[]; // 展示窗口交易日（升序）
   groups: string[];
   items: PublicFundEtfMarginItem[]; // 按最新余额降序
+  totals: PublicFundEtfMarginTotals;
 };
 
 export async function fetchEtfMargin(days = 30, merged = false): Promise<PublicFundEtfMarginResponse> {

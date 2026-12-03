@@ -458,5 +458,15 @@
     "total_days": 108,
     "final_capital": 3365387.0,
     "initial_capital": 5000000.0
+  },
+  {
+    "date": "20261203",
+    "mode": "intraday",
+    "cumulative_return": -0.2532650000000006,
+    "win_rate": 0.42132867132867136,
+    "total_trades": 572,
+    "total_days": 139,
+    "final_capital": 3733675.0,
+    "initial_capital": 5000000.0
   }
 ]
