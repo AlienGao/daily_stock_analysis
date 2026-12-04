@@ -1,6 +1,6 @@
 import type React from 'react';
 import { useEffect, useState } from 'react';
-import { Menu, Search } from 'lucide-react';
+import { Menu } from 'lucide-react';
 import { Outlet } from 'react-router-dom';
 import { Drawer } from '../common/Drawer';
 import { SidebarNav } from './SidebarNav';
@@ -55,18 +55,7 @@ export const Shell: React.FC<ShellProps> = ({ children }) => {
           <Menu className="h-5 w-5" />
         </button>
         <div className="pointer-events-auto ml-auto flex items-center gap-2">
-          <button
-            type="button"
-            onClick={() => setPaletteOpen(true)}
-            aria-label={t('palette.open')}
-            className="hidden sm:inline-flex items-center gap-1.5 rounded-xl border border-border/70 bg-card/85 px-2.5 py-1.5 text-xs font-medium text-secondary-text shadow-soft-card backdrop-blur-md transition-colors hover:bg-hover hover:text-foreground"
-          >
-            <Search className="h-3.5 w-3.5" aria-hidden="true" />
-            <span>{t('palette.triggerLabel')}</span>
-            <kbd className="rounded border border-border/70 bg-background/70 px-1 py-0.5 font-mono text-[10px] text-muted-text">
-              ⌘K
-            </kbd>
-          </button>
+          {/* 右上角「快捷跳转」入口已按需隐藏，⌘K / Ctrl+K 快捷键仍然可用 */}
           <DesktopUpdateIndicator />
           <div className="flex items-center gap-2 lg:hidden">
             <UiLanguageToggle />
@@ -86,7 +75,7 @@ export const Shell: React.FC<ShellProps> = ({ children }) => {
           <SidebarNav collapsed={collapsed} variant="rail" onNavigate={() => setMobileOpen(false)} />
         </aside>
 
-        <main className="min-h-0 min-w-0 flex-1 pt-14 lg:pl-2 lg:pt-10 touch-pan-y">
+        <main className="min-h-0 min-w-0 flex-1 lg:pl-2 touch-pan-y">
           {children ?? <Outlet />}
         </main>
       </div>
