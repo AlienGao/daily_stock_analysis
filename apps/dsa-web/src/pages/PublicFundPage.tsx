@@ -1287,6 +1287,9 @@ const PublicFundPage: React.FC = () => {
   // 个股全量/基金全量走服务端过滤；行业仓位/行业两融数据全量在内存，前端过滤
   const [searchText, setSearchText] = useState('');
   const [keyword, setKeyword] = useState('');
+  // 行业两融/ETF 数据最近拉取时间（ref 不触发渲染；切回 Tab 超 5 分钟自动重拉）
+  const marginFetchedAtRef = useRef(0);
+  const etfFetchedAtRef = useRef(0);
 
   useEffect(() => {
     const timer = setTimeout(() => {
@@ -1343,6 +1346,7 @@ const PublicFundPage: React.FC = () => {
     try {
       const resp = await fetchIndustryMargin(30);
       setMarginData(resp);
+      marginFetchedAtRef.current = Date.now();
       setError(null);
     } catch (err) {
       setError(err instanceof Error ? err.message : '加载失败');
@@ -1351,17 +1355,12 @@ const PublicFundPage: React.FC = () => {
     }
   }, []);
 
-  // 仅在切到行业两融视图时请求（结果缓存，切换回不再重复拉）
-  useEffect(() => {
-    if (view === 'margin' && !marginData) void loadMargin();
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [view, loadMargin]);
-
   const loadEtfMargin = useCallback(async (merged = false) => {
     setEtfLoading(true);
     try {
       const resp = await fetchEtfMargin(30, merged);
       setEtfData(resp);
+      etfFetchedAtRef.current = Date.now();
       setError(null);
     } catch (err) {
       setError(err instanceof Error ? err.message : '加载失败');
@@ -1370,11 +1369,12 @@ const PublicFundPage: React.FC = () => {
     }
   }, []);
 
-  // 仅在切到 ETF 两融视图时请求（结果缓存，切换回不再重复拉）
+  // 切到行业两融/ETF 视图时：首次请求；已有数据但超过 5 分钟（跨交易日可能已披露新数据）也重拉
   useEffect(() => {
-    if (view === 'etf' && !etfData) void loadEtfMargin(etfMerged);
+    if (view === 'margin' && Date.now() - marginFetchedAtRef.current > 5 * 60_000) void loadMargin();
+    if (view === 'etf' && Date.now() - etfFetchedAtRef.current > 5 * 60_000) void loadEtfMargin(etfMerged);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [view, loadEtfMargin]);
+  }, [view, loadMargin, loadEtfMargin]);
 
   // 合并方式切换时重新取数
   const toggleEtfMerged = useCallback((m: boolean) => {
@@ -1387,6 +1387,15 @@ const PublicFundPage: React.FC = () => {
     : view === 'margin' || view === 'etf'
       ? null
       : view === 'industry' ? industryData?.report_date : data?.report_date;
+
+  // 刷新按钮按当前 Tab 分发（此前只调 load()，对 ETF/行业两融无效）
+  const anyLoading = isLoading || navLoading || marginLoading || etfLoading;
+  const handleRefresh = useCallback(() => {
+    if (view === 'funds') void loadFunds();
+    else if (view === 'etf') void loadEtfMargin(etfMerged);
+    else if (view === 'margin') void loadMargin();
+    else void load(); // stocks / industry：load 会同时刷新行业仓位数据
+  }, [view, load, loadFunds, loadMargin, loadEtfMargin, etfMerged]);
 
   // 行业仓位：前端模糊过滤行业名称（数据全量在内存，无需请求；支持拼音）
   const filteredIndustryData = useMemo(() => {
@@ -1437,8 +1446,8 @@ const PublicFundPage: React.FC = () => {
               options={[
                 { label: '基金全量', value: 'funds' },
                 { label: '个股全量', value: 'stocks' },
-                { label: '行业两融', value: 'margin' },
                 { label: 'ETF两融', value: 'etf' },
+                { label: '行业两融', value: 'margin' },
                 { label: '行业仓位', value: 'industry' },
               ]}
             />
@@ -1451,8 +1460,8 @@ const PublicFundPage: React.FC = () => {
                 prefix={<Search className="h-3.5 w-3.5 shrink-0 text-tertiary-text" />}
               />
             </div>
-            <Button variant="secondary" size="sm" disabled={isLoading} onClick={() => void load()} className="shrink-0 whitespace-nowrap">
-              <RefreshCw className={`mr-1.5 h-3.5 w-3.5 ${isLoading ? 'animate-spin' : ''}`} />
+            <Button variant="secondary" size="sm" disabled={anyLoading} onClick={handleRefresh} className="shrink-0 whitespace-nowrap">
+              <RefreshCw className={`mr-1.5 h-3.5 w-3.5 ${anyLoading ? 'animate-spin' : ''}`} />
               刷新
             </Button>
           </div>
