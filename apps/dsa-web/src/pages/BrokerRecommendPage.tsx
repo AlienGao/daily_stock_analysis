@@ -771,7 +771,7 @@ function StockHistoryExpandPanel({
       const calendarSpan = dayjs(preWindow.end, 'YYYYMMDD').diff(dayjs(preWindow.start, 'YYYYMMDD'), 'day') + 1;
       const days = Math.min(730, Math.max(150, Math.ceil(calendarSpan * 1.6) + 30));
       try {
-        const klines = await stocksApi.getHistory(tsCode, days, {
+        const { data: klines = [] } = await stocksApi.getHistory(tsCode, days, 'daily', {
           startDate: preWindow.start,
           endDate: preWindow.end,
         });
@@ -1837,8 +1837,8 @@ const BrokerRecommendPage: React.FC = () => {
         if (!nt) return <span className="text-xs text-tertiary-text">--</span>;
         // Tushare stk_nineturn：nine_up_turn=+9 表示上九转信号，nine_down_turn=-9 表示下九转信号，
         // up_count/down_count 会继续累计（可 >9），不能据此抑制 9 转信号
-        const showNineUp = nt.nine_up_turn > 0;
-        const showNineDown = nt.nine_down_turn < 0;
+        const showNineUp = (nt.nine_up_turn ?? 0) > 0;
+        const showNineDown = (nt.nine_down_turn ?? 0) < 0;
         if (showNineUp) return <span className="text-xs text-emerald-400 font-medium">上涨9转</span>;
         if (showNineDown) return <span className="text-xs text-red-400 font-medium">下跌9转</span>;
         if (nt.up_count || nt.down_count) return (

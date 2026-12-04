@@ -1,4 +1,6 @@
 import apiClient from './index';
+import { toCamelCase } from './utils';
+import { resolveActiveUiLanguage } from '../utils/format';
 
 export type ExtractItem = {
   code?: string | null;
@@ -12,15 +14,24 @@ export type ExtractFromImageResponse = {
   rawText?: string;
 };
 
-export type KLineItem = {
+export type StockKLineItem = {
   date: string;
   open: number;
   high: number;
   low: number;
   close: number;
-  volume: number;
-  amount?: number;
-  change_percent?: number;
+  volume?: number | null;
+  amount?: number | null;
+  changePercent?: number | null;
+};
+
+export type StockHistoryResponse = {
+  stockCode: string;
+  stockName?: string | null;
+  period: string;
+  data: StockKLineItem[];
+  priceAdjustment?: 'forward' | 'backward' | 'unadjusted' | 'unknown' | null;
+  ohlcSynthesized?: boolean | null;
 };
 
 export const stocksApi = {
@@ -60,24 +71,30 @@ export const stocksApi = {
       const data = response.data as { codes?: string[]; items?: ExtractItem[] };
       return { codes: data.codes ?? [], items: data.items };
     }
-    throw new Error('请提供文件或粘贴文本');
+    throw new Error(
+      resolveActiveUiLanguage() === 'en'
+        ? 'Please provide a file or paste text'
+        : '请提供文件或粘贴文本',
+    );
   },
 
   async getHistory(
     stockCode: string,
-    days = 90,
+    days = 60,
+    period: 'daily' | 'weekly' | 'monthly' = 'daily',
     range?: { startDate?: string; endDate?: string },
-  ): Promise<KLineItem[]> {
-    const response = await apiClient.get(`/api/v1/stocks/${stockCode}/history`, {
-      params: {
-        period: 'daily',
-        days,
-        start_date: range?.startDate,
-        end_date: range?.endDate,
+  ): Promise<StockHistoryResponse> {
+    const response = await apiClient.get<Record<string, unknown>>(
+      `/api/v1/stocks/${encodeURIComponent(stockCode)}/history`,
+      {
+        params: {
+          period,
+          days,
+          start_date: range?.startDate,
+          end_date: range?.endDate,
+        },
       },
-      timeout: 15000,
-    });
-    const data = response.data as { data?: KLineItem[]; klines?: KLineItem[] };
-    return data.data ?? data.klines ?? [];
+    );
+    return toCamelCase<StockHistoryResponse>(response.data);
   },
 };

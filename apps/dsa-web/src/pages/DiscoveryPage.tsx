@@ -11,7 +11,7 @@ import { AutoComplete, DatePicker, Table, Segmented } from 'antd';
 import dayjs from 'dayjs';
 import { AppPage, Button, EmptyState } from '../components/common';
 import { discoveryApi, type DiscoveryItem, type BacktestResponse, type TradeRecordItem, type ScanModeResponse, type StockScoreResponse, type FactorTopsResponse } from '../api/discovery';
-import { stocksApi, type KLineItem } from '../api/stocks';
+import { stocksApi, type StockKLineItem } from '../api/stocks';
 import { useStockIndex } from '../hooks/useStockIndex';
 import { searchStocks } from '../utils/searchStocks';
 
@@ -444,7 +444,7 @@ const StockKLineChart: React.FC<{ stockCode: string; height?: number; minHeight?
   const svgRef = useRef<SVGSVGElement>(null);
   const [hoverIdx, setHoverIdx] = useState<number | null>(null);
   const [width, setWidth] = useState(400);
-  const [klines, setKlines] = useState<KLineItem[]>([]);
+  const [klines, setKlines] = useState<StockKLineItem[]>([]);
   const [loading, setLoading] = useState(false);
   const [activeOverlays, setActiveOverlays] = useState<Set<ActiveOverlay>>(new Set(['boll']));
   const [period, setPeriod] = useState<'day' | 'week'>('day');
@@ -463,7 +463,7 @@ const StockKLineChart: React.FC<{ stockCode: string; height?: number; minHeight?
     setLoading(true);
     stocksApi
       .getHistory(stockCode, 500)
-      .then(data => { setKlines(data); setLoading(false); })
+      .then(res => { setKlines(res.data ?? []); setLoading(false); })
       .catch(() => setLoading(false));
   }, [stockCode]);
 
@@ -712,8 +712,8 @@ const StockKLineChart: React.FC<{ stockCode: string; height?: number; minHeight?
           {hoverIdx !== null && (() => {
             const d = raw[hoverIdx];
             const x = dayToX(hoverIdx);
-            const changePct = d.change_percent != null
-              ? d.change_percent
+            const changePct = d.changePercent != null
+              ? d.changePercent
               : ((d.close - d.open) / d.open * 100);
             const chgSign = changePct >= 0 ? '+' : '';
             const chgColor = changePct >= 0 ? '#ef4444' : '#10b981';

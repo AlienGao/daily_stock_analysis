@@ -11,7 +11,7 @@ import { AppPage, Card, StatCard, EmptyState, ApiErrorAlert } from '../component
 import { CandlestickMiniChart } from '../components/charts/CandlestickMiniChart';
 import { CapitalCurveTooltip, fmtMoney, fmtSignedPct, buildCapitalCurveChartMeta } from '../components/charts/CapitalCurveTooltip';
 import apiClient from '../api';
-import type { KLineItem } from '../api/stocks';
+import type { StockKLineItem } from '../api/stocks';
 import { stocksApi } from '../api/stocks';
 import type { ParsedApiError } from '../api/error';
 import { getParsedApiError } from '../api/error';
@@ -231,17 +231,17 @@ const BATCH_COMBOS_TASK_KEY = 'simple_factor_bt_batch_combos_task';
 // ── 交易记录 K 线展开 ──────────────────────────────────────────
 
 const TdKLinePanel: React.FC<{ stockCode: string; stockName: string }> = ({ stockCode, stockName }) => {
-  const [klines, setKlines] = useState<KLineItem[]>([]);
+  const [klines, setKlines] = useState<StockKLineItem[]>([]);
   const [loading, setLoading] = useState(true);
 
   useEffect(() => {
     let cancelled = false;
     setLoading(true);
     // 从 2026 年初至今
-    void stocksApi.getHistory(stockCode, 365, { startDate: '20260101' })
+    void stocksApi.getHistory(stockCode, 365, 'daily', { startDate: '20260101' })
       .then(resp => {
         if (!cancelled) {
-          setKlines(resp);
+          setKlines(resp.data ?? []);
           setLoading(false);
         }
       })

@@ -56,7 +56,7 @@ def _get_fetcher_manager():
     if _fetcher_singleton is None:
         with _fetcher_lock:
             if _fetcher_singleton is None:
-                from data_provider import DataFetcherManager
+                from data_provider.base import DataFetcherManager
                 _fetcher_singleton = DataFetcherManager()
     return _fetcher_singleton
 
@@ -143,6 +143,8 @@ def load_history_df(
     days: int = 60,
     target_date: Optional[date] = None,
     start_date: Optional[date] = None,
+    *,
+    min_records: Optional[int] = None,
 ) -> Tuple[Optional[pd.DataFrame], str]:
     """Load K-line history, DB first with DataFetcherManager fallback.
 
@@ -165,34 +167,45 @@ def load_history_df(
         frozen = get_frozen_target_date()
         end = frozen if frozen else date.today()
 
-    if start_date is not None:
+    range_query = start_date is not None
+    if range_query:
         start = start_date
         span_calendar = max((end - start).days + 1, 1)
         required_records = max(_CACHE_MIN_RECORDS, int(span_calendar * 0.45))
     else:
         # Calendar-day buffer: ~1.8x trading days + margin for long holidays
         start = end - timedelta(days=int(days * 1.8) + 10)
-        required_records = max(_CACHE_MIN_RECORDS, min(days, max(int(days * 0.6), 1)))
+        min_threshold = min_records if min_records is not None else max(int(days * 0.6), 1)
+        required_records = max(_CACHE_MIN_RECORDS, min(days, min_threshold))
 
-    range_query = start_date is not None
+    db_df: Optional[pd.DataFrame] = None
+    db_latest_date = date.min
 
-    # 显式区间（如金股近 6 月）不走 DB 快捷路径，避免只命中近月残缺缓存
-    if not range_query:
-        try:
-            db = get_db()
-            _code, bars = _select_best_bars(db, stock_code, start, end, identity)
-            latest_date = max((_bar_date(bar) for bar in bars), default=date.min)
-            if bars and latest_date >= end and len(bars) >= required_records:
-                df = pd.DataFrame([b.to_dict() for b in bars])
-                logger.debug(
-                    "load_history_df(%s): %d bars from DB [%s..%s], requested %d",
-                    stock_code, len(df), start, end, days,
-                )
-                return df, "db_cache"
-        except HistoryIdentityError:
-            raise
-        except Exception as e:
-            logger.debug("load_history_df(%s): DB read failed: %s", stock_code, e)
+    # --- 1. DB lookup (canonical code, then prefix-stripped fallback) ------
+    # 显式区间（如金股近 6 月）不提前返回，避免只命中近月残缺缓存；
+    # DB 结果仍保留作网络失败时的兜底。
+    try:
+        db = get_db()
+        _code, bars = _select_best_bars(db, stock_code, start, end, identity)
+        latest_date = max((_bar_date(bar) for bar in bars), default=date.min)
+        if bars:
+            db_df = pd.DataFrame([b.to_dict() for b in bars])
+            db_latest_date = latest_date
+        if (
+            not range_query
+            and bars
+            and latest_date >= end
+            and len(bars) >= required_records
+        ):
+            logger.debug(
+                "load_history_df(%s): %d bars from DB [%s..%s], requested %d",
+                stock_code, len(db_df), start, end, days,
+            )
+            return db_df, "db_cache"
+    except HistoryIdentityError:
+        raise
+    except Exception as e:
+        logger.debug("load_history_df(%s): DB read failed: %s", stock_code, e)
 
     # --- 2. Network fallback via singleton DataFetcherManager -------------
     fallback_kwargs = {}
@@ -210,15 +223,39 @@ def load_history_df(
                 **fallback_kwargs,
             )
         else:
-            df, source = manager.get_daily_data(stock_code, days=days, **fallback_kwargs)
+            df, source = manager.get_daily_data(
+                stock_code,
+                end_date=end.isoformat(),
+                days=days,
+                **fallback_kwargs,
+            )
         if df is not None and not df.empty:
-            if range_query and "date" in df.columns:
-                dt = pd.to_datetime(df["date"], errors="coerce")
-                mask = (dt.dt.date >= start) & (dt.dt.date <= end)
-                df = df.loc[mask].copy()
-            if not df.empty:
+            fetched_latest_date = date.min
+            if "date" in df.columns:
+                parsed_dates = pd.to_datetime(df["date"], errors="coerce").dt.date
+                if range_query:
+                    df = df[
+                        parsed_dates.notna()
+                        & (parsed_dates >= start)
+                        & (parsed_dates <= end)
+                    ].reset_index(drop=True)
+                elif bool((parsed_dates.notna() & (parsed_dates > end)).any()):
+                    df = df[parsed_dates.isna() | (parsed_dates <= end)].reset_index(drop=True)
+                if not df.empty:
+                    parsed_dates = pd.to_datetime(df["date"], errors="coerce").dt.date
+                    valid_dates = parsed_dates.dropna()
+                    if not valid_dates.empty:
+                        fetched_latest_date = valid_dates.max()
+            if not df.empty and (
+                range_query
+                or db_df is None
+                or (fetched_latest_date, len(df)) >= (db_latest_date, len(db_df))
+            ):
                 return df, source
     except Exception as e:
         logger.warning("load_history_df(%s): DataFetcherManager failed: %s", stock_code, e)
+
+    if db_df is not None and not db_df.empty:
+        return db_df, ("db_cache" if db_latest_date >= end else "db_cache_stale")
 
     return None, "none"

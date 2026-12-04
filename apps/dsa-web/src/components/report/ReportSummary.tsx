@@ -84,7 +84,15 @@ export const ReportSummary: React.FC<ReportSummaryProps> = ({
       />
 
       {/* 策略点位区 */}
-      <ReportStrategy strategy={strategy} language={reportLanguage} />
+      <ReportStrategy
+        strategy={strategy}
+        language={reportLanguage}
+        recordId={recordId}
+        stockCode={meta.stockCode}
+        currentPrice={meta.currentPrice}
+        historical={isHistory}
+        reportDate={meta.createdAt}
+      />
 
       {/* 命中交易技能区 */}
       <ReportMatchedSkills matchedSkills={matchedSkills} language={reportLanguage} />

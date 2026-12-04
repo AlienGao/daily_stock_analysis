@@ -32,7 +32,14 @@ describe('SidebarNav', () => {
 
     expect(screen.getByRole('link', { name: '选股' })).toHaveAttribute('href', '/screening');
     const hrefs = screen.getAllByRole('link').map((link) => link.getAttribute('href'));
-    expect(hrefs.slice(0, 4)).toEqual(['/', '/discovery', '/factor-backtest', '/factor-tuning']);
+    expect(hrefs.slice(0, 6)).toEqual([
+      '/',
+      '/discovery',
+      '/hk-monitor',
+      '/simple-factor-backtest',
+      '/public-fund',
+      '/broker-recommend',
+    ]);
   });
 
   it('shows the shared completion badge only when chat completion is pending', () => {

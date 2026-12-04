@@ -10,7 +10,7 @@ import type { ResearchArtifact } from './researchArtifact';
 export type StockReportType = 'simple' | 'detailed' | 'full' | 'brief';
 export type ReportType = StockReportType | 'market_review';
 export type AnalysisPhase = 'auto' | 'premarket' | 'intraday' | 'postmarket';
-export type MarketReviewRegion = 'cn' | 'hk' | 'us' | 'jp' | 'kr' | 'tw';
+export type MarketReviewRegion = 'cn' | 'hk' | 'us' | 'jp' | 'kr' | 'tw' | 'au';
 
 export interface AnalysisRequest {
   stockCode?: string;
@@ -271,6 +271,12 @@ export interface MarketReviewIndex {
   volume?: number;
   amount?: number;
   amplitude?: number;
+  /**
+   * Optional one-line comment from the LLM appendix; absent on legacy records.
+   * Note: there is deliberately no MA-status field — index quotes carry no
+   * moving-average input, so a model-provided standing would be unverifiable.
+   */
+  comment?: string | null;
 }
 
 export interface MarketReviewBreadth {
@@ -281,6 +287,37 @@ export interface MarketReviewBreadth {
   limitDownCount?: number;
   totalAmount?: number;
   turnoverUnit?: string;
+  /** Optional deterministic/LLM breadth-vs-index divergence diagnosis. */
+  divergenceDiagnosis?: string | null;
+}
+
+/** Issue #1584: one-glance market summary (all fields optional, null when missing). */
+export interface MarketReviewSummary {
+  temperature?: number | null;
+  marketStatus?: string | null;
+  positionAdvice?: string | null;
+  coreConclusion?: string | null;
+}
+
+export interface MarketReviewStyleRotation {
+  signal?: string | null;
+  comment?: string | null;
+}
+
+export interface MarketReviewCatalyst {
+  title?: string;
+  direction?: 'bullish' | 'bearish' | 'neutral' | string | null;
+  scope?: string | null;
+  persistence?: string | null;
+  /** Whether the market has already priced the catalyst in; null when unknown. */
+  digested?: boolean | null;
+}
+
+export interface MarketReviewNextDayPlan {
+  watchlist?: string[] | null;
+  positionAdvice?: string | null;
+  invalidation?: string | null;
+  notes?: string | null;
 }
 
 export interface MarketReviewPayload {
@@ -302,6 +339,12 @@ export interface MarketReviewPayload {
   sections?: MarketReviewPayloadSection[];
   markets?: Record<string, MarketReviewPayload>;
   markdownReport?: string;
+  /** ---- Issue #1584 optional structured enhancements (absent on legacy records) ---- */
+  summary?: MarketReviewSummary | null;
+  styleRotation?: MarketReviewStyleRotation | null;
+  catalysts?: MarketReviewCatalyst[] | null;
+  nextDayPlan?: MarketReviewNextDayPlan | null;
+  crossMarketNote?: string | null;
 }
 
 export type AnalysisContextPackBlockStatus =
@@ -625,6 +668,31 @@ export interface StockBarItem {
 export interface StockBarResponse {
   total: number;
   items: StockBarItem[];
+}
+
+// ============ Daily History Types (issue #1661 首页历史区日期回看) ============
+
+export interface DailyHistoryItem {
+  id: number;
+  code: string;
+  name?: string;
+  reportType?: string;
+  sentimentScore?: number | null;
+  sentimentLabel?: string | null;
+  operationAdvice?: string | null;
+  action?: DecisionAction | null;
+  actionLabel?: string | null;
+  trendPrediction?: string | null;
+  isLatest: boolean;
+  analysisCount: number;
+  createdAt?: string;
+}
+
+export interface DailyHistoryListResponse {
+  total: number;
+  page: number;
+  limit: number;
+  items: DailyHistoryItem[];
 }
 
 // ============ Error Types ============
