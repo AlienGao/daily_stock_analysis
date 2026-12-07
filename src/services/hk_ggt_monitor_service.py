@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import logging
 import math
+import time as _time
 from datetime import datetime, time, timedelta
 from typing import Any, Dict, List, Optional
 from zoneinfo import ZoneInfo
@@ -342,6 +343,9 @@ def _afternoon_rise_info(bars: List[Any]) -> Optional[Dict[str, Any]]:
     }
 
 
+SNAPSHOT_CACHE_TTL_SEC = 30
+
+
 class HkGgtMonitorService:
     """港股通成分监控服务。"""
 
@@ -352,6 +356,8 @@ class HkGgtMonitorService:
     ) -> None:
         self._db = db or DatabaseManager()
         self._config = config or get_config()
+        self._snapshot_cache: Optional[Dict[str, Any]] = None
+        self._snapshot_cache_ts: float = 0.0
 
     def _watchlist_codes(self) -> set[str]:
         configured_hk_codes = getattr(self._config, "hk_list", None) or []
@@ -515,7 +521,27 @@ class HkGgtMonitorService:
         }
 
     def get_realtime_snapshot(self, trade_date: Optional[str] = None) -> Dict[str, Any]:
-        """返回最新分钟价及按日内连续分钟下跌计算的回撤排名。"""
+        """返回最新分钟价及按日内连续分钟下跌计算的回撤排名。
+
+        实时快照需全量读取当日 ~500 只成份股的分钟 bar（约 16 万行）并在内存计算
+        回撤/涨幅榜，单次 3-4 秒。前端每 60 秒轮询 + 页面加载即拉，这里加 30 秒
+        缓存做合并（仅缓存默认当日快照；显式传 trade_date 的调用不缓存，供回测/测试用）。
+        """
+        if trade_date is None:
+            now = _time.time()
+            if (
+                self._snapshot_cache is not None
+                and now - self._snapshot_cache_ts < SNAPSHOT_CACHE_TTL_SEC
+            ):
+                return self._snapshot_cache
+            result = self._build_realtime_snapshot()
+            self._snapshot_cache = result
+            self._snapshot_cache_ts = now
+            return result
+        return self._build_realtime_snapshot(trade_date=trade_date)
+
+    def _build_realtime_snapshot(self, trade_date: Optional[str] = None) -> Dict[str, Any]:
+        """构建实时快照（无缓存）。"""
         resolved_date = self.resolve_trade_date(trade_date)
         component_date = self._db.get_latest_hk_ggt_trade_date()
         components = self._db.list_hk_ggt_components(component_date) if component_date else []

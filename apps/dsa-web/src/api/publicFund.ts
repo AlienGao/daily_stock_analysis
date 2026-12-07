@@ -47,6 +47,7 @@ export async function fetchPortfolioTop(
       ...(sortBy ? { sort_by: sortBy, sort_order: sortOrder } : {}),
       ...(keyword ? { keyword } : {}),
     },
+    timeout: 90_000, // 冷缓存首次聚合百万行持仓较慢，放宽默认 30s
   });
   return resp.data;
 }
@@ -96,6 +97,7 @@ export async function fetchPortfolioIndustry(
 ): Promise<PublicFundIndustryResponse> {
   const resp = await apiClient.get<PublicFundIndustryResponse>('/api/v1/public-fund/portfolio-industry', {
     params: { top_stocks: topStocks },
+    timeout: 90_000,
   });
   return resp.data;
 }
@@ -112,6 +114,7 @@ export type PublicFundIndustryMarginResponse = {
 export async function fetchIndustryMargin(days = 30): Promise<PublicFundIndustryMarginResponse> {
   const resp = await apiClient.get<PublicFundIndustryMarginResponse>('/api/v1/public-fund/industry-margin', {
     params: { days },
+    timeout: 90_000,
   });
   return resp.data;
 }
@@ -135,7 +138,46 @@ export async function fetchIndustryMarginStocks(
 ): Promise<PublicFundIndustryStocksMarginResponse> {
   const resp = await apiClient.get<PublicFundIndustryStocksMarginResponse>(
     '/api/v1/public-fund/industry-margin-stocks',
-    { params: { industry, days } },
+    { params: { industry, days }, timeout: 90_000 },
+  );
+  return resp.data;
+}
+
+// ── 行业融资余额逐日趋势（margin_detail 现场聚合，2023 年至今全量） ──
+export type PublicFundIndustryMarginTrendItem = {
+  industry: string;
+  values: Record<string, number | null>; // 日期 → 行业融资余额合计（亿元）
+};
+
+export type PublicFundIndustryMarginTrendResponse = {
+  start_date: string;
+  latest_date: string;
+  dates: string[]; // 交易日（升序，YYYY-MM-DD）
+  items: PublicFundIndustryMarginTrendItem[]; // 按最新余额降序
+};
+
+export async function fetchIndustryMarginTrend(): Promise<PublicFundIndustryMarginTrendResponse> {
+  const resp = await apiClient.get<PublicFundIndustryMarginTrendResponse>(
+    '/api/v1/public-fund/industry-margin-trend',
+    { timeout: 90_000 }, // 冷查询现场聚合 2-3 秒，放宽默认 30s
+  );
+  return resp.data;
+}
+
+// ── 指定分组 ETF 融资余额逐日合计趋势 ──────────────────────────
+export type PublicFundEtfMarginTrendResponse = {
+  group: string;
+  etf_count: number; // 该组 ETF 数量（「全部」为全部 ETF 数）
+  start_date: string;
+  latest_date: string;
+  dates: string[]; // 交易日（升序，YYYY-MM-DD）
+  values: Record<string, number | null>; // 日期 → 该组 ETF 融资余额合计（亿元）
+};
+
+export async function fetchEtfMarginTrend(group: string): Promise<PublicFundEtfMarginTrendResponse> {
+  const resp = await apiClient.get<PublicFundEtfMarginTrendResponse>(
+    '/api/v1/public-fund/etf-margin-trend',
+    { params: { group }, timeout: 90_000 },
   );
   return resp.data;
 }
@@ -166,6 +208,7 @@ export type PublicFundEtfMarginResponse = {
 export async function fetchEtfMargin(days = 30, merged = false): Promise<PublicFundEtfMarginResponse> {
   const resp = await apiClient.get<PublicFundEtfMarginResponse>('/api/v1/public-fund/etf-margin', {
     params: { days, merged },
+    timeout: 90_000,
   });
   return resp.data;
 }
@@ -190,7 +233,7 @@ export async function fetchIndustryTrend(
 ): Promise<PublicFundIndustryTrendResponse> {
   const resp = await apiClient.get<PublicFundIndustryTrendResponse>(
     '/api/v1/public-fund/portfolio-industry-trend',
-    { params: { industry } },
+    { params: { industry }, timeout: 90_000 },
   );
   return resp.data;
 }
@@ -237,6 +280,7 @@ export async function fetchNavOverview(
       ...(sortBy ? { sort_by: sortBy, sort_order: sortOrder } : {}),
       ...(keyword ? { keyword } : {}),
     },
+    timeout: 90_000, // 冷缓存全量涨跌幅计算约 15-20s（通常命中兜底缓存秒回），放宽默认 30s
   });
   return resp.data;
 }
@@ -266,7 +310,7 @@ export async function fetchFundPortfolioDetail(
 ): Promise<PublicFundPortfolioDetailResponse> {
   const resp = await apiClient.get<PublicFundPortfolioDetailResponse>(
     '/api/v1/public-fund/portfolio-fund-detail',
-    { params: { ts_code: tsCode } },
+    { params: { ts_code: tsCode }, timeout: 90_000 },
   );
   return resp.data;
 }

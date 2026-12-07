@@ -1,22 +1,26 @@
 import type React from 'react';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { Input, Segmented, Table } from 'antd';
+import { Input, Segmented, Select, Table } from 'antd';
 import type { ColumnsType } from 'antd/es/table';
 import { pinyin } from 'pinyin-pro';
-import { Line, LineChart, ResponsiveContainer, Tooltip, XAxis, YAxis } from 'recharts';
+import { Brush, Legend, Line, LineChart, ReferenceDot, ReferenceLine, ResponsiveContainer, Tooltip, XAxis, YAxis } from 'recharts';
 import { Landmark, Loader2, RefreshCw, Search } from 'lucide-react';
 import { AppPage, Button, EmptyState } from '../components/common';
 import {
   fetchEtfMargin,
+  fetchEtfMarginTrend,
   fetchFundPortfolioDetail,
   fetchIndustryMargin,
   fetchIndustryMarginStocks,
+  fetchIndustryMarginTrend,
   fetchIndustryTrend,
   fetchNavOverview,
   fetchPortfolioIndustry,
   fetchPortfolioTop,
+  type PublicFundEtfMarginTrendResponse,
   type PublicFundIndustryItem,
   type PublicFundIndustryMarginResponse,
+  type PublicFundIndustryMarginTrendResponse,
   type PublicFundIndustryResponse,
   type PublicFundIndustryStocksMarginResponse,
   type PublicFundIndustryTrendPoint,
@@ -773,6 +777,586 @@ const IndustryTrendChart: React.FC<{ industry: string }> = ({ industry }) => {
   );
 };
 
+// ── 两融趋势折线图（2025 年至今融资余额，行业多线 / ETF 分组单线） ──
+
+const TREND_COLORS = [
+  '#f87171', '#38bdf8', '#fbbf24', '#4ade80', '#c084fc', '#fb923c',
+  '#22d3ee', '#a3e635', '#f472b6', '#60a5fa', '#e879f9', '#34d399',
+  '#f97316', '#818cf8', '#facc15', '#94a3b8',
+];
+
+const industryMarginTrendCache = new Map<string, PublicFundIndustryMarginTrendResponse>();
+const etfMarginTrendCache = new Map<string, PublicFundEtfMarginTrendResponse>();
+
+// 默认刷选窗口：最近 1 年（cutoff = 最新交易日 - 1 年）
+const _defaultBrushRange = (dates: string[]): { startIndex: number; endIndex: number } | null => {
+  if (dates.length === 0) return null;
+  const latest = dates[dates.length - 1];
+  const cutoff = new Date(`${latest}T00:00:00`);
+  cutoff.setFullYear(cutoff.getFullYear() - 1);
+  const p = (n: number) => String(n).padStart(2, '0');
+  const cutoffStr = `${cutoff.getFullYear()}-${p(cutoff.getMonth() + 1)}-${p(cutoff.getDate())}`;
+  const idx = dates.findIndex((d) => d >= cutoffStr);
+  return { startIndex: idx >= 0 ? idx : 0, endIndex: dates.length - 1 };
+};
+
+// 快测页同款时间刷选滑块（受控 Brush，暗色样式）
+const MarginTrendBrush: React.FC<{
+  range: { startIndex: number; endIndex: number } | null;
+  onChange: (r: { startIndex: number; endIndex: number }) => void;
+}> = ({ range, onChange }) => (
+  <Brush
+    dataKey="date"
+    height={24}
+    stroke="#444"
+    fill="#1a1a2e"
+    alwaysShowText
+    travellerWidth={8}
+    tickFormatter={(v: string) => v.slice(2)}
+    startIndex={range?.startIndex}
+    endIndex={range?.endIndex}
+    onChange={(e) => {
+      if (e.startIndex != null && e.endIndex != null && e.endIndex >= e.startIndex) {
+        onChange({ startIndex: e.startIndex, endIndex: e.endIndex });
+      }
+    }}
+  />
+);
+
+// 线性插值分位数（0~1）
+const _percentile = (values: number[], p: number): number | null => {
+  if (values.length === 0) return null;
+  const sorted = [...values].sort((a, b) => a - b);
+  const idx = (sorted.length - 1) * p;
+  const lo = Math.floor(idx);
+  const hi = Math.ceil(idx);
+  return sorted[lo] + (sorted[hi] - sorted[lo]) * (idx - lo);
+};
+
+// 历史 10% / 90% 分位参考线（低位青色 / 高位橙色，同 VIX 3% 分位线风格）
+// 标签放左侧：右侧常被最近月末的融资余额标注占用，放右会重叠
+// 注意：recharts 的 ReferenceLine 会被 Y 轴 domain 裁剪，分位值需并入 YAxis domain 才能显示
+const PercentileRefLines: React.FC<{ p10: number | null; p90: number | null }> = ({ p10, p90 }) => {
+  if (p10 == null || p90 == null) return null;
+  return (
+    <>
+      <ReferenceLine
+        y={p10}
+        stroke="#22d3ee"
+        strokeDasharray="2 4"
+        label={{ value: `10%分位 ${p10.toFixed(1)}`, position: 'insideBottomLeft', fill: '#22d3ee', fontSize: 11 }}
+      />
+      <ReferenceLine
+        y={p90}
+        stroke="#fb923c"
+        strokeDasharray="2 4"
+        label={{ value: `90%分位 ${p90.toFixed(1)}`, position: 'insideTopLeft', fill: '#fb923c', fontSize: 11 }}
+      />
+    </>
+  );
+};
+
+// 两融趋势图自定义 Tooltip：每条线一行「余额（日环比）」，月末点位追加「当月变化」（红增绿跌）
+// 兼容两种数据：单线（ETF 合计，chg/monthChg 直接在行上）与多线（行业，字段为 `${行业}__chg` 等后缀）
+const MarginTrendTooltip: React.FC<{
+  active?: boolean;
+  payload?: { name?: unknown; color?: string; payload?: Record<string, unknown> }[];
+  label?: string | number;
+}> = ({ active, payload, label }) => {
+  if (!active || !payload?.length) return null;
+  const rows = payload
+    .map((item) => {
+      const name = String(item.name ?? '');
+      const row = item.payload ?? {};
+      const num = (v: unknown): number | null => (typeof v === 'number' ? v : null);
+      return {
+        name,
+        color: item.color ?? '#ddd',
+        value: num(row.value ?? row[name]),
+        chg: num(row[`${name}__chg`] ?? row.chg),
+        monthChg: num(row[`${name}__monthChg`] ?? row.monthChg),
+        monthPct: num(row[`${name}__monthPct`] ?? row.monthPct),
+      };
+    })
+    .filter((r) => r.value != null);
+  if (rows.length === 0) return null;
+  return (
+    <div
+      style={{
+        background: '#1a1a2e',
+        border: '1px solid #2a2a3e',
+        borderRadius: 4,
+        fontSize: 12,
+        padding: '6px 10px',
+      }}
+    >
+      <div style={{ color: '#ccc', marginBottom: 2 }}>{label}</div>
+      {rows.map((r) => (
+        <div key={r.name}>
+          <div style={{ color: r.color }}>
+            {r.name}：{r.value!.toLocaleString('zh-CN', { maximumFractionDigits: 0 })} 亿
+            {r.chg != null ? `（${r.chg > 0 ? '+' : ''}${r.chg.toFixed(2)}%）` : ''}
+          </div>
+          {r.monthChg != null && (
+            <div style={{ color: r.monthChg > 0 ? '#ef4444' : '#22c55e', paddingLeft: 8, fontSize: 11 }}>
+              当月变化：{r.monthChg > 0 ? '+' : ''}
+              {r.monthChg.toFixed(1)} 亿（{r.monthPct != null && r.monthPct > 0 ? '+' : ''}
+              {(r.monthPct ?? 0).toFixed(1)}%）较上月末
+            </div>
+          )}
+        </div>
+      ))}
+    </div>
+  );
+};
+
+// 行业两融趋势：多折线，Select 多选控制展示（默认最新交易日融资余额前三行业）
+const IndustryMarginTrendChart: React.FC = () => {
+  const [resp, setResp] = useState<PublicFundIndustryMarginTrendResponse | null>(
+    industryMarginTrendCache.get('default') ?? null,
+  );
+  const [isLoading, setIsLoading] = useState(!industryMarginTrendCache.has('default'));
+  const [selected, setSelected] = useState<string[] | null>(null); // null = 默认前三行业
+  const [brushRange, setBrushRange] = useState<{ startIndex: number; endIndex: number } | null>(null);
+
+  useEffect(() => {
+    const cached = industryMarginTrendCache.get('default');
+    if (cached) {
+      setResp(cached);
+      setIsLoading(false);
+      return;
+    }
+    let alive = true;
+    setIsLoading(true);
+    fetchIndustryMarginTrend()
+      .then((r) => {
+        if (alive) {
+          industryMarginTrendCache.set('default', r);
+          setResp(r);
+        }
+      })
+      .catch(() => {})
+      .finally(() => {
+        if (alive) setIsLoading(false);
+      });
+    return () => {
+      alive = false;
+    };
+  }, []);
+
+  // 数据就绪后默认刷选近 1 年（下方滑块可调整区间）
+  useEffect(() => {
+    setBrushRange(resp ? _defaultBrushRange(resp.dates) : null);
+  }, [resp]);
+
+  // 默认展示：最新交易日融资余额前三的行业
+  const defaultChosen = useMemo(() => {
+    if (!resp) return [];
+    const latest = resp.latest_date;
+    return resp.items
+      .map((i) => ({ industry: i.industry, v: i.values[latest] }))
+      .filter((x): x is { industry: string; v: number } => x.v != null)
+      .sort((a, b) => b.v - a.v)
+      .slice(0, 3)
+      .map((x) => x.industry);
+  }, [resp]);
+  const chosen = selected ?? defaultChosen;
+
+  // 每行业月末（当月最后交易日）融资余额较上月末的变化（全行业计算，与所选行业无关，
+  // 保证 data 引用稳定：切换行业不会重建数据数组，recharts Brush 才不会重置刷选窗口）
+  const monthMarksAll = useMemo(() => {
+    if (!resp) return [];
+    const out: {
+      date: string; industry: string; value: number; chg: number; pct: number; idx: number;
+    }[] = [];
+    for (const item of resp.items) {
+      const values = item.values;
+      const byMonth = new Map<string, { date: string; value: number; idx: number }>();
+      for (let i = 0; i < resp.dates.length; i++) {
+        const d = resp.dates[i];
+        const v = values[d];
+        if (v == null) continue;
+        const key = d.slice(0, 7);
+        const cur = byMonth.get(key);
+        if (!cur || d > cur.date) byMonth.set(key, { date: d, value: v, idx: i });
+      }
+      let prev: number | null = null;
+      const sorted = [...byMonth.values()].sort((a, b) => (a.date < b.date ? -1 : 1));
+      for (const m of sorted) {
+        if (prev != null && prev > 0) {
+          out.push({
+            date: m.date,
+            industry: item.industry,
+            value: m.value,
+            chg: m.value - prev,
+            pct: (m.value / prev - 1) * 100,
+            idx: m.idx,
+          });
+        }
+        prev = m.value;
+      }
+    }
+    return out;
+  }, [resp]);
+
+  // 月末圆点：只保留所选行业 + 刷选窗口内的；行业较多时（>5）不画，避免杂乱
+  const visibleMarks = useMemo(() => {
+    if (!brushRange || chosen.length > 5) return [];
+    const { startIndex, endIndex } = brushRange;
+    return monthMarksAll.filter(
+      (m) => chosen.includes(m.industry) && m.idx >= startIndex && m.idx <= endIndex,
+    );
+  }, [monthMarksAll, brushRange, chosen]);
+
+  // 月末变化查询表：`${行业}|${日期}` → {chg,pct}
+  const monthKeyMap = useMemo(() => {
+    const map = new Map<string, { chg: number; pct: number }>();
+    for (const m of monthMarksAll) map.set(`${m.industry}|${m.date}`, { chg: m.chg, pct: m.pct });
+    return map;
+  }, [monthMarksAll]);
+
+  // 单选行业时的历史 10%/90% 分位参考线（多线时各行业分位不同，不显示避免混乱）
+  const singleIndustryPct = useMemo(() => {
+    if (!resp || chosen.length !== 1) return { p10: null, p90: null };
+    const item = resp.items.find((i) => i.industry === chosen[0]);
+    if (!item) return { p10: null, p90: null };
+    const vals = Object.values(item.values).filter((v): v is number => v != null);
+    return { p10: _percentile(vals, 0.1), p90: _percentile(vals, 0.9) };
+  }, [resp, chosen]);
+  // 全行业行数据（含各行业日环比与月末变化后缀字段），仅随 resp 变化重建
+  const data = useMemo(() => {
+    if (!resp) return [];
+    const maps = new Map(resp.items.map((i) => [i.industry, i.values]));
+    const rows = resp.dates.map((d) => {
+      const row: Record<string, number | string | null> = { date: d };
+      for (const [ind, values] of maps) row[ind] = values[d] ?? null;
+      return row;
+    });
+    for (const [ind] of maps) {
+      let prev: number | null = null;
+      for (const row of rows) {
+        const v = row[ind] as number | null;
+        row[`${ind}__chg`] =
+          v != null && prev != null && prev > 0 ? (v / prev - 1) * 100 : null;
+        const mm = monthKeyMap.get(`${ind}|${row.date}`);
+        row[`${ind}__monthChg`] = mm?.chg ?? null;
+        row[`${ind}__monthPct`] = mm?.pct ?? null;
+        if (v != null) prev = v;
+      }
+    }
+    return rows;
+  }, [resp, monthKeyMap]);
+
+  // 月度融资余额比例涨幅前 5 行业（较上月末，按月倒序取 12 个月）
+  const monthlyTop = useMemo(() => {
+    const byMonth = new Map<string, { industry: string; pct: number; chg: number }[]>();
+    for (const m of monthMarksAll) {
+      const key = m.date.slice(0, 7);
+      const list = byMonth.get(key) ?? [];
+      list.push({ industry: m.industry, pct: m.pct, chg: m.chg });
+      byMonth.set(key, list);
+    }
+    return [...byMonth.entries()]
+      .sort((a, b) => (a[0] < b[0] ? 1 : -1))
+      .slice(0, 12)
+      .map(([month, list]) => ({
+        month,
+        top: [...list].sort((a, b) => b.pct - a.pct).slice(0, 5),
+      }));
+  }, [monthMarksAll]);
+
+  if (isLoading) {
+    return (
+      <div className="flex items-center py-3 text-xs text-secondary-text">
+        <Loader2 className="mr-1.5 h-3.5 w-3.5 animate-spin" />
+        加载行业融资余额趋势…
+      </div>
+    );
+  }
+  if (!resp || resp.dates.length < 2) return null;
+  return (
+    <div className="rounded-lg border border-tertiary-text/20 px-3 py-2">
+      <div className="mb-1 flex flex-wrap items-center justify-between gap-2">
+        <span className="text-xs font-medium text-foreground">
+          行业融资余额变化（亿元）· 数据自 {resp.start_date}，默认近 1 年 ·
+          最新交易日 <span className="font-mono">{resp.latest_date}</span>
+        </span>
+        <Select<string[]>
+          mode="multiple"
+          size="small"
+          value={chosen}
+          onChange={(v) => setSelected(v)}
+          placeholder="选择行业"
+          maxTagCount="responsive"
+          style={{ minWidth: 260 }}
+          options={resp.items.map((i) => ({ label: i.industry, value: i.industry }))}
+        />
+      </div>
+      <ResponsiveContainer width="100%" height={240}>
+        <LineChart data={data} margin={{ top: 8, right: 16, bottom: 0, left: 0 }}>
+          <XAxis
+            dataKey="date"
+            tick={{ fontSize: 10 }}
+            tickFormatter={(v: string) => v.slice(2)}
+            interval="preserveStartEnd"
+            minTickGap={48}
+          />
+          <YAxis
+            width={54}
+            tick={{ fontSize: 10 }}
+            tickFormatter={(v: number) => v.toLocaleString('zh-CN')}
+            domain={[
+              (min: number) => (singleIndustryPct.p10 != null ? Math.min(min, singleIndustryPct.p10) : min),
+              (max: number) => (singleIndustryPct.p90 != null ? Math.max(max, singleIndustryPct.p90) : max),
+            ]}
+          />
+          <Tooltip content={<MarginTrendTooltip />} cursor={{ stroke: '#3a3a52', strokeDasharray: '3 3' }} />
+          <Legend wrapperStyle={{ fontSize: 10 }} iconSize={8} />
+          {chosen.map((ind, i) => (
+            <Line
+              key={ind}
+              type="monotone"
+              dataKey={ind}
+              stroke={TREND_COLORS[i % TREND_COLORS.length]}
+              strokeWidth={1.6}
+              dot={false}
+              activeDot={{ r: 3 }}
+              connectNulls
+            />
+          ))}
+          {visibleMarks.map((m) => {
+            const ci = chosen.indexOf(m.industry);
+            return (
+              <ReferenceDot
+                key={`${m.industry}|${m.date}`}
+                x={m.date}
+                y={m.value}
+                r={3}
+                fill={ci >= 0 ? TREND_COLORS[ci % TREND_COLORS.length] : '#94a3b8'}
+                stroke="none"
+              />
+            );
+          })}
+          {singleIndustryPct.p10 != null && singleIndustryPct.p90 != null && (
+            <PercentileRefLines p10={singleIndustryPct.p10} p90={singleIndustryPct.p90} />
+          )}
+          <MarginTrendBrush range={brushRange} onChange={setBrushRange} />
+        </LineChart>
+      </ResponsiveContainer>
+      {/* 月度融资余额比例涨幅前 5 行业 */}
+      {monthlyTop.length > 0 && (
+        <div className="mt-2 border-t border-tertiary-text/20 pt-2">
+          <div className="mb-1 text-[11px] text-tertiary-text">
+            月度融资余额涨幅前 5 行业（较上月末，按月倒序取近 12 个月）
+          </div>
+          <div className="space-y-1">
+            {monthlyTop.map((mo) => (
+              <div key={mo.month} className="flex items-start gap-3 text-[11px]">
+                <span className="w-12 shrink-0 font-mono text-tertiary-text">{mo.month}</span>
+                <div className="flex flex-1 flex-wrap gap-x-4 gap-y-0.5">
+                  {mo.top.map((t, i) => (
+                    <span key={t.industry} className="whitespace-nowrap">
+                      <span className="text-tertiary-text">{i + 1}. </span>
+                      <span className="text-foreground">{t.industry}</span>
+                      <span style={{ color: t.pct > 0 ? '#ef4444' : '#22c55e' }}>
+                        {' '}
+                        {t.pct > 0 ? '+' : ''}
+                        {t.pct.toFixed(1)}%
+                      </span>
+                    </span>
+                  ))}
+                </div>
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
+    </div>
+  );
+};
+
+// ETF 两融趋势：当前分组每日合计单折线，随分组 Tab 联动
+const EtfMarginTrendChart: React.FC<{ group: string }> = ({ group }) => {
+  const [resp, setResp] = useState<PublicFundEtfMarginTrendResponse | null>(
+    etfMarginTrendCache.get(group) ?? null,
+  );
+  const [isLoading, setIsLoading] = useState(!etfMarginTrendCache.has(group));
+  const [brushRange, setBrushRange] = useState<{ startIndex: number; endIndex: number } | null>(null);
+
+  useEffect(() => {
+    const cached = etfMarginTrendCache.get(group);
+    if (cached) {
+      setResp(cached);
+      setIsLoading(false);
+      return;
+    }
+    let alive = true;
+    setIsLoading(true);
+    fetchEtfMarginTrend(group)
+      .then((r) => {
+        if (alive) {
+          etfMarginTrendCache.set(group, r);
+          setResp(r);
+        }
+      })
+      .catch(() => {})
+      .finally(() => {
+        if (alive) setIsLoading(false);
+      });
+    return () => {
+      alive = false;
+    };
+  }, [group]);
+
+  // 数据/分组变化后默认刷选近 3 个月
+  useEffect(() => {
+    setBrushRange(resp ? _defaultBrushRange(resp.dates) : null);
+  }, [resp]);
+
+  // 每月末（当月最后一个交易日）融资余额较上月末的变化
+  const monthMarks = useMemo(() => {
+    if (!resp) return [];
+    const byMonth = new Map<string, { date: string; value: number; idx: number }>();
+    for (let i = 0; i < resp.dates.length; i++) {
+      const d = resp.dates[i];
+      const v = resp.values[d];
+      if (v == null) continue;
+      const key = d.slice(0, 7);
+      const cur = byMonth.get(key);
+      if (!cur || d > cur.date) byMonth.set(key, { date: d, value: v, idx: i });
+    }
+    const marks: { date: string; value: number; chg: number; pct: number; idx: number }[] = [];
+    let prev: number | null = null;
+    const sorted = [...byMonth.values()].sort((a, b) => (a.date < b.date ? -1 : 1));
+    for (const m of sorted) {
+      if (prev != null && prev > 0) {
+        marks.push({
+          date: m.date,
+          value: m.value,
+          chg: m.value - prev,
+          pct: (m.value / prev - 1) * 100,
+          idx: m.idx,
+        });
+      }
+      prev = m.value;
+    }
+    return marks;
+  }, [resp]);
+
+  // 月末日期 → 月度变化（供 tooltip 展示）
+  const monthByDate = useMemo(() => {
+    const map = new Map<string, { chg: number; pct: number }>();
+    for (const m of monthMarks) map.set(m.date, { chg: m.chg, pct: m.pct });
+    return map;
+  }, [monthMarks]);
+
+  const data = useMemo(() => {
+    if (!resp) return [];
+    const rows = resp.dates.map((d) => {
+      const mm = monthByDate.get(d);
+      return {
+        date: d,
+        value: resp.values[d],
+        chg: null as number | null,
+        monthChg: mm?.chg ?? null,
+        monthPct: mm?.pct ?? null,
+      };
+    });
+    let prev: number | null = null;
+    for (const row of rows) {
+      row.chg =
+        row.value != null && prev != null && prev > 0
+          ? (row.value / prev - 1) * 100
+          : null;
+      if (row.value != null) prev = row.value;
+    }
+    return rows;
+  }, [resp, monthByDate]);
+
+  // 该分组全历史 10%/90% 分位参考线
+  const etfHistVals = useMemo(
+    () => (resp ? Object.values(resp.values).filter((v): v is number => v != null) : []),
+    [resp],
+  );
+  const etfPct = useMemo(
+    () => ({ p10: _percentile(etfHistVals, 0.1), p90: _percentile(etfHistVals, 0.9) }),
+    [etfHistVals],
+  );
+
+  // 只保留当前刷选窗口内的月末圆点，避免 ReferenceDot 越界
+  const visibleMarks = useMemo(() => {
+    if (!brushRange) return monthMarks;
+    const { startIndex, endIndex } = brushRange;
+    return monthMarks.filter((m) => m.idx >= startIndex && m.idx <= endIndex);
+  }, [monthMarks, brushRange]);
+
+  if (isLoading) {
+    return (
+      <div className="flex items-center py-3 text-xs text-secondary-text">
+        <Loader2 className="mr-1.5 h-3.5 w-3.5 animate-spin" />
+        加载「{group}」融资余额趋势…
+      </div>
+    );
+  }
+  if (!resp || resp.dates.length < 2) return null;
+  return (
+    <div className="rounded-lg border border-tertiary-text/20 px-3 py-2">
+      <div className="mb-1 flex items-center justify-between">
+        <span className="text-xs font-medium text-foreground">
+          「{group}」ETF 融资余额合计变化（亿元）· 数据自 {resp.start_date}，默认近 1 年 ·
+          {resp.etf_count} 只 ETF · 最新交易日 <span className="font-mono">{resp.latest_date}</span>
+        </span>
+        <span className="text-[10px] text-tertiary-text">月末圆点（红增绿跌）· 悬停查看精确值、日环比与月度变化</span>
+      </div>
+      <ResponsiveContainer width="100%" height={240}>
+        <LineChart data={data} margin={{ top: 8, right: 16, bottom: 0, left: 0 }}>
+          <XAxis
+            dataKey="date"
+            tick={{ fontSize: 10 }}
+            tickFormatter={(v: string) => v.slice(2)}
+            interval="preserveStartEnd"
+            minTickGap={48}
+          />
+          <YAxis
+            width={58}
+            tick={{ fontSize: 10 }}
+            tickFormatter={(v: number) => v.toLocaleString('zh-CN')}
+            domain={[
+              (min: number) => (etfPct.p10 != null ? Math.min(min, etfPct.p10) : min),
+              (max: number) => (etfPct.p90 != null ? Math.max(max, etfPct.p90) : max),
+            ]}
+          />
+          <Tooltip content={<MarginTrendTooltip />} cursor={{ stroke: '#3a3a52', strokeDasharray: '3 3' }} />
+          <Line
+            type="monotone"
+            dataKey="value"
+            name="融资余额合计"
+            stroke="#38bdf8"
+            strokeWidth={1.8}
+            dot={false}
+            activeDot={{ r: 3 }}
+            connectNulls
+          />
+          {visibleMarks.map((m) => (
+            <ReferenceDot
+              key={m.date}
+              x={m.date}
+              y={m.value}
+              r={3}
+              fill={m.chg > 0 ? '#ef4444' : '#22c55e'}
+              stroke="none"
+            />
+          ))}
+          {etfPct.p10 != null && etfPct.p90 != null && (
+            <PercentileRefLines p10={etfPct.p10} p90={etfPct.p90} />
+          )}
+          <MarginTrendBrush range={brushRange} onChange={setBrushRange} />
+        </LineChart>
+      </ResponsiveContainer>
+    </div>
+  );
+};
+
 // ── 行业两融余额网格（x 轴日期 / y 轴行业，红涨绿跌背景） ──────────
 type MarginRow = { industry: string; values: Record<string, number>; chg: Record<string, number | null> };
 
@@ -1069,9 +1653,10 @@ const EtfMarginGrid: React.FC<{
   keyword: string;
   merged: boolean;
   onToggleMerged: (m: boolean) => void;
-}> = ({ data, keyword, merged, onToggleMerged }) => {
+  group: string;
+  onGroupChange: (g: string) => void;
+}> = ({ data, keyword, merged, onToggleMerged, group, onGroupChange }) => {
   const wrapRef = useRef<HTMLDivElement>(null);
-  const [group, setGroup] = useState<string>('全部');
 
   // 默认水平滚动到最新日期（最右列）
   useEffect(() => {
@@ -1190,7 +1775,7 @@ const EtfMarginGrid: React.FC<{
       <div className="flex flex-wrap items-center gap-2">
         <Segmented<string>
           value={group}
-          onChange={(v) => setGroup(v)}
+          onChange={(v) => onGroupChange(v)}
           options={[{ label: `全部 (${groupCounts['全部'] ?? 0})`, value: '全部' },
             ...data.groups.map((g) => ({ label: `${g} (${groupCounts[g] ?? 0})`, value: g }))]}
         />
@@ -1269,7 +1854,8 @@ const PublicFundPage: React.FC = () => {
   const [marginData, setMarginData] = useState<PublicFundIndustryMarginResponse | null>(null);
   const [etfData, setEtfData] = useState<PublicFundEtfMarginResponse | null>(null);
   const [etfLoading, setEtfLoading] = useState(false);
-  const [etfMerged, setEtfMerged] = useState(false);
+  const [etfMerged, setEtfMerged] = useState(true); // 默认按指数合并
+  const [etfMarginGroup, setEtfMarginGroup] = useState<string>('全部');
   const [isLoading, setIsLoading] = useState(true);
   const [navLoading, setNavLoading] = useState(false);
   const [marginLoading, setMarginLoading] = useState(false);
@@ -1621,7 +2207,10 @@ const PublicFundPage: React.FC = () => {
               description={`没有行业匹配关键词「${keyword}」，请更换关键词或清空搜索`}
             />
           ) : (
-            <IndustryMarginGrid data={filteredMarginData} />
+            <>
+              <IndustryMarginGrid data={filteredMarginData} />
+              <IndustryMarginTrendChart />
+            </>
           )
         ) : view === 'etf' ? (
           etfLoading && !etfData ? (
@@ -1635,7 +2224,17 @@ const PublicFundPage: React.FC = () => {
               description="margin_detail 表中无 ETF 记录（沪 51/56/58、深 15 开头代码）"
             />
           ) : (
-            <EtfMarginGrid data={etfData} keyword={keyword} merged={etfMerged} onToggleMerged={toggleEtfMerged} />
+            <>
+              <EtfMarginGrid
+                data={etfData}
+                keyword={keyword}
+                merged={etfMerged}
+                onToggleMerged={toggleEtfMerged}
+                group={etfMarginGroup}
+                onGroupChange={setEtfMarginGroup}
+              />
+              <EtfMarginTrendChart group={etfMarginGroup} />
+            </>
           )
         ) : !data || data.items.length === 0 ? (
           <EmptyState

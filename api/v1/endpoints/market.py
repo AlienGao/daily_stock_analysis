@@ -5,7 +5,8 @@ from __future__ import annotations
 
 import logging
 from datetime import date
-from typing import Optional
+import threading
+from typing import Any, Optional
 
 from fastapi import APIRouter, HTTPException, Query
 
@@ -44,6 +45,43 @@ from api.v1.schemas.market import (
 )
 from src.services.hk_ggt_monitor_service import HkGgtMonitorService
 from src.services.hk_stock_service import HkStockService
+
+# 港股服务共享单例：HkStockService / HkGgtMonitorService 的接口缓存都是实例属性，
+# 之前端点每次请求都新建实例导致缓存从不命中，每次打开页面都是全量冷查询
+# （boll-picks 冷查 10s+），多请求并发时偶发 30s 前端超时。
+_HK_STOCK_SERVICE: Optional[HkStockService] = None
+_HK_GGT_SERVICE: Optional[HkGgtMonitorService] = None
+_HK_SERVICE_LOCK = threading.Lock()
+
+
+def _is_real_instance(obj: Any, cls: Any) -> bool:
+    """判断缓存的单例是否仍由当前（未被 mock 替换的）类创建。
+
+    测试会把类 patch 成 MagicMock，此时 isinstance 会抛 TypeError，
+    视为"类已更换"触发重建。
+    """
+    try:
+        return isinstance(obj, cls)
+    except TypeError:
+        return False
+
+
+def _get_hk_stock_service() -> HkStockService:
+    global _HK_STOCK_SERVICE
+    if _HK_STOCK_SERVICE is None or not _is_real_instance(_HK_STOCK_SERVICE, HkStockService):
+        with _HK_SERVICE_LOCK:
+            if _HK_STOCK_SERVICE is None or not _is_real_instance(_HK_STOCK_SERVICE, HkStockService):
+                _HK_STOCK_SERVICE = HkStockService()
+    return _HK_STOCK_SERVICE
+
+
+def _get_hk_ggt_service() -> HkGgtMonitorService:
+    global _HK_GGT_SERVICE
+    if _HK_GGT_SERVICE is None or not _is_real_instance(_HK_GGT_SERVICE, HkGgtMonitorService):
+        with _HK_SERVICE_LOCK:
+            if _HK_GGT_SERVICE is None or not _is_real_instance(_HK_GGT_SERVICE, HkGgtMonitorService):
+                _HK_GGT_SERVICE = HkGgtMonitorService()
+    return _HK_GGT_SERVICE
 from src.services.hfq_new_high_service import (
     DEFAULT_LOOKBACK_DAYS,
     DEFAULT_MAX_DRAWDOWN_FROM_HIGH_PCT,
@@ -465,7 +503,7 @@ def list_hk_ggt_components(
     refresh: bool = Query(False, description="强制刷新 AkShare 成份"),
 ) -> HkGgtComponentListResponse:
     try:
-        result = HkGgtMonitorService().list_components(trade_date, refresh=refresh)
+        result = _get_hk_ggt_service().list_components(trade_date, refresh=refresh)
         return HkGgtComponentListResponse(**result)
     except Exception as exc:
         logger.error("hk-ggt/components failed: %s", exc, exc_info=True)
@@ -483,7 +521,7 @@ def list_hk_stocks(
     refresh: bool = Query(False, description="强制刷新港股通成份快照后再返回列表"),
 ) -> HkStockListResponse:
     try:
-        result = HkStockService().list_components(refresh=refresh)
+        result = _get_hk_stock_service().list_components(refresh=refresh)
         return HkStockListResponse(**result)
     except Exception as exc:
         logger.error("hk-stocks failed: %s", exc, exc_info=True)
@@ -498,7 +536,7 @@ def list_hk_stocks(
 )
 def get_hk_stock_realtime() -> HkStockRealtimeResponse:
     try:
-        result = HkGgtMonitorService().get_realtime_snapshot()
+        result = _get_hk_ggt_service().get_realtime_snapshot()
         return HkStockRealtimeResponse(**result)
     except Exception as exc:
         logger.error("hk-stocks realtime failed: %s", exc, exc_info=True)
@@ -517,7 +555,7 @@ def get_hk_stock_klines(
     end_date: Optional[str] = Query(None, description="截止日 YYYYMMDD"),
 ) -> HkStockKLineResponse:
     try:
-        result = HkStockService().get_klines(hk_code, start_date=start_date, end_date=end_date)
+        result = _get_hk_stock_service().get_klines(hk_code, start_date=start_date, end_date=end_date)
         return HkStockKLineResponse(**result)
     except Exception as exc:
         logger.error("hk-stocks klines failed: %s", exc, exc_info=True)
@@ -534,7 +572,7 @@ def list_hk_boll_picks(
     near_pct: float = Query(1.5, description="距轨道阈值（%）"),
 ) -> HkBollPickListResponse:
     try:
-        result = HkStockService().scan_boll_picks(near_pct=near_pct)
+        result = _get_hk_stock_service().scan_boll_picks(near_pct=near_pct)
         return HkBollPickListResponse(**result)
     except Exception as exc:
         logger.error("hk-stocks boll-picks failed: %s", exc, exc_info=True)
@@ -551,7 +589,7 @@ def list_hk_recent_decline_endings(
     days: int = Query(3, ge=2, le=10, description="统计窗口（交易日数），默认 3"),
 ) -> HkRecentDeclineEndingResponse:
     try:
-        result = HkStockService().scan_recent_decline_endings(days=days)
+        result = _get_hk_stock_service().scan_recent_decline_endings(days=days)
         return HkRecentDeclineEndingResponse(**result)
     except Exception as exc:
         logger.error("hk-stocks recent-decline-endings failed: %s", exc, exc_info=True)
@@ -569,7 +607,7 @@ def get_hk_ggt_minutes(
     trade_date: Optional[str] = Query(None, description="交易日 YYYYMMDD，默认今日"),
 ) -> HkGgtMinuteBarListResponse:
     try:
-        result = HkGgtMonitorService().get_minute_bars(hk_code, trade_date)
+        result = _get_hk_ggt_service().get_minute_bars(hk_code, trade_date)
         return HkGgtMinuteBarListResponse(**result)
     except Exception as exc:
         logger.error("hk-ggt minutes failed for %s: %s", hk_code, exc, exc_info=True)
@@ -584,7 +622,7 @@ def get_hk_ggt_minutes(
 )
 def poll_hk_ggt_rt() -> HkGgtPollResponse:
     try:
-        result = HkGgtMonitorService().poll_rt_once()
+        result = _get_hk_ggt_service().poll_rt_once()
         return HkGgtPollResponse(**result)
     except Exception as exc:
         logger.error("hk-ggt poll failed: %s", exc, exc_info=True)

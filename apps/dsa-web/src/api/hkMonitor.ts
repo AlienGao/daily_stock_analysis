@@ -212,7 +212,7 @@ export const hkStockApi = {
 
   async getRealtime(): Promise<HkStockRealtimeResponse> {
     const resp = await apiClient.get<HkStockRealtimeResponse>('/api/v1/market/hk-stocks/realtime', {
-      timeout: 30_000,
+      timeout: 60_000,
     });
     return resp.data;
   },

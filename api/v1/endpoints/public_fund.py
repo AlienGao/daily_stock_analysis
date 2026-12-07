@@ -189,17 +189,15 @@ def _latest_margin_maps(session) -> tuple[str | None, dict[str, float], dict[str
     return str(latest), cur_map, prev_map
 
 
-@router.get("/portfolio-top", response_model=PublicFundPortfolioTopResponse)
-def get_portfolio_top(
-    page: int = Query(1, ge=1, description="页码，从 1 开始"),
-    page_size: int = Query(50, ge=1, le=200, description="每页条数"),
-    period: Optional[str] = Query(None, description="报告期 YYYY-MM-DD / YYYYMMDD，默认取最新"),
-    sort_by: Optional[str] = Query(None, description="排序字段: total_mkv/mkv_change_pct/fund_count/fund_count_change，默认 total_mkv"),
-    sort_order: str = Query("desc", pattern="^(asc|desc)$", description="排序方向"),
-    keyword: Optional[str] = Query(None, max_length=40, description="模糊搜索：代码/名称/行业（不区分大小写，包含匹配）"),
-):
-    """全量个股持仓（服务端分页 + 服务端排序，含环比）。"""
-    db = DatabaseManager()
+_TOP_CACHE: dict = {}  # key: 报告期 ISO str → (时间戳, meta dict)
+_TOP_CACHE_TTL = 600  # 秒
+
+
+def _build_portfolio_top_meta(db: DatabaseManager, report_day: date) -> dict:
+    """聚合指定报告期的全量个股持仓 records（重查询，约 2-3 秒，按报告期缓存）。
+
+    排序/搜索/分页在缓存列表上进行，翻页与搜索不再重复聚合上百万行持仓。
+    """
     # 源数据存在异常 ratio（>100% 甚至百万级），聚合时只取有效区间
     valid_ratio = case(
         (
@@ -208,28 +206,7 @@ def get_portfolio_top(
         ),
         else_=None,
     )
-    _SORT_FIELDS = {
-        "total_mkv",
-        "mkv_change_pct",
-        "fund_count",
-        "fund_count_change",
-        "share_change_pp",
-        "rzye",
-        "rzye_change_pct",
-    }
-    if sort_by is not None and sort_by not in _SORT_FIELDS:
-        raise HTTPException(status_code=400, detail=f"非法排序字段: {sort_by}，可选 {sorted(_SORT_FIELDS)}")
-    sort_key = sort_by if sort_by is not None else "total_mkv"
-    reverse = sort_order != "asc"
-
     with db.get_session() as session:
-        if period:
-            report_day = _parse_period(period)
-        else:
-            report_day = session.query(func.max(PublicFundPortfolio.report_date)).scalar()
-        if report_day is None:
-            raise HTTPException(status_code=404, detail="public_fund_portfolio 表无数据")
-
         # 全量个股聚合（~3.5k 行；环比排序需与上期对比后排序，故不在此分页）
         rows = (
             session.query(
@@ -288,7 +265,6 @@ def get_portfolio_top(
 
         margin_date, cur_margin, prev_margin = _latest_margin_maps(session)
 
-    items: List[PublicFundPortfolioTopItem] = []
     report_date_str = report_day.strftime("%Y-%m-%d") if hasattr(report_day, "strftime") else str(report_day)
     prev_date_str = None
     if prev_day is not None and hasattr(prev_day, "strftime"):
@@ -343,6 +319,65 @@ def get_portfolio_top(
                 else None
             ),
         })
+
+    return {
+        "report_date": report_date_str,
+        "prev_date": prev_date_str,
+        "margin_date": margin_date,
+        "total_rows": total_rows,
+        "total_symbols": total_symbols,
+        "records": records,
+    }
+
+
+@router.get("/portfolio-top", response_model=PublicFundPortfolioTopResponse)
+def get_portfolio_top(
+    page: int = Query(1, ge=1, description="页码，从 1 开始"),
+    page_size: int = Query(50, ge=1, le=200, description="每页条数"),
+    period: Optional[str] = Query(None, description="报告期 YYYY-MM-DD / YYYYMMDD，默认取最新"),
+    sort_by: Optional[str] = Query(None, description="排序字段: total_mkv/mkv_change_pct/fund_count/fund_count_change，默认 total_mkv"),
+    sort_order: str = Query("desc", pattern="^(asc|desc)$", description="排序方向"),
+    keyword: Optional[str] = Query(None, max_length=40, description="模糊搜索：代码/名称/行业（不区分大小写，包含匹配）"),
+):
+    """全量个股持仓（服务端分页 + 服务端排序，含环比）。"""
+    _SORT_FIELDS = {
+        "total_mkv",
+        "mkv_change_pct",
+        "fund_count",
+        "fund_count_change",
+        "share_change_pp",
+        "rzye",
+        "rzye_change_pct",
+    }
+    if sort_by is not None and sort_by not in _SORT_FIELDS:
+        raise HTTPException(status_code=400, detail=f"非法排序字段: {sort_by}，可选 {sorted(_SORT_FIELDS)}")
+    sort_key = sort_by if sort_by is not None else "total_mkv"
+    reverse = sort_order != "asc"
+
+    db = DatabaseManager()
+    with db.get_session() as session:
+        report_day = (
+            _parse_period(period)
+            if period
+            else session.query(func.max(PublicFundPortfolio.report_date)).scalar()
+        )
+    if report_day is None:
+        raise HTTPException(status_code=404, detail="public_fund_portfolio 表无数据")
+    report_date_str = report_day.strftime("%Y-%m-%d") if hasattr(report_day, "strftime") else str(report_day)
+
+    cached_top = _TOP_CACHE.get(report_date_str)
+    if cached_top is not None and time.time() - cached_top[0] < _TOP_CACHE_TTL:
+        meta = cached_top[1]
+    else:
+        meta = _build_portfolio_top_meta(db, report_day)
+        _TOP_CACHE.clear()
+        _TOP_CACHE[report_date_str] = (time.time(), meta)
+
+    prev_date_str = meta["prev_date"]
+    margin_date = meta["margin_date"]
+    total_rows = meta["total_rows"]
+    total_symbols = meta["total_symbols"]
+    records = list(meta["records"])  # 拷贝，排序不污染缓存
 
     def _skey(v):
         # 排序时空值始终排最后（升序/降序均如此）
@@ -1508,10 +1543,204 @@ def get_etf_margin(
     )
 
 
+# ── 两融趋势图（2025 年至今融资余额逐日变化，行业/ETF 分组） ──────
+
+_MARGIN_TREND_CACHE: dict = {}  # key → (时间戳, response model_dump)；随最新交易日失效
+_MARGIN_TREND_CACHE_TTL = 600
+
+
+def _fmt_trend_date(k: str) -> str:
+    k = str(k)
+    return f"{k[:4]}-{k[4:6]}-{k[6:]}" if len(k) == 8 and "-" not in k else k
+
+
+class PublicFundIndustryMarginTrendItem(BaseModel):
+    industry: str
+    values: Dict[str, Optional[float]]  # 日期 → 行业融资余额合计（亿元）
+
+
+class PublicFundIndustryMarginTrendResponse(BaseModel):
+    start_date: str
+    latest_date: str
+    dates: List[str]  # 交易日（升序，YYYY-MM-DD）
+    items: List[PublicFundIndustryMarginTrendItem]  # 按最新余额降序
+
+
+@router.get("/industry-margin-trend", response_model=PublicFundIndustryMarginTrendResponse)
+def get_industry_margin_trend(
+    start: Optional[str] = Query(None, description="起始交易日 YYYYMMDD；不传=库内最早数据"),
+):
+    """各行业融资余额逐日合计趋势：margin_detail 已映射个股按行业聚合（亿元）。
+
+    industry_margin_daily 只保留近期窗口，长区间趋势在此现场聚合（约 1~3 秒，缓存 10 分钟）。
+    """
+    db = DatabaseManager()
+    with db.get_session() as session:
+        latest_db = session.query(func.max(MarginDetail.trade_date)).scalar()
+        if not latest_db:
+            raise HTTPException(status_code=404, detail="margin_detail 无数据")
+        if not start:
+            start = str(session.query(func.min(MarginDetail.trade_date)).scalar() or latest_db)
+        start = "".join(ch for ch in start if ch.isdigit()) or "20250101"
+        cache_key = ("industry", str(latest_db), start)
+        cached = _MARGIN_TREND_CACHE.get(cache_key)
+        if cached and time.time() - cached[0] < _MARGIN_TREND_CACHE_TTL:
+            return PublicFundIndustryMarginTrendResponse(**cached[1])
+
+        rows = (
+            session.query(
+                MarginDetail.trade_date,
+                ThsIndustryMap.industry_name,
+                func.sum(MarginDetail.rzye).label("rzye"),
+            )
+            .join(ThsIndustryMap, MarginDetail.code == ThsIndustryMap.stock_code)
+            .filter(MarginDetail.trade_date >= start, MarginDetail.rzye.isnot(None))
+            .group_by(MarginDetail.trade_date, ThsIndustryMap.industry_name)
+            .all()
+        )
+
+    by_date: dict[str, dict[str, float]] = {}
+    for td, ind, rzye in rows:
+        if not ind or rzye is None:
+            continue
+        by_date.setdefault(str(td), {})[str(ind)] = float(rzye)
+    dates = sorted(by_date)
+    if not dates:
+        raise HTTPException(status_code=404, detail="区间内无两融数据")
+
+    industries: dict[str, Dict[str, Optional[float]]] = {}
+    for d in dates:
+        ds = _fmt_trend_date(d)
+        for ind, v in by_date[d].items():
+            industries.setdefault(ind, {})[ds] = round(v / 1e8, 2)
+    items = [PublicFundIndustryMarginTrendItem(industry=ind, values=ser) for ind, ser in industries.items()]
+    last = _fmt_trend_date(dates[-1])
+    items.sort(key=lambda it: -(it.values.get(last) or 0))
+    resp = PublicFundIndustryMarginTrendResponse(
+        start_date=_fmt_trend_date(start),
+        latest_date=_fmt_trend_date(latest_db),
+        dates=[_fmt_trend_date(d) for d in dates],
+        items=items,
+    )
+    _MARGIN_TREND_CACHE.clear()
+    _MARGIN_TREND_CACHE[cache_key] = (time.time(), resp.model_dump())
+    return resp
+
+
+class PublicFundEtfMarginTrendResponse(BaseModel):
+    group: str
+    etf_count: int  # 该组 ETF 数量（「全部」为全部 ETF 数）
+    start_date: str
+    latest_date: str
+    dates: List[str]  # 交易日（升序，YYYY-MM-DD）
+    values: Dict[str, Optional[float]]  # 日期 → 该组 ETF 融资余额合计（亿元）
+
+
+@router.get("/etf-margin-trend", response_model=PublicFundEtfMarginTrendResponse)
+def get_etf_margin_trend(
+    group: str = Query("全部", description="ETF 分组：全部/宽基/行业主题/跨境/商品/债券/货币"),
+    start: Optional[str] = Query(None, description="起始交易日 YYYYMMDD；不传=库内最早数据"),
+):
+    """指定分组 ETF 融资余额逐日合计趋势（亿元），随网格分组 Tab 联动。"""
+    if group != "全部" and group not in _ETF_GROUPS:
+        raise HTTPException(status_code=400, detail=f"未知分组：{group}")
+    db = DatabaseManager()
+    with db.get_session() as session:
+        latest_db = session.query(func.max(MarginDetail.trade_date)).scalar()
+        if not latest_db:
+            raise HTTPException(status_code=404, detail="margin_detail 无数据")
+        if not start:
+            start = str(session.query(func.min(MarginDetail.trade_date)).scalar() or latest_db)
+        start = "".join(ch for ch in start if ch.isdigit()) or "20250101"
+        cache_key = ("etf", group, str(latest_db), start)
+        cached = _MARGIN_TREND_CACHE.get(cache_key)
+        if cached and time.time() - cached[0] < _MARGIN_TREND_CACHE_TTL:
+            return PublicFundEtfMarginTrendResponse(**cached[1])
+
+        etf_prefix_filter = or_(*[MarginDetail.code.like(f"{p}%") for p in _ETF_CODE_PREFIXES])
+        base_q = (
+            session.query(
+                MarginDetail.trade_date,
+                func.sum(MarginDetail.rzye).label("rzye"),
+                func.count(MarginDetail.code).label("cnt"),
+            )
+            .filter(MarginDetail.trade_date >= start, MarginDetail.rzye.isnot(None))
+        )
+        if group == "全部":
+            etf_count = (
+                session.query(func.count(func.distinct(MarginDetail.code)))
+                .filter(etf_prefix_filter)
+                .scalar()
+            ) or 0
+            rows = base_q.filter(etf_prefix_filter).group_by(MarginDetail.trade_date).all()
+        else:
+            # 分组分类依赖 fund_basic 名称，放 session 外单独取（可能触发 Tushare 调用）
+            codes = [
+                r[0]
+                for r in session.query(MarginDetail.code).filter(etf_prefix_filter).distinct().all()
+            ]
+        if group != "全部":
+            names = _etf_names()
+            group_codes = [c for c in codes if _classify_etf(names.get(str(c).strip())) == group]
+            etf_count = len(group_codes)
+            if not group_codes:
+                raise HTTPException(status_code=404, detail=f"分组「{group}」无 ETF")
+            rows = base_q.filter(MarginDetail.code.in_(group_codes)).group_by(MarginDetail.trade_date).all()
+
+    values: Dict[str, Optional[float]] = {}
+    for td, rzye, _cnt in rows:
+        values[_fmt_trend_date(td)] = round(float(rzye) / 1e8, 2) if rzye is not None else None
+    if not values:
+        raise HTTPException(status_code=404, detail="区间内无两融数据")
+    resp = PublicFundEtfMarginTrendResponse(
+        group=group,
+        etf_count=int(etf_count or 0),
+        start_date=_fmt_trend_date(start),
+        latest_date=_fmt_trend_date(latest_db),
+        dates=sorted(values),
+        values=values,
+    )
+    _MARGIN_TREND_CACHE.clear()
+    _MARGIN_TREND_CACHE[cache_key] = (time.time(), resp.model_dump())
+    return resp
+
+
 # ── 基金净值总览（fund_nav，区间涨跌幅） ──────────────────────────
 
 _NAV_CACHE: dict = {}  # key: 最新净值日期 str → (时间戳, records 列表)
 _NAV_CACHE_TTL = 600  # 秒
+# 过期兜底：保留最近一次全量计算结果。全量计算约 15-20 秒（~2.4 万只基金逐只算区间涨跌幅），
+# 缓存每 10 分钟过期一次，若同步重算会让打开「基金全量」的请求偶发超时。
+# 过期后立即返回旧数据 + 后台重建，首个冷启动（无旧数据）才同步计算。
+_NAV_STALE: dict = {}  # key: 净值日 str → {"nav_date": str, "records": [...]}
+_NAV_REBUILD_LOCK = threading.Lock()
+_NAV_REBUILDING = {"key": None}
+
+
+def _nav_rebuild_async(cache_key: str) -> None:
+    """后台重建净值总览 records（幂等：同 key 重建中则跳过）。"""
+    if not _NAV_REBUILD_LOCK.acquire(blocking=False):
+        return
+    _NAV_REBUILDING["key"] = cache_key
+
+    def _rebuild():
+        try:
+            db = DatabaseManager()
+            with db.get_session() as session:
+                nav_day, records = _nav_records(session)
+            nav_date_str = nav_day.strftime("%Y-%m-%d") if hasattr(nav_day, "strftime") else str(nav_day)
+            _NAV_CACHE.clear()
+            _NAV_CACHE[nav_date_str] = (time.time(), records)
+            _NAV_STALE.clear()
+            _NAV_STALE[nav_date_str] = {"nav_date": nav_date_str, "records": records}
+            logger.info("基金净值总览后台重建完成（%d 条，净值日 %s）", len(records), nav_date_str)
+        except Exception as exc:
+            logger.warning("基金净值总览后台重建失败: %s", exc)
+        finally:
+            _NAV_REBUILDING["key"] = None
+            _NAV_REBUILD_LOCK.release()
+
+    threading.Thread(target=_rebuild, daemon=True, name="nav-overview-rebuild").start()
 
 _NAV_SORT_FIELDS = {"chg_1w", "chg_1m", "chg_3m", "chg_6m", "chg_1y", "chg_ytd"}
 
@@ -1981,12 +2210,25 @@ def get_nav_overview(
     cache_key = latest_day_str
     cached = _NAV_CACHE.get(cache_key)
     if cached is not None and time.time() - cached[0] < _NAV_CACHE_TTL:
-        records = cached[1]
+        records = list(cached[1])
+        serve_date = latest_day_str
     else:
-        with db.get_session() as session:
-            _, records = _nav_records(session)
-        _NAV_CACHE.clear()
-        _NAV_CACHE[cache_key] = (time.time(), records)
+        # 过期兜底：取最近一次全量结果立即返回（可能稍旧），后台重建供下次使用
+        stale_entry = None
+        if _NAV_STALE:
+            best_key = max(_NAV_STALE, key=lambda k: _NAV_STALE[k]["nav_date"])
+            stale_entry = _NAV_STALE[best_key]
+        if stale_entry is not None:
+            records = list(stale_entry["records"])
+            serve_date = stale_entry["nav_date"]
+            _nav_rebuild_async(cache_key)
+        else:
+            with db.get_session() as session:
+                _, records = _nav_records(session)
+            _NAV_CACHE.clear()
+            _NAV_CACHE[cache_key] = (time.time(), records)
+            _NAV_STALE[cache_key] = {"nav_date": latest_day_str, "records": records}
+            serve_date = latest_day_str
 
     def _skey(v):
         # 排序时空值始终排最后（升序/降序均如此）
@@ -2011,7 +2253,7 @@ def get_nav_overview(
         items.append(PublicFundNavItem(rank=(page - 1) * page_size + i, **rec))
 
     return PublicFundNavResponse(
-        nav_date=latest_day_str,
+        nav_date=serve_date,
         total=len(records),
         page=page,
         page_size=page_size,

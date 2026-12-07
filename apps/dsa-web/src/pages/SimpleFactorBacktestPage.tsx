@@ -15,6 +15,7 @@ import type { StockKLineItem } from '../api/stocks';
 import { stocksApi } from '../api/stocks';
 import type { ParsedApiError } from '../api/error';
 import { getParsedApiError } from '../api/error';
+import { VIX_PANIC_EVENTS } from '../data/vixPanicEvents';
 const HOLD_DAY_OPTIONS = [
   { label: '1日', value: 1 },
   { label: '3日', value: 3 },
@@ -852,6 +853,42 @@ const SimpleFactorBacktestPage: React.FC = () => {
     return vixCurve.filter((p) => p.date >= startDate && p.date <= endDate);
   }, [vixCurve, brushRange, chartData]);
 
+  // VIX 恐慌标记：单日涨幅 ≥15%、首次突破 30/40，叠加手工历史事件表（日期 YYYYMMDD）
+  // desc 为事件背景/数值上下文，悬停时显示在事件名下方
+  const vixMarkers = useMemo(() => {
+    const map = new Map<string, { prev?: number; cur?: number; chg: number | null; evt: string[]; desc: string[] }>();
+    const curve = vixCurve ?? [];
+    for (let i = 1; i < curve.length; i++) {
+      const prev = curve[i - 1].close;
+      const cur = curve[i].close;
+      const chg = prev > 0 ? (cur / prev - 1) * 100 : null;
+      const evt: string[] = [];
+      const desc: string[] = [];
+      if (chg != null && chg >= 15) {
+        evt.push(`单日 +${chg.toFixed(1)}%`);
+        desc.push(`单日大涨：收盘 ${prev.toFixed(2)} → ${cur.toFixed(2)}，恐慌情绪急剧升温`);
+      }
+      if (cur >= 40 && prev < 40) {
+        evt.push('突破 40（极度恐慌）');
+        desc.push(`收盘 ${prev.toFixed(2)} → ${cur.toFixed(2)}，重大危机级别，历史上多对应系统性风险事件`);
+      } else if (cur >= 30 && prev < 30) {
+        evt.push('突破 30（恐慌）');
+        desc.push(`收盘 ${prev.toFixed(2)} → ${cur.toFixed(2)}，市场进入明显恐慌区间`);
+      }
+      if (evt.length) map.set(curve[i].date, { prev, cur, chg, evt, desc });
+    }
+    for (const e of VIX_PANIC_EVENTS) {
+      const m = map.get(e.date);
+      if (m) {
+        if (!m.evt.includes(e.label)) m.evt.push(e.label);
+        if (e.desc && !m.desc.includes(e.desc)) m.desc.push(e.desc);
+      } else {
+        map.set(e.date, { chg: null, evt: [e.label], desc: e.desc ? [e.desc] : [] });
+      }
+    }
+    return map;
+  }, [vixCurve]);
+
   // 当前可见区间 VIX 历史点位的 3% 分位（低于该点位的交易日仅占 3%）
   const vixPct3 = useMemo(() => {
     const vals = visibleVixData
@@ -1688,14 +1725,50 @@ const SimpleFactorBacktestPage: React.FC = () => {
                       />
                       <YAxis
                         tick={{ fontSize: 11, fill: '#888' }}
-                        domain={['auto', (dataMax: number) => Math.max(30, dataMax)]}
+                        domain={['auto', (dataMax: number) => Math.max(45, dataMax)]}
                       />
                       <Tooltip
-                        formatter={(value) => [`${Number(value).toFixed(2)}`, 'VIX']}
-                        labelFormatter={(v) => String(v)}
-                        contentStyle={{ background: '#1a1a2e', border: '1px solid #2a2a3e', fontSize: 12 }}
-                        labelStyle={{ color: '#ccc' }}
-                        itemStyle={{ color: '#fbbf24' }}
+                        cursor={{ stroke: '#3b3b52' }}
+                        content={({ active, payload, label }: {
+                          active?: boolean;
+                          payload?: Array<{ value?: number | string; payload?: { date?: string } }>;
+                          label?: string | number;
+                        }) => {
+                          if (!active || !payload?.length) return null;
+                          const v = payload[0]?.value;
+                          const date = payload[0]?.payload?.date;
+                          const m = date ? vixMarkers.get(date) : undefined;
+                          return (
+                            <div
+                              style={{
+                                background: '#1a1a2e',
+                                border: '1px solid #2a2a3e',
+                                borderRadius: 4,
+                                fontSize: 12,
+                                padding: '8px 10px',
+                              }}
+                            >
+                              <div style={{ color: '#ccc' }}>{String(label ?? '')}</div>
+                              <div style={{ color: '#fbbf24', marginTop: 2 }}>
+                                VIX: {v != null ? Number(v).toFixed(2) : '--'}
+                              </div>
+                              {m?.evt.length ? (
+                                <div style={{ marginTop: 2, maxWidth: 380, whiteSpace: 'normal', lineHeight: 1.5 }}>
+                                  <div style={{ color: '#ef4444' }}>
+                                    {m.evt.map((s, i) => (
+                                      <div key={i}>⚠ {s}</div>
+                                    ))}
+                                  </div>
+                                  {m.desc.map((d, i) => (
+                                    <div key={i} style={{ color: '#94a3b8', fontSize: 11, marginTop: i === 0 ? 2 : 4 }}>
+                                      {d}
+                                    </div>
+                                  ))}
+                                </div>
+                              ) : null}
+                            </div>
+                          );
+                        }}
                       />
                       {/* 恐慌程度分界参考线：20 = 担忧 / 30 = 恐慌 */}
                       <ReferenceLine
@@ -1709,6 +1782,13 @@ const SimpleFactorBacktestPage: React.FC = () => {
                         stroke="#f87171"
                         strokeDasharray="4 4"
                         label={{ value: '30', position: 'right', fill: '#f87171', fontSize: 11 }}
+                      />
+                      <ReferenceLine
+                        y={40}
+                        stroke="#dc2626"
+                        strokeDasharray="4 4"
+                        strokeWidth={1.5}
+                        label={{ value: '40 极度恐慌', position: 'right', fill: '#dc2626', fontSize: 11 }}
                       />
                       {/* 当前区间历史点位 3% 分位线 */}
                       {vixPct3 != null && (
@@ -1724,7 +1804,30 @@ const SimpleFactorBacktestPage: React.FC = () => {
                           }}
                         />
                       )}
-                      <Line type="monotone" dataKey="close" stroke="#fbbf24" dot={false} strokeWidth={1.2} />
+                      {/* 恐慌标记点：单日大涨/突破阈值/历史事件（自动检测 + 手工事件表） */}
+                      <Line
+                        type="monotone"
+                        dataKey="close"
+                        stroke="#fbbf24"
+                        strokeWidth={1.2}
+                        dot={(props: { cx?: number; cy?: number; payload?: { date?: string } }) => {
+                          const date = props.payload?.date;
+                          const m = date ? vixMarkers.get(date) : undefined;
+                          if (!m || props.cx == null || props.cy == null) return null;
+                          const crisis = m.evt.some((s) => s.includes('40'));
+                          return (
+                            <circle
+                              key={date}
+                              cx={props.cx}
+                              cy={props.cy}
+                              r={crisis ? 4.5 : 3.5}
+                              fill={crisis ? '#dc2626' : '#ef4444'}
+                              stroke="#fbbf24"
+                              strokeWidth={1}
+                            />
+                          );
+                        }}
+                      />
                     </LineChart>
                   </ResponsiveContainer>
                   <p className="text-secondary-text mt-1 text-xs">
@@ -1732,6 +1835,12 @@ const SimpleFactorBacktestPage: React.FC = () => {
                   </p>
                   <p className="text-secondary-text mt-1 text-xs">
                     20—30：市场担忧上升，波动预期增强。高于30：市场出现明显恐慌。高于40：通常意味着重大危机级别，市场处于极度恐慌状态。
+                  </p>
+                  <p className="mt-1 text-xs">
+                    <span className="inline-block h-2 w-2 rounded-full bg-red-500 align-middle" />{' '}
+                    <span className="text-secondary-text">
+                      恐慌标记：悬停查看事件——单日涨幅 ≥15%、首次突破 30/40 自动标记，叠加历史恐慌事件名（新冠崩盘、日元套息平仓等）
+                    </span>
                   </p>
                 </Card>
               )}
