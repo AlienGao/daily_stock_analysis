@@ -785,8 +785,17 @@ const TREND_COLORS = [
   '#f97316', '#818cf8', '#facc15', '#94a3b8',
 ];
 
-const industryMarginTrendCache = new Map<string, PublicFundIndustryMarginTrendResponse>();
-const etfMarginTrendCache = new Map<string, PublicFundEtfMarginTrendResponse>();
+// 趋势图缓存带拉取时间戳：超 5 分钟视为过期（与行业/ETF 网格同款规则），
+// 切回 Tab 时先展示缓存，过期则后台静默重拉，数据有更新（如盘后补数）时自动同步
+const _TREND_STALE_MS = 5 * 60 * 1000;
+const industryMarginTrendCache = new Map<
+  string,
+  { resp: PublicFundIndustryMarginTrendResponse; ts: number }
+>();
+const etfMarginTrendCache = new Map<
+  string,
+  { resp: PublicFundEtfMarginTrendResponse; ts: number }
+>();
 
 // 默认刷选窗口：最近 1 年（cutoff = 最新交易日 - 1 年）
 const _defaultBrushRange = (dates: string[]): { startIndex: number; endIndex: number } | null => {
@@ -913,7 +922,7 @@ const MarginTrendTooltip: React.FC<{
 // 行业两融趋势：多折线，Select 多选控制展示（默认最新交易日融资余额前三行业）
 const IndustryMarginTrendChart: React.FC = () => {
   const [resp, setResp] = useState<PublicFundIndustryMarginTrendResponse | null>(
-    industryMarginTrendCache.get('default') ?? null,
+    industryMarginTrendCache.get('default')?.resp ?? null,
   );
   const [isLoading, setIsLoading] = useState(!industryMarginTrendCache.has('default'));
   const [selected, setSelected] = useState<string[] | null>(null); // null = 默认前三行业
@@ -921,17 +930,18 @@ const IndustryMarginTrendChart: React.FC = () => {
 
   useEffect(() => {
     const cached = industryMarginTrendCache.get('default');
+    const stale = cached != null && Date.now() - cached.ts >= _TREND_STALE_MS;
     if (cached) {
-      setResp(cached);
+      setResp(cached.resp);
       setIsLoading(false);
-      return;
+      if (!stale) return;
     }
     let alive = true;
-    setIsLoading(true);
+    if (!cached) setIsLoading(true);
     fetchIndustryMarginTrend()
       .then((r) => {
         if (alive) {
-          industryMarginTrendCache.set('default', r);
+          industryMarginTrendCache.set('default', { resp: r, ts: Date.now() });
           setResp(r);
         }
       })
@@ -1178,24 +1188,25 @@ const IndustryMarginTrendChart: React.FC = () => {
 // ETF 两融趋势：当前分组每日合计单折线，随分组 Tab 联动
 const EtfMarginTrendChart: React.FC<{ group: string }> = ({ group }) => {
   const [resp, setResp] = useState<PublicFundEtfMarginTrendResponse | null>(
-    etfMarginTrendCache.get(group) ?? null,
+    etfMarginTrendCache.get(group)?.resp ?? null,
   );
   const [isLoading, setIsLoading] = useState(!etfMarginTrendCache.has(group));
   const [brushRange, setBrushRange] = useState<{ startIndex: number; endIndex: number } | null>(null);
 
   useEffect(() => {
     const cached = etfMarginTrendCache.get(group);
+    const stale = cached != null && Date.now() - cached.ts >= _TREND_STALE_MS;
     if (cached) {
-      setResp(cached);
+      setResp(cached.resp);
       setIsLoading(false);
-      return;
+      if (!stale) return;
     }
     let alive = true;
-    setIsLoading(true);
+    if (!cached) setIsLoading(true);
     fetchEtfMarginTrend(group)
       .then((r) => {
         if (alive) {
-          etfMarginTrendCache.set(group, r);
+          etfMarginTrendCache.set(group, { resp: r, ts: Date.now() });
           setResp(r);
         }
       })
@@ -1353,6 +1364,45 @@ const EtfMarginTrendChart: React.FC<{ group: string }> = ({ group }) => {
           <MarginTrendBrush range={brushRange} onChange={setBrushRange} />
         </LineChart>
       </ResponsiveContainer>
+      {/* 全量月度变化列表：不受上方刷选窗口限制，2023-01 起每月一行，按月倒序 */}
+      {monthMarks.length > 0 && (
+        <div className="mt-1 border-t border-tertiary-text/15 pt-2">
+          <div className="mb-1.5 text-xs font-medium text-foreground">
+            月度融资余额变化（全量 {monthMarks.length} 个月，较上月末，按月倒序）
+          </div>
+          <div className="max-h-56 overflow-y-auto">
+            <table className="w-full text-xs">
+              <thead className="sticky top-0 bg-[#141422]">
+                <tr className="text-tertiary-text">
+                  <th className="px-2 py-1.5 text-left font-normal">月份</th>
+                  <th className="px-2 py-1.5 text-right font-normal">月末日期</th>
+                  <th className="px-2 py-1.5 text-right font-normal">月末融资余额（亿）</th>
+                  <th className="px-2 py-1.5 text-right font-normal">较上月末</th>
+                </tr>
+              </thead>
+              <tbody className="font-mono">
+                {[...monthMarks].reverse().map((m) => (
+                  <tr key={m.date} className="border-t border-white/5">
+                    <td className="px-2 py-1.5 text-left text-tertiary-text">{m.date.slice(0, 7)}</td>
+                    <td className="px-2 py-1.5 text-right text-secondary-text">{m.date}</td>
+                    <td className="px-2 py-1.5 text-right text-foreground">
+                      {m.value.toLocaleString('zh-CN', { maximumFractionDigits: 1 })}
+                    </td>
+                    <td
+                      className="px-2 py-1.5 text-right"
+                      style={{ color: m.chg > 0 ? '#ef4444' : '#22c55e' }}
+                    >
+                      {m.chg > 0 ? '+' : ''}
+                      {m.chg.toFixed(1)} 亿（{m.pct > 0 ? '+' : ''}
+                      {m.pct.toFixed(1)}%）
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      )}
     </div>
   );
 };

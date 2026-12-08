@@ -1,0 +1,17 @@
+import { chromium } from 'playwright';
+const exe = process.env.HOME + '/Library/Caches/ms-playwright/chromium-1217/chrome-mac-arm64/Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing';
+const browser = await chromium.launch({ executablePath: exe, headless: true });
+const page = await browser.newPage({ viewport: { width: 1600, height: 1200 } });
+await page.goto('http://localhost:5173/public-fund', { waitUntil: 'domcontentloaded', timeout: 60000 });
+await page.waitForTimeout(2000);
+await page.getByText('ETF两融', { exact: true }).first().click();
+await page.waitForTimeout(12000);
+const card = page.locator('div.rounded-lg.border', { hasText: 'ETF 融资余额合计变化' }).last();
+await card.scrollIntoViewIfNeeded();
+await page.waitForTimeout(1000);
+const table = card.locator('table').last();
+await table.scrollIntoViewIfNeeded();
+await page.waitForTimeout(500);
+await table.screenshot({ path: 'shot_table_style.png' });
+console.log('saved');
+await browser.close();
