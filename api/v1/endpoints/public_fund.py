@@ -997,16 +997,21 @@ class PublicFundEtfMarginResponse(BaseModel):
 
 # ── 行业两融自动补数（交易日打开时若数据滞后则增量回填） ──────────
 _MARGIN_BACKFILL_LOCK = threading.Lock()
-_MARGIN_STALE_CHECK = {"ts": 0.0}  # 新鲜度检查节流（10 分钟内不重复查交易日历）
-_MARGIN_STALE_CHECK_TTL = 600
-_MARGIN_DETAIL_STALE_CHECK = {"ts": 0.0}  # 个股两融（margin_detail）检查节流
+# 交易日历当日缓存：expected 每天只查一次 trade_cal，后续请求直接比对库内日期。
+# 不做时间节流：数据滞后时每次请求都重试补数，上游一发布立即跟上（失败请求
+# 由 _margin_day_looks_complete 拦截残缺数据，不会写入半截日）。
+_EXPECTED_MARGIN_CACHE: dict[str, Optional[date]] = {}
 
 
 def _expected_margin_latest(today: date) -> Optional[date]:
     """两融数据应已可得的最新交易日 = 今天之前的最近一个交易日。
 
     两融明细 T+1 盘前公布，因此任何时刻最新可得数据即为上一交易日（或更早）。
+    结果按天缓存（交易日历日内不变），避免每个请求都打 trade_cal。
     """
+    key = today.strftime("%Y%m%d")
+    if key in _EXPECTED_MARGIN_CACHE:
+        return _EXPECTED_MARGIN_CACHE[key]
     try:
         from data_provider.tushare_fetcher import TushareFetcher
 
@@ -1022,10 +1027,12 @@ def _expected_margin_latest(today: date) -> Optional[date]:
             for d in df["cal_date"].tolist()
             if datetime.strptime(str(d).strip(), "%Y%m%d").date() < today
         )
-        return past[-1] if past else None
+        expected = past[-1] if past else None
     except Exception as exc:
         logger.warning("获取交易日历失败，跳过行业两融新鲜度检查: %s", exc)
-        return None
+        expected = None
+    _EXPECTED_MARGIN_CACHE[key] = expected
+    return expected
 
 
 def _auto_backfill_industry_margin(latest_db: date, expected: date) -> int:
@@ -1062,20 +1069,17 @@ def _auto_backfill_industry_margin(latest_db: date, expected: date) -> int:
 def _maybe_auto_backfill_margin(latest_db: date) -> bool:
     """打开行业两融时检查数据新鲜度：落后则自动补齐，返回是否发生了补数。
 
-    - 节流：10 分钟内只做一次交易日历检查；
     - 交易日 08:30 前不触发（T+1 数据可能尚未公布，避免空拉）；
+    - 不做时间节流：滞后时每次请求都重试，上游一发布立即跟上；
     - 并发保护：进程锁，同一时刻只允许一个请求在补数，其余直接返回现有数据。
     """
     now = datetime.now()
     if now.hour < 8 or (now.hour == 8 and now.minute < 30):
         return False
-    if time.time() - _MARGIN_STALE_CHECK["ts"] < _MARGIN_STALE_CHECK_TTL:
-        return False
     if not _MARGIN_BACKFILL_LOCK.acquire(blocking=False):
         logger.warning("行业两融补数锁被占用（另一补数进行中），本次跳过新鲜度检查")
         return False
     try:
-        _MARGIN_STALE_CHECK["ts"] = time.time()
         expected = _expected_margin_latest(now.date())
         if expected is None or latest_db >= expected:
             return False
@@ -1088,7 +1092,7 @@ def _maybe_auto_backfill_margin(latest_db: date) -> bool:
             logger.info("行业两融自动补数完成，入库 %d 行", saved)
             _MARGIN_CACHE.clear()
             return True
-        logger.warning("行业两融自动补数未入库任何行（上游可能尚未发布或限频），10 分钟后重试")
+        logger.warning("行业两融自动补数未入库任何行（上游可能尚未发布或限频），下次请求重试")
         return False
     finally:
         _MARGIN_BACKFILL_LOCK.release()
@@ -1204,19 +1208,17 @@ def _auto_backfill_margin_detail(latest_db: str, expected: date) -> int:
 def _maybe_auto_backfill_margin_detail(latest_db: str) -> None:
     """打开个股全量时检查 margin_detail 新鲜度：交易日数据滞后则自动补齐。
 
-    与行业两融同款保护：交易日 08:30 前不触发（T+1 未公布）、10 分钟节流、
-    复用 _MARGIN_BACKFILL_LOCK 并发保护（两个补数互斥，避免叠加 API 限频压力）。
+    与行业两融同款保护：交易日 08:30 前不触发（T+1 未公布）、不做时间节流
+    （滞后时每次请求都重试，上游一发布立即跟上）、复用 _MARGIN_BACKFILL_LOCK
+    并发保护（两个补数互斥，避免叠加 API 限频压力）。
     """
     now = datetime.now()
     if now.hour < 8 or (now.hour == 8 and now.minute < 30):
-        return
-    if time.time() - _MARGIN_DETAIL_STALE_CHECK["ts"] < _MARGIN_STALE_CHECK_TTL:
         return
     if not _MARGIN_BACKFILL_LOCK.acquire(blocking=False):
         logger.warning("个股两融补数锁被占用（另一补数进行中），本次跳过新鲜度检查")
         return
     try:
-        _MARGIN_DETAIL_STALE_CHECK["ts"] = time.time()
         expected = _expected_margin_latest(now.date())
         if expected is None:
             return
@@ -1232,7 +1234,7 @@ def _maybe_auto_backfill_margin_detail(latest_db: str) -> None:
             logger.info("个股两融自动补数完成，入库 %d 行", saved)
             _MARGIN_TOP_CACHE.clear()
         else:
-            logger.warning("个股两融自动补数未入库任何行（上游可能尚未发布或限频），10 分钟后重试")
+            logger.warning("个股两融自动补数未入库任何行（上游可能尚未发布或限频），下次请求重试")
     finally:
         _MARGIN_BACKFILL_LOCK.release()
 
