@@ -194,6 +194,27 @@ def get_hfq_new_high_klines(
         ) from exc
 
 
+def _enrich_etf_categories(items: list) -> list:
+    """给 ETF 新高 / BOLL 推荐条目补充分类（宽基/行业主题/跨境/商品/债券/货币）。
+
+    复用公募页两融的 _classify_etf（Tushare fund_basic 名称模式匹配，进程内缓存
+    24h）；分类失败置 None，不影响列表本身。
+    """
+    try:
+        from api.v1.endpoints.public_fund import _classify_etf, _etf_names
+        names = _etf_names()
+    except Exception as exc:
+        logger.warning("ETF 分类获取失败（跳过 category）: %s", exc)
+        return items
+    for it in items:
+        code = str(it.get("stock_code") or it.get("ts_code") or "").strip()
+        try:
+            it["category"] = _classify_etf(names.get(code))
+        except Exception:
+            it["category"] = None
+    return items
+
+
 @router.get(
     "/etf-new-highs",
     response_model=EtfNewHighListResponse,
@@ -212,6 +233,7 @@ def list_etf_new_highs(
             as_of_date=as_of_date,
             refresh=refresh,
         )
+        result["items"] = _enrich_etf_categories(result.get("items") or [])
         return EtfNewHighListResponse(**result)
     except Exception as exc:
         logger.error("etf-new-highs failed: %s", exc, exc_info=True)
@@ -250,6 +272,7 @@ def list_etf_boll_picks(
             lookback_days=lookback_days,
             max_drawdown_from_high_pct=max_drawdown_from_high_pct,
         )
+        result["items"] = _enrich_etf_categories(result.get("items") or [])
         return EtfBollPickListResponse(**result)
     except Exception as exc:
         logger.error("etf-new-highs boll-picks failed: %s", exc, exc_info=True)

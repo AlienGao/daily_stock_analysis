@@ -325,6 +325,7 @@ class EtfNewHighItem(BaseModel):
     ts_code: str
     stock_code: str
     stock_name: str
+    category: Optional[str] = Field(None, description="ETF 分类：宽基/行业主题/跨境/商品/债券/货币")
     latest_new_high_date: str
     latest_new_high_close: float
     new_high_count: int
@@ -347,6 +348,7 @@ class EtfBollPickItem(BaseModel):
     ts_code: str
     stock_code: str
     stock_name: str
+    category: Optional[str] = Field(None, description="ETF 分类：宽基/行业主题/跨境/商品/债券/货币")
     latest_new_high_date: str
     latest_new_high_close: Optional[float] = None
     current_close: float

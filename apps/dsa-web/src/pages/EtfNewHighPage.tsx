@@ -529,6 +529,40 @@ const EtfNewHighPage: React.FC = () => {
   const [constituentLoading, setConstituentLoading] = useState(false);
 
   const [activeTab, setActiveTab] = useState('etf');
+  // ETF 专题分类筛选：全部 / 宽基 / 行业主题 / 跨境 / 商品 / 债券 / 货币
+  const [etfCategory, setEtfCategory] = useState('all');
+
+  const etfCategoryCounts = useMemo(() => {
+    const counts = new Map<string, number>();
+    for (const item of etfData?.items ?? []) {
+      const cat = item.category || '行业主题';
+      counts.set(cat, (counts.get(cat) ?? 0) + 1);
+    }
+    return counts;
+  }, [etfData]);
+
+  const etfCategoryOptions = useMemo(() => {
+    const order = ['宽基', '行业主题', '跨境', '商品', '债券', '货币'];
+    const opts = [{ label: `全部 ${etfData?.total ?? 0}`, value: 'all' }];
+    for (const cat of order) {
+      const n = etfCategoryCounts.get(cat) ?? 0;
+      if (n > 0) opts.push({ label: `${cat} ${n}`, value: cat });
+    }
+    return opts;
+  }, [etfCategoryCounts, etfData]);
+
+  const filteredEtfData = useMemo(() => {
+    if (!etfData || etfCategory === 'all') return etfData;
+    const items = etfData.items.filter(item => (item.category || '行业主题') === etfCategory);
+    return { ...etfData, total: items.length, items };
+  }, [etfData, etfCategory]);
+
+  const filteredEtfBollPicks = useMemo(
+    () => (etfCategory === 'all'
+      ? etfBollPicks
+      : etfBollPicks.filter(item => (item.category || '行业主题') === etfCategory)),
+    [etfBollPicks, etfCategory],
+  );
 
   const fetchEtf = useCallback(async (refresh = false) => {
     if (refresh) setEtfRefreshing(true);
@@ -680,13 +714,29 @@ const EtfNewHighPage: React.FC = () => {
               key: 'etf',
               label: <span className="text-sm font-medium">ETF 专题</span>,
               children: (
-                <NewHighTablePanel
-                  loading={etfLoading} refreshing={etfRefreshing}
-                  data={etfData} error={etfError}
-                  bollPicks={etfBollPicks} bollLoading={etfBollLoading} bollMeta={etfBollMeta}
-                  onRefresh={fetchEtf}
-                  currentCloseKey="current_close" ytdReturnKey="ytd_return_pct"
-                  loadKlines={(code, sd) => marketApi.getEtfKlines(code, sd)} />
+                <div className="space-y-3">
+                  {etfCategoryOptions.length > 2 && (
+                    <div className="flex flex-wrap items-center gap-x-5 gap-y-2">
+                      <div className="flex items-center gap-2">
+                        <span className="text-xs text-tertiary-text">分类</span>
+                        <Segmented
+                          size="small"
+                          value={etfCategory}
+                          options={etfCategoryOptions}
+                          onChange={(value) => setEtfCategory(String(value))}
+                        />
+                      </div>
+                    </div>
+                  )}
+                  <NewHighTablePanel
+                    key={etfCategory}
+                    loading={etfLoading} refreshing={etfRefreshing}
+                    data={filteredEtfData} error={etfError}
+                    bollPicks={filteredEtfBollPicks} bollLoading={etfBollLoading} bollMeta={etfBollMeta}
+                    onRefresh={fetchEtf}
+                    currentCloseKey="current_close" ytdReturnKey="ytd_return_pct"
+                    loadKlines={(code, sd) => marketApi.getEtfKlines(code, sd)} />
+                </div>
               ),
             },
             {
