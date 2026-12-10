@@ -896,9 +896,10 @@ def _merge_etf_by_index(items: List[PublicFundEtfMarginItem]) -> List[PublicFund
         bucket = agg.setdefault(key, {
             "group": it.group, "label": label, "count": 0,
             "values": {}, "dates": list(it.values.keys()),
-            "base": 0.0, "has_base": False,
+            "base": 0.0, "has_base": False, "codes": [],
         })
         bucket["count"] += 1
+        bucket["codes"].append(it.code)
         for d, v in it.values.items():
             if v is not None:
                 bucket["values"][d] = bucket["values"].get(d, 0.0) + v
@@ -934,6 +935,7 @@ def _merge_etf_by_index(items: List[PublicFundEtfMarginItem]) -> List[PublicFund
             values=values,
             changes=changes,
             base_value=round(b["base"], 2) if b["has_base"] else None,
+            member_codes=sorted(b["codes"]),
         ))
     return merged
 
@@ -979,6 +981,7 @@ class PublicFundEtfMarginItem(BaseModel):
     values: Dict[str, Optional[float]]  # 日期 → 融资余额（亿元）
     changes: Dict[str, Optional[float]]  # 日期 → 较上一交易日涨跌（%），None=无上期
     base_value: Optional[float] = None  # 窗口基准日余额（亿元），供前端对任意子集合计首列环比
+    member_codes: Optional[List[str]] = None  # 合并展示时该指数下的成员 ETF 代码列表（单只为 None）
 
 
 class PublicFundEtfMarginTotals(BaseModel):
@@ -1641,10 +1644,24 @@ class PublicFundEtfMarginTrendResponse(BaseModel):
 @router.get("/etf-margin-trend", response_model=PublicFundEtfMarginTrendResponse)
 def get_etf_margin_trend(
     group: str = Query("全部", description="ETF 分组：全部/宽基/行业主题/跨境/商品/债券/货币"),
+    code: Optional[str] = Query(None, description="单只 ETF 代码（如 510300）；传入时忽略 group"),
+    codes: Optional[str] = Query(None, description="逗号分隔的多只 ETF 代码；传入时忽略 group/code（合并指数合计）"),
     start: Optional[str] = Query(None, description="起始交易日 YYYYMMDD；不传=库内最早数据"),
 ):
-    """指定分组 ETF 融资余额逐日合计趋势（亿元），随网格分组 Tab 联动。"""
-    if group != "全部" and group not in _ETF_GROUPS:
+    """指定分组或单只/多只 ETF 融资余额逐日合计趋势（亿元）。"""
+    code = (code or "").strip()
+    code_list = [c.strip() for c in (codes or "").split(",") if c.strip()]
+    # 去重保序
+    seen: set[str] = set()
+    code_list = [c for c in code_list if not (c in seen or seen.add(c))]
+    if code_list:
+        bad = [c for c in code_list if not c.startswith(_ETF_CODE_PREFIXES)]
+        if bad:
+            raise HTTPException(status_code=400, detail=f"非 ETF 代码：{','.join(bad)}")
+    elif code:
+        if not code.startswith(_ETF_CODE_PREFIXES):
+            raise HTTPException(status_code=400, detail=f"非 ETF 代码：{code}")
+    elif group != "全部" and group not in _ETF_GROUPS:
         raise HTTPException(status_code=400, detail=f"未知分组：{group}")
     db = DatabaseManager()
     with db.get_session() as session:
@@ -1654,7 +1671,12 @@ def get_etf_margin_trend(
         if not start:
             start = str(session.query(func.min(MarginDetail.trade_date)).scalar() or latest_db)
         start = "".join(ch for ch in start if ch.isdigit()) or "20250101"
-        cache_key = ("etf", group, str(latest_db), start)
+        if code_list:
+            cache_key = ("etf-codes", ",".join(sorted(code_list)), str(latest_db), start)
+        elif code:
+            cache_key = ("etf-code", code, str(latest_db), start)
+        else:
+            cache_key = ("etf", group, str(latest_db), start)
         cached = _MARGIN_TREND_CACHE.get(cache_key)
         if cached and time.time() - cached[0] < _MARGIN_TREND_CACHE_TTL:
             return PublicFundEtfMarginTrendResponse(**cached[1])
@@ -1668,7 +1690,13 @@ def get_etf_margin_trend(
             )
             .filter(MarginDetail.trade_date >= start, MarginDetail.rzye.isnot(None))
         )
-        if group == "全部":
+        if code_list:
+            rows = base_q.filter(MarginDetail.code.in_(code_list)).group_by(MarginDetail.trade_date).all()
+            etf_count = len(code_list)
+        elif code:
+            rows = base_q.filter(MarginDetail.code == code).group_by(MarginDetail.trade_date).all()
+            etf_count = 1
+        elif group == "全部":
             etf_count = (
                 session.query(func.count(func.distinct(MarginDetail.code)))
                 .filter(etf_prefix_filter)
@@ -1681,7 +1709,6 @@ def get_etf_margin_trend(
                 r[0]
                 for r in session.query(MarginDetail.code).filter(etf_prefix_filter).distinct().all()
             ]
-        if group != "全部":
             names = _etf_names()
             group_codes = [c for c in codes if _classify_etf(names.get(str(c).strip())) == group]
             etf_count = len(group_codes)
@@ -1695,14 +1722,13 @@ def get_etf_margin_trend(
     if not values:
         raise HTTPException(status_code=404, detail="区间内无两融数据")
     resp = PublicFundEtfMarginTrendResponse(
-        group=group,
+        group=",".join(code_list) if code_list else (code or group),
         etf_count=int(etf_count or 0),
         start_date=_fmt_trend_date(start),
         latest_date=_fmt_trend_date(latest_db),
         dates=sorted(values),
         values=values,
     )
-    _MARGIN_TREND_CACHE.clear()
     _MARGIN_TREND_CACHE[cache_key] = (time.time(), resp.model_dump())
     return resp
 

@@ -1,0 +1,183 @@
+[
+  {
+    "rank": 1,
+    "stock_code": "688305",
+    "stock_name": "科德数控",
+    "score": 55.7,
+    "sector": "通用设备",
+    "factor_scores": {
+      "ma_entry": 49.034229761394656,
+      "sector": 0.0,
+      "momentum": 100.0,
+      "ranking_momentum": 62.249982272094485,
+      "rebound": 0.0,
+      "popularity": 79.79443168758864
+    },
+    "factor_weights": {
+      "ma_entry": 24.0,
+      "sector": 5.0,
+      "momentum": 9.0,
+      "ranking_momentum": 16.0,
+      "rebound": 15.0,
+      "popularity": 32.0
+    },
+    "reasons": [
+      "均线粘合",
+      "回踩MA10均线",
+      "趋势加速↑(7.2%/天)",
+      "人气飙升(+752位)",
+      "人气核心圈(排名1648)",
+      "人气股上涨(+5.1%)"
+    ],
+    "buy_price_low": 37.5,
+    "buy_price_high": 39.6,
+    "stop_loss": 40.21,
+    "take_profit_1": 43.71,
+    "take_profit_2": 48.33,
+    "discovered_at": "15:00:49",
+    "price_at_discovery": 40.67,
+    "pct_chg": 1.55,
+    "tech_score": 65.04,
+    "rr_score": 70.76820751579648,
+    "market_score": 50.50838857312439,
+    "sector_score": 89.60920813095879,
+    "volume_score": 65.0,
+    "position_score": 75,
+    "formation_score": 30.0,
+    "composite_score": 62.238
+  },
+  {
+    "rank": 2,
+    "stock_code": "300971",
+    "stock_name": "博亚精工",
+    "score": 56.7,
+    "sector": "专用设备",
+    "factor_scores": {
+      "ma_entry": 74.05283321082288,
+      "sector": 0.0,
+      "momentum": 37.72951023481007,
+      "ranking_momentum": 88.37890656795359,
+      "rebound": 0.0,
+      "popularity": 68.5681971149329
+    },
+    "factor_weights": {
+      "ma_entry": 24.0,
+      "sector": 5.0,
+      "momentum": 9.0,
+      "ranking_momentum": 16.0,
+      "rebound": 15.0,
+      "popularity": 32.0
+    },
+    "reasons": [
+      "均线粘合",
+      "回踩MA5均线",
+      "排名连续上升(2天)",
+      "趋势加速↑(9.8%/天)",
+      "今日强于62%个股",
+      "人气飙升(+271位)"
+    ],
+    "buy_price_low": 13.4,
+    "buy_price_high": 14.5,
+    "stop_loss": 14.22,
+    "take_profit_1": 15.45,
+    "take_profit_2": 17.57,
+    "discovered_at": "15:00:49",
+    "price_at_discovery": 14.49,
+    "pct_chg": 1.68,
+    "tech_score": 63.29,
+    "rr_score": 70.514165792235,
+    "market_score": 50.50838857312439,
+    "sector_score": 42.62493811249105,
+    "volume_score": 65.0,
+    "position_score": 85,
+    "formation_score": 50.0,
+    "composite_score": 61.313
+  },
+  {
+    "rank": 3,
+    "stock_code": "001314",
+    "stock_name": "亿道信息",
+    "score": 52.5,
+    "sector": "消费电子",
+    "factor_scores": {
+      "ma_entry": 59.65811574917031,
+      "sector": 0.0,
+      "momentum": 45.58480059964985,
+      "ranking_momentum": 45.59975226852108,
+      "rebound": 0.0,
+      "popularity": 85.4567572688889
+    },
+    "factor_weights": {
+      "ma_entry": 24.0,
+      "sector": 5.0,
+      "momentum": 9.0,
+      "ranking_momentum": 16.0,
+      "rebound": 15.0,
+      "popularity": 32.0
+    },
+    "reasons": [
+      "回踩MA5均线",
+      "人气核心圈(排名349)"
+    ],
+    "buy_price_low": 35.0,
+    "buy_price_high": 38.7,
+    "stop_loss": 37.95,
+    "take_profit_1": 41.12,
+    "take_profit_2": 47.36,
+    "discovered_at": "15:00:49",
+    "price_at_discovery": 38.0,
+    "pct_chg": 1.44,
+    "tech_score": 63.67,
+    "rr_score": 70.49709489993542,
+    "market_score": 50.50838857312439,
+    "sector_score": 46.65700835616586,
+    "volume_score": 65.0,
+    "position_score": 75,
+    "formation_score": 40.0,
+    "composite_score": 60.318999999999996
+  },
+  {
+    "rank": 4,
+    "stock_code": "301189",
+    "stock_name": "奥尼电子",
+    "score": 48.7,
+    "sector": "消费电子",
+    "factor_scores": {
+      "ma_entry": 79.84343748909082,
+      "sector": 0.0,
+      "momentum": 54.34773069767712,
+      "ranking_momentum": 27.221752301436698,
+      "rebound": 0.0,
+      "popularity": 65.03740050345125
+    },
+    "factor_weights": {
+      "ma_entry": 24.0,
+      "sector": 5.0,
+      "momentum": 9.0,
+      "ranking_momentum": 16.0,
+      "rebound": 15.0,
+      "popularity": 32.0
+    },
+    "reasons": [
+      "回踩MA5均线",
+      "缩量回踩",
+      "人气核心圈(排名1290)"
+    ],
+    "buy_price_low": 41.7,
+    "buy_price_high": 42.6,
+    "stop_loss": 43.32,
+    "take_profit_1": 50.79,
+    "take_profit_2": 58.22,
+    "discovered_at": "15:00:49",
+    "price_at_discovery": 45.2,
+    "pct_chg": -0.11,
+    "tech_score": 60.7,
+    "rr_score": 71.49643705463181,
+    "market_score": 50.50838857312439,
+    "sector_score": 13.483804804268544,
+    "volume_score": 65.0,
+    "position_score": 75,
+    "formation_score": 40.0,
+    "composite_score": 57.1
+  }
+]

@@ -174,10 +174,17 @@ export type PublicFundEtfMarginTrendResponse = {
   values: Record<string, number | null>; // 日期 → 该组 ETF 融资余额合计（亿元）
 };
 
-export async function fetchEtfMarginTrend(group: string): Promise<PublicFundEtfMarginTrendResponse> {
+export async function fetchEtfMarginTrend(
+  group: string,
+  opts?: { code?: string; codes?: string[] },
+): Promise<PublicFundEtfMarginTrendResponse> {
+  const params: Record<string, unknown> = { group };
+  if (opts?.codes && opts.codes.length > 0) params.codes = opts.codes.join(',');
+  else if (opts?.code) params.code = opts.code;
   const resp = await apiClient.get<PublicFundEtfMarginTrendResponse>(
     '/api/v1/public-fund/etf-margin-trend',
-    { params: { group }, timeout: 90_000 },
+    // codes/code 传入时后端忽略 group（单只/合并指数视图）
+    { params, timeout: 90_000 },
   );
   return resp.data;
 }
@@ -190,6 +197,7 @@ export type PublicFundEtfMarginItem = {
   values: Record<string, number | null>; // 日期 → 融资余额（亿元）
   changes: Record<string, number | null>; // 日期 → 较上一交易日涨跌 %
   base_value?: number | null; // 窗口基准日余额（亿元），供子集合计首列环比
+  member_codes?: string[] | null; // 合并展示时该指数下的成员 ETF 代码列表（单只为 null）
 };
 
 export type PublicFundEtfMarginTotals = {
