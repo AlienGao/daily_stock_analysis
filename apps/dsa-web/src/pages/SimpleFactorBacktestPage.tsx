@@ -947,6 +947,22 @@ const SimpleFactorBacktestPage: React.FC = () => {
     };
   }, [result, summaryPeriod]);
 
+  // 最大回撤红区：把 mddStart/mddEnd 钳制到当前刷选窗口内的实际日期。
+  // 类别轴下 ReferenceArea 的 x 值必须存在于可见切片，否则 recharts 会把边界解析到绘图区外（红区越过坐标轴）。
+  const mddArea = useMemo(() => {
+    if (!currentStats?.mddStart || !currentStats?.mddEnd || !(currentStats.max_drawdown > 0.001)) return null;
+    if (chartData.length === 0) return null;
+    const i0 = brushRange ? Math.max(0, Math.min(brushRange.startIndex, chartData.length - 1)) : 0;
+    const i1 = brushRange ? Math.max(i0, Math.min(brushRange.endIndex, chartData.length - 1)) : chartData.length - 1;
+    const visFirst = String(chartData[i0]?.date ?? '');
+    const visLast = String(chartData[i1]?.date ?? '');
+    if (!visFirst || !visLast) return null;
+    const s = currentStats.mddStart;
+    const e = currentStats.mddEnd;
+    if (e < visFirst || s > visLast) return null; // 回撤区间完全在窗口外
+    return { x1: s < visFirst ? visFirst : s, x2: e > visLast ? visLast : e };
+  }, [currentStats, brushRange, chartData]);
+
   // trades for selected period
   const displayTrades = useMemo(() => {
     if (!result?.trade_records) return [];
@@ -1597,7 +1613,10 @@ const SimpleFactorBacktestPage: React.FC = () => {
                     <span className="text-xs text-secondary-text">
                       最大回撤: {pct(currentStats.max_drawdown)}
                       {currentStats.mddStart && currentStats.mddEnd ? (
-                        <span className="text-tertiary-text ml-1">({currentStats.mddStart.slice(5)} ~ {currentStats.mddEnd.slice(5)})</span>
+                        <span className="text-tertiary-text ml-1">
+                          ({currentStats.mddStart.slice(4, 6)}-{currentStats.mddStart.slice(6, 8)} ~{' '}
+                          {currentStats.mddEnd.slice(4, 6)}-{currentStats.mddEnd.slice(6, 8)})
+                        </span>
                       ) : null}
                     </span>
                     <span className="text-xs text-secondary-text">Sharpe: {currentStats.sharpe?.toFixed(2) || '--'}</span>
@@ -1607,7 +1626,7 @@ const SimpleFactorBacktestPage: React.FC = () => {
                 )}
                 {chartData.length > 0 ? (
                   <ResponsiveContainer width="100%" height={300}>
-                    <LineChart data={chartData} syncId="quicktest-capital-vix" syncMethod="value">
+                    <LineChart data={chartData}>
                       <CartesianGrid strokeDasharray="3 3" stroke="#2a2a3e" />
                       <XAxis
                         dataKey="date"
@@ -1629,10 +1648,10 @@ const SimpleFactorBacktestPage: React.FC = () => {
                         )}
                       />
                       <ReferenceLine y={0} stroke="#555" strokeDasharray="2 2" />
-                      {currentStats?.mddStart && currentStats?.mddEnd && currentStats.max_drawdown > 0.001 && (
+                      {mddArea && (
                         <ReferenceArea
-                          x1={currentStats.mddStart}
-                          x2={currentStats.mddEnd}
+                          x1={mddArea.x1}
+                          x2={mddArea.x2}
                           fill="#ef4444"
                           fillOpacity={0.15}
                           stroke="none"
@@ -1716,7 +1735,7 @@ const SimpleFactorBacktestPage: React.FC = () => {
               {visibleVixData.length > 0 && (
                 <Card title="美股恐慌曲线 (VIX)">
                   <ResponsiveContainer width="100%" height={180}>
-                    <LineChart data={visibleVixData} syncId="quicktest-capital-vix" syncMethod="value">
+                    <LineChart data={visibleVixData}>
                       <CartesianGrid strokeDasharray="3 3" stroke="#2a2a3e" />
                       <XAxis
                         dataKey="date"
