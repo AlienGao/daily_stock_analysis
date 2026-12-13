@@ -1085,7 +1085,7 @@ const IndustryMarginTrendChart: React.FC = () => {
   }
   if (!resp || resp.dates.length < 2) return null;
   return (
-    <div className="rounded-lg border border-tertiary-text/20 px-3 py-2">
+    <div className="rounded-lg border border-tertiary-text/10 px-3 py-2">
       <div className="mb-1 flex flex-wrap items-center justify-between gap-2">
         <span className="text-xs font-medium text-foreground">
           行业融资余额变化（亿元）· 数据自 {resp.start_date}，默认近 1 年 ·
@@ -1199,7 +1199,8 @@ const EtfMarginTrendChart: React.FC<{
   candidates: EtfTrendCandidate[];
   merged: boolean;
   topGroup: string; // 顶部网格当前分组 Tab（分类合计跟随它，不可在图表内切换）
-}> = ({ candidates, merged, topGroup }) => {
+  selRequest?: { name: string; ts: number } | null; // 信号 chip 点击请求：切换到对应合并指数并滚动到本图
+}> = ({ candidates, merged, topGroup, selRequest }) => {
   const [sel, setSel] = useState<EtfTrendSel>({ kind: 'summary' });
   const selKey = sel.kind === 'etf' ? `codes:${[...sel.codes].sort().join(',')}` : `group:${topGroup}`;
   const [resp, setResp] = useState<PublicFundEtfMarginTrendResponse | null>(
@@ -1250,6 +1251,17 @@ const EtfMarginTrendChart: React.FC<{
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [selKey]);
+
+  // 信号 chip 点击请求：切换到对应合并指数（按 label 匹配候选）并平滑滚动到本图
+  const rootRef = useRef<HTMLDivElement>(null);
+  const selReqTsRef = useRef(0);
+  useEffect(() => {
+    if (!selRequest || selRequest.ts === selReqTsRef.current) return;
+    selReqTsRef.current = selRequest.ts;
+    const cand = candidates.find((c) => c.label === selRequest.name);
+    if (cand) setSel({ kind: 'etf', key: cand.key, codes: cand.codes });
+    rootRef.current?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+  }, [selRequest, candidates]);
 
   // 数据/分组变化后默认刷选近 3 个月
   useEffect(() => {
@@ -1429,7 +1441,7 @@ const EtfMarginTrendChart: React.FC<{
   }
   if (!resp || resp.dates.length < 2) return null;
   return (
-    <div className="rounded-lg border border-tertiary-text/20 px-3 py-2">
+    <div ref={rootRef} className="rounded-lg border border-tertiary-text/10 px-3 py-2">
       <div className="mb-1 flex flex-wrap items-center gap-2">
         <Select<string>
           value={selValue}
@@ -1680,7 +1692,10 @@ const IndustryStocksPanel: React.FC<{ industry: string; days: number }> = ({ ind
   );
 };
 
-const IndustryMarginGrid: React.FC<{ data: PublicFundIndustryMarginResponse }> = ({ data }) => {
+const IndustryMarginGrid: React.FC<{
+  data: PublicFundIndustryMarginResponse;
+  locate?: { name: string; ts: number } | null; // 信号 chip 点击定位（name+ts 保证重复点击也触发）
+}> = ({ data, locate }) => {
   const wrapRef = useRef<HTMLDivElement>(null);
 
   // 默认水平滚动到最新日期（最右列）
@@ -1691,6 +1706,26 @@ const IndustryMarginGrid: React.FC<{ data: PublicFundIndustryMarginResponse }> =
     });
     return () => cancelAnimationFrame(raf);
   }, [data]);
+
+  // 信号 chip 定位：滚动到目标行业行并闪烁描边
+  useEffect(() => {
+    if (!locate || !wrapRef.current) return;
+    const el = wrapRef.current.querySelector<HTMLElement>(
+      `.ant-table-body tr[data-row-key="${locate.name}"]`,
+    );
+    if (!el) return;
+    el.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    el.style.outline = '2px solid rgba(245, 158, 11, 0.9)';
+    el.style.outlineOffset = '-2px';
+    el.style.borderRadius = '4px';
+    const timer = setTimeout(() => {
+      el.style.outline = '';
+    }, 2000);
+    return () => {
+      clearTimeout(timer);
+      el.style.outline = '';
+    };
+  }, [locate]);
 
   const lastDate = data.dates[data.dates.length - 1];
   const rows: MarginRow[] = data.industries.map((ind) => ({
@@ -2039,12 +2074,298 @@ const EtfMarginGrid: React.FC<{
   );
 };
 
+// 宽基指数融资余额信号：MA3 方向（3 日均线转向）+ 连续 3 日方向。
+// 独立拉合并明细（按跟踪指数合并），只看宽基内的合并指数行（etf_count > 1），不展示具体某只 ETF。
+type MarginSignal = {
+  code: string;
+  name: string;
+  etfCount: number; // 该指数下 ETF 产品数
+  members: string[]; // 成员 ETF 代码列表
+  latest: number; // 最新一日余额（亿）
+  chg: number | null; // 最新一日余额变化（亿）
+  chgPct: number | null; // 最新一日余额变化（%）
+  ma3Diff: number; // 最新 MA3 与前一日 MA3 之差（亿）
+  ma3DiffPct: number | null; // 最新 MA3 较前一日 MA3 变化（%）
+  latestDate: string;
+  ma3Dir: 'up' | 'down' | 'flat';
+  consec: number; // 连续同方向天数，正=连续上升，负=连续下降
+};
+
+let marginSignalCache: { resp: MarginSignal[]; ts: number } | null = null;
+const _SIGNAL_STALE_MS = 5 * 60_000;
+
+// 单序列信号分析：MA3 方向 + 连续同方向天数 + 当日/MA3 变化（绝对值与百分比），行业与 ETF 共用
+const analyzeMarginSeries = (series: number[]) => {
+  const n = series.length;
+  const ma3 = (i: number) => (series[i] + series[i - 1] + series[i - 2]) / 3;
+  const a = ma3(n - 1);
+  const b = ma3(n - 2);
+  const ma3Dir: MarginSignal['ma3Dir'] = a < b ? 'down' : a > b ? 'up' : 'flat';
+  let consec = 0;
+  for (let i = n - 1; i > 0; i--) {
+    const dv = series[i] - series[i - 1];
+    if (dv < 0) {
+      if (consec <= 0) consec--; else break;
+    } else if (dv > 0) {
+      if (consec >= 0) consec++; else break;
+    } else break;
+  }
+  return {
+    latest: series[n - 1],
+    chg: series[n - 1] - series[n - 2],
+    chgPct: series[n - 2] > 0 ? ((series[n - 1] / series[n - 2] - 1) * 100) : null,
+    ma3Diff: a - b,
+    ma3DiffPct: b > 0 ? ((a / b - 1) * 100) : null,
+    ma3Dir,
+    consec,
+  };
+};
+
+const computeMarginSignals = (items: PublicFundEtfMarginResponse['items']): MarginSignal[] => {
+  const out: MarginSignal[] = [];
+  for (const it of items) {
+    if (it.group !== '宽基' || (it.etf_count ?? 1) <= 1) continue; // 只看合并指数行
+    const series = Object.entries(it.values)
+      .filter(([, v]) => v != null)
+      .sort(([a], [b]) => (a < b ? -1 : 1))
+      .map(([, v]) => v as number);
+    if (series.length < 5) continue;
+    out.push({
+      code: it.code,
+      name: it.name ?? '',
+      etfCount: it.etf_count ?? 1,
+      members: it.member_codes ?? [],
+      ...analyzeMarginSeries(series),
+      latestDate: Object.keys(it.values).sort().slice(-1)[0] ?? '',
+    });
+  }
+  return out.sort((x, y) => y.latest - x.latest);
+};
+
+// 行业融资余额信号：与宽基指数同一套 MA3/连续 3 日口径，直接复用父组件已加载的行业两融数据
+const computeIndustryMarginSignals = (resp: PublicFundIndustryMarginResponse): MarginSignal[] => {
+  const out: MarginSignal[] = [];
+  for (const ind of resp.industries) {
+    const values = resp.values[ind] ?? {};
+    const series = Object.entries(values)
+      .filter(([, v]) => v != null)
+      .sort(([a], [b]) => (a < b ? -1 : 1))
+      .map(([, v]) => v as number);
+    if (series.length < 5) continue;
+    out.push({
+      code: ind,
+      name: ind,
+      etfCount: 1,
+      members: [],
+      ...analyzeMarginSeries(series),
+      latestDate: Object.keys(values).sort().slice(-1)[0] ?? '',
+    });
+  }
+  return out.sort((x, y) => y.latest - x.latest);
+};
+
+// 信号卡片（通用）：chip 数字口径 metric —— MA3 卡=MA3 较前一日差值；连续日卡=当日余额变化
+// borderClass 由看板按方向语义（redWhen）下发；onChipClick 提供时 chip 可点击（定位到网格行）
+// flipColor：负相关口径（ETF）配色翻转——下降=红、上升=绿（行业正相关保持 上升=红、下降=绿）
+const MarginSignalCard: React.FC<{
+  title: string;
+  hint: string;
+  list: MarginSignal[];
+  tone: 'down' | 'up';
+  metric: 'ma3' | 'daily';
+  borderClass: string;
+  onChipClick?: (s: MarginSignal) => void;
+  flipColor?: boolean;
+}> = ({ title, hint, list, tone, metric, borderClass, onChipClick, flipColor }) => {
+  const metricOf = (s: MarginSignal) => (metric === 'ma3' ? s.ma3Diff : s.chg);
+  const upCls = flipColor ? 'border-emerald-500/30 bg-emerald-500/5' : 'border-red-500/30 bg-red-500/5';
+  const downCls = flipColor ? 'border-red-500/30 bg-red-500/5' : 'border-emerald-500/30 bg-emerald-500/5';
+  const upClsDual = flipColor ? 'border-emerald-500/60 bg-emerald-500/20' : 'border-red-500/60 bg-red-500/20';
+  const downClsDual = flipColor ? 'border-red-500/60 bg-red-500/20' : 'border-emerald-500/60 bg-emerald-500/20';
+  const numCls = (v: number) =>
+    v > 0
+      ? flipColor ? 'text-emerald-400' : 'text-red-400'
+      : flipColor ? 'text-red-400' : 'text-emerald-400';
+  return (
+    <div className={`rounded-lg border px-3 py-2 ${borderClass}`}>
+      <div className="mb-1.5 flex items-baseline justify-between">
+        <span className="text-xs font-medium text-foreground">
+          {title}
+          <span className="ml-1 font-mono text-tertiary-text">({list.length})</span>
+        </span>
+        <span className="text-[10px] text-tertiary-text">{hint}</span>
+      </div>
+      {list.length === 0 ? (
+        <div className="py-1 text-[11px] text-tertiary-text">无</div>
+      ) : (
+        <div className="flex flex-wrap gap-1">
+          {list.map((s) => {
+            const v = metricOf(s);
+            // 双信号确认：MA3 方向与连续 3 日方向同时出现 → chip 底色加重
+            const dual =
+              tone === 'down'
+                ? s.ma3Dir === 'down' && s.consec <= -3
+                : s.ma3Dir === 'up' && s.consec >= 3;
+            const head =
+              s.etfCount > 1
+                ? `${s.name}（${s.etfCount} 只 ETF）\n成员：${s.members.length > 0 ? s.members.join('、') : '—'}`
+                : s.name;
+            return (
+              <span
+                key={s.code}
+                title={`${head}
+最新余额 ${s.latest.toFixed(2)} 亿${s.chg != null ? `（${s.chg > 0 ? '+' : ''}${s.chg.toFixed(2)} 亿${s.chgPct != null ? ` / ${s.chgPct > 0 ? '+' : ''}${s.chgPct.toFixed(2)}%` : ''}）` : ''}${metric === 'ma3' ? ` · MA3 ${v != null ? `${v > 0 ? '+' : ''}${v.toFixed(2)}` : '—'} 亿/日${s.ma3DiffPct != null ? `（${s.ma3DiffPct > 0 ? '+' : ''}${s.ma3DiffPct.toFixed(2)}%）` : ''}` : ''}${s.consec !== 0 ? ` · 连续${Math.abs(s.consec)}日${s.consec > 0 ? '上升' : '下降'}` : ''}${dual ? ' · 双信号确认' : ''}`}
+                className={`inline-flex max-w-[180px] items-baseline gap-1 rounded border px-1.5 py-0.5 text-[11px] ${
+                  dual
+                    ? tone === 'down' ? downClsDual : upClsDual
+                    : tone === 'down' ? downCls : upCls
+                }${onChipClick ? ' cursor-pointer transition hover:brightness-125' : ''}`}
+                onClick={onChipClick ? () => onChipClick(s) : undefined}
+              >
+                <span className="truncate text-foreground">{s.name}</span>
+                {s.etfCount > 1 && <span className="font-mono text-tertiary-text">×{s.etfCount}</span>}
+                {v != null && (
+                  <span className={`font-mono ${numCls(v)}`}>
+                    {v > 0 ? '+' : ''}
+                    {v.toFixed(2)}
+                  </span>
+                )}
+              </span>
+            );
+          })}
+        </div>
+      )}
+    </div>
+  );
+};
+
+// 信号看板（通用）：MA3 转降/转升 + 连续 3 日下降/上升 四象限
+// redWhen：卡片边框的红色方向（行业正相关→'up' 余额升看多；ETF 负相关→'down' 余额降逆势看多）
+const MarginSignalBoard: React.FC<{
+  title: string;
+  countLabel: string;
+  signals: MarginSignal[];
+  latestDate: string;
+  redWhen: 'up' | 'down';
+  corrNote: string;
+  onChipClick?: (s: MarginSignal) => void;
+}> = ({ title, countLabel, signals, latestDate, redWhen, corrNote, onChipClick }) => {
+  const ma3Down = signals.filter((s) => s.ma3Dir === 'down');
+  const ma3Up = signals.filter((s) => s.ma3Dir === 'up');
+  const consecDown = signals.filter((s) => s.consec <= -3);
+  const consecUp = signals.filter((s) => s.consec >= 3);
+  const borderOf = (dir: 'up' | 'down') =>
+    dir === redWhen ? 'border-red-500/50' : 'border-emerald-500/50';
+  return (
+    <div className="rounded-lg border border-tertiary-text/10 px-3 py-2">
+      <div className="mb-2 flex flex-wrap items-baseline justify-between gap-2">
+        <span className="text-xs font-medium text-foreground">
+          {title}
+          <span className="ml-2 text-[11px] font-normal text-tertiary-text">
+            {signals.length} {countLabel} · 最新交易日 <span className="font-mono">{latestDate}</span> · 悬停查看明细
+          </span>
+        </span>
+        <span className="text-[10px] text-tertiary-text">
+          {corrNote} · chip 数字：MA3 卡为 3 日均值较前一日差值、连续日卡为当日余额变化（亿）· 深色底 chip = 双信号同时出现
+        </span>
+      </div>
+      <div className="grid grid-cols-1 gap-2 md:grid-cols-2">
+        <MarginSignalCard title="MA3 转降" hint="3 日平均余额向下 · 数字为 MA3 日差" list={ma3Down} tone="down" metric="ma3" borderClass={borderOf('down')} onChipClick={onChipClick} flipColor={redWhen === 'down'} />
+        <MarginSignalCard title="连续 3 日下降" hint="原始余额连降 ≥3 天" list={consecDown} tone="down" metric="daily" borderClass={borderOf('down')} onChipClick={onChipClick} flipColor={redWhen === 'down'} />
+        <MarginSignalCard title="MA3 转升" hint="3 日平均余额向上 · 数字为 MA3 日差" list={ma3Up} tone="up" metric="ma3" borderClass={borderOf('up')} onChipClick={onChipClick} flipColor={redWhen === 'down'} />
+        <MarginSignalCard title="连续 3 日上升" hint="原始余额连升 ≥3 天" list={consecUp} tone="up" metric="daily" borderClass={borderOf('up')} onChipClick={onChipClick} flipColor={redWhen === 'down'} />
+      </div>
+    </div>
+  );
+};
+
+// 宽基指数融资余额信号：独立拉合并明细（不随网格合并方式切换），5 分钟模块级缓存
+// onChipClick：点击宽基 chip → 父组件切换底部折线图到该宽基并滚动定位
+const MarginSignalPanel: React.FC<{ onChipClick?: (s: MarginSignal) => void }> = ({ onChipClick }) => {
+  const [signals, setSignals] = useState<MarginSignal[] | null>(
+    marginSignalCache ? marginSignalCache.resp : null,
+  );
+  const [isLoading, setIsLoading] = useState(!marginSignalCache);
+
+  useEffect(() => {
+    const cached = marginSignalCache;
+    const stale = cached != null && Date.now() - cached.ts >= _SIGNAL_STALE_MS;
+    if (cached && !stale) {
+      setSignals(cached.resp);
+      setIsLoading(false);
+      return;
+    }
+    let alive = true;
+    fetchEtfMargin(30, true)
+      .then((r) => {
+        const s = computeMarginSignals(r.items);
+        marginSignalCache = { resp: s, ts: Date.now() };
+        if (alive) {
+          setSignals(s);
+          setIsLoading(false);
+        }
+      })
+      .catch(() => {
+        if (alive) setIsLoading(false);
+      });
+    return () => {
+      alive = false;
+    };
+  }, []);
+
+  if (isLoading) {
+    return (
+      <div className="flex items-center py-3 text-xs text-secondary-text">
+        <Loader2 className="mr-1.5 h-3.5 w-3.5 animate-spin" />
+        加载宽基指数融资余额信号…
+      </div>
+    );
+  }
+  if (!signals || signals.length === 0) return null;
+  return (
+    <MarginSignalBoard
+      title="宽基指数融资余额信号"
+      countLabel="个宽基指数"
+      signals={signals}
+      latestDate={signals[0]?.latestDate ?? ''}
+      redWhen="down"
+      corrNote="ETF 两融与指数负相关：余额下降 = 逆势看多（抄底观察），余额上升 = 获利/顺势确认"
+      onChipClick={onChipClick}
+    />
+  );
+};
+
+// 行业融资余额信号：直接复用父组件已加载的行业两融数据（随 Tab 5 分钟重拉节奏刷新）
+// 点击 chip 定位到下方网格中的行业行
+const IndustryMarginSignalPanel: React.FC<{
+  data: PublicFundIndustryMarginResponse;
+  onLocate?: (industry: string) => void;
+}> = ({ data, onLocate }) => {
+  const signals = useMemo(() => computeIndustryMarginSignals(data), [data]);
+  if (signals.length === 0) return null;
+  return (
+    <MarginSignalBoard
+      title="行业融资余额信号"
+      countLabel="个行业"
+      signals={signals}
+      latestDate={signals[0]?.latestDate ?? ''}
+      redWhen="up"
+      corrNote="行业两融与行业指数正相关：余额上升 = 顺势看多确认，余额下降 = 资金离场"
+      onChipClick={onLocate ? (s) => onLocate(s.name) : undefined}
+    />
+  );
+};
+
 const PublicFundPage: React.FC = () => {
   const [view, setView] = useState<ViewKey>('funds');
   const [data, setData] = useState<PublicFundPortfolioTopResponse | null>(null);
   const [industryData, setIndustryData] = useState<PublicFundIndustryResponse | null>(null);
   const [navData, setNavData] = useState<PublicFundNavResponse | null>(null);
   const [marginData, setMarginData] = useState<PublicFundIndustryMarginResponse | null>(null);
+  // 行业信号 chip 点击定位（传给下方网格滚动到对应行）
+  const [marginLocate, setMarginLocate] = useState<{ name: string; ts: number } | null>(null);
+  // ETF 宽基信号 chip 点击 → 底部折线图切换到对应宽基
+  const [etfTrendReq, setEtfTrendReq] = useState<{ name: string; ts: number } | null>(null);
   const [etfData, setEtfData] = useState<PublicFundEtfMarginResponse | null>(null);
   const [etfLoading, setEtfLoading] = useState(false);
   const [etfMerged, setEtfMerged] = useState(true); // 默认按指数合并
@@ -2427,7 +2748,11 @@ const PublicFundPage: React.FC = () => {
             />
           ) : (
             <>
-              <IndustryMarginGrid data={filteredMarginData} />
+              <IndustryMarginSignalPanel
+                data={marginData}
+                onLocate={(name) => setMarginLocate({ name, ts: Date.now() })}
+              />
+              <IndustryMarginGrid data={filteredMarginData} locate={marginLocate} />
               <IndustryMarginTrendChart />
             </>
           )
@@ -2444,6 +2769,11 @@ const PublicFundPage: React.FC = () => {
             />
           ) : (
             <>
+              {etfMarginGroup === '宽基' && (
+                <MarginSignalPanel
+                  onChipClick={(s) => setEtfTrendReq({ name: s.name, ts: Date.now() })}
+                />
+              )}
               <EtfMarginGrid
                 data={etfData}
                 keyword={keyword}
@@ -2452,7 +2782,12 @@ const PublicFundPage: React.FC = () => {
                 group={etfMarginGroup}
                 onGroupChange={setEtfMarginGroup}
               />
-              <EtfMarginTrendChart candidates={trendCandidates} merged={etfMerged} topGroup={etfMarginGroup} />
+              <EtfMarginTrendChart
+                candidates={trendCandidates}
+                merged={etfMerged}
+                topGroup={etfMarginGroup}
+                selRequest={etfTrendReq}
+              />
             </>
           )
         ) : !data || data.items.length === 0 ? (
