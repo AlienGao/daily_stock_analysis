@@ -2283,34 +2283,62 @@ const MarginSignalBoard: React.FC<{
   );
 };
 
-// 风格比值曲线（创业板指 / 中证红利）：比值升=成长占优、降=红利/价值占优。
-// 仅 ETF 两融「全部」Tab 下展示，模块级缓存 5 分钟。
-let styleRatioCache: { resp: PublicFundStyleRatioResponse; ts: number } | null = null;
+// 风格比值曲线（两指数收盘比值，观察风格轮动）：仅 ETF 两融「全部」Tab 下展示。
+// 模块级缓存 5 分钟，按「分子|分母」指数对分键（创业板/红利、科创50/红利共用一套组件）。
 const _STYLE_RATIO_STALE_MS = 5 * 60_000;
+const styleRatioCacheMap: Record<string, { resp: PublicFundStyleRatioResponse; ts: number }> = {};
+
+// 日期归一化：兼容 YYYYMMDD / YYYY-MM-DD
+const normDate = (s: string): string =>
+  s.includes('-') ? s : `${s.slice(0, 4)}-${s.slice(4, 6)}-${s.slice(6, 8)}`;
 
 // 默认视图：近 1 年（按交易日日期推算起点），完整数据仍可滚轮缩放查看
 const defaultViewOf = (dates: string[]): { s: number; e: number } | null => {
   const n = dates.length;
   if (n < 2) return null;
   const last = dates[n - 1];
-  const iso = last.includes('-') ? last : `${last.slice(0, 4)}-${last.slice(4, 6)}-${last.slice(6, 8)}`;
+  const iso = normDate(last);
   const d = new Date(iso);
   if (Number.isNaN(d.getTime())) return null;
   d.setFullYear(d.getFullYear() - 1);
   const cutoff = d.toISOString().slice(0, 10);
-  let s = dates.findIndex((x) => (x.includes('-') ? x : `${x.slice(0, 4)}-${x.slice(4, 6)}-${x.slice(6, 8)}`) >= cutoff);
+  let s = dates.findIndex((x) => normDate(x) >= cutoff);
   if (s < 0) s = 0;
   return { s, e: n - 1 };
 };
 
-const StyleRatioPanel: React.FC = () => {
+type StyleRatioPanelProps = {
+  title: string; // 展示名，如「创业板指 / 中证红利」
+  nameA: string; // 分子指数简称
+  nameB: string; // 分母指数简称
+  codeA?: string; // 分子指数 ts_code（默认 399006.SZ）
+  codeB?: string; // 分母指数 ts_code（默认 000922.CSI）
+  note?: string; // 策略说明（如切换阈值）
+  refLines?: [number, number, string, string] | null; // [阈值高, 阈值低, 高标签, 低标签]，null=不画横线
+  quantileLines?: boolean; // 按全量数据在 5% / 95% 分位画参考线
+  lineColor?: string; // 曲线/最新值标注颜色
+};
+
+const StyleRatioPanel: React.FC<StyleRatioPanelProps> = ({
+  title,
+  nameA,
+  nameB,
+  codeA = '399006.SZ',
+  codeB = '000922.CSI',
+  note,
+  refLines = null,
+  quantileLines = false,
+  lineColor = '#fb923c',
+}) => {
+  const cacheKey = `${codeA}|${codeB}`;
+  const cached0 = styleRatioCacheMap[cacheKey];
   const [resp, setResp] = useState<PublicFundStyleRatioResponse | null>(
-    styleRatioCache ? styleRatioCache.resp : null,
+    cached0 ? cached0.resp : null,
   );
-  const [isLoading, setIsLoading] = useState(!styleRatioCache);
+  const [isLoading, setIsLoading] = useState(!cached0);
 
   useEffect(() => {
-    const cached = styleRatioCache;
+    const cached = styleRatioCacheMap[cacheKey];
     const stale = cached != null && Date.now() - cached.ts >= _STYLE_RATIO_STALE_MS;
     if (cached && !stale) {
       setResp(cached.resp);
@@ -2323,9 +2351,9 @@ const StyleRatioPanel: React.FC = () => {
       d.setFullYear(d.getFullYear() - 10);
       return d.toISOString().slice(0, 10).replace(/-/g, '');
     })();
-    fetchStyleRatio(start)
+    fetchStyleRatio(start, codeA, codeB)
       .then((r) => {
-        styleRatioCache = { resp: r, ts: Date.now() };
+        styleRatioCacheMap[cacheKey] = { resp: r, ts: Date.now() };
         if (alive) {
           setResp(r);
           setIsLoading(false);
@@ -2337,11 +2365,11 @@ const StyleRatioPanel: React.FC = () => {
     return () => {
       alive = false;
     };
-  }, []);
+  }, [cacheKey, codeA, codeB]);
 
   // 视图窗口（滚轮缩放 / 拖拽平移），默认展示近 1 年；双击切换全量 ↔ 默认
   const [view, setView] = useState<{ s: number; e: number } | null>(
-    styleRatioCache ? defaultViewOf(styleRatioCache.resp.dates) : null,
+    cached0 ? defaultViewOf(cached0.resp.dates) : null,
   );
   const chartWrapRef = useRef<HTMLDivElement>(null);
   const viewRef = useRef<{ s: number; e: number } | null>(null);
@@ -2421,10 +2449,27 @@ const StyleRatioPanel: React.FC = () => {
   const data = resp.dates.map((d, i) => ({
     date: d,
     ratio: resp.ratio[i],
-    cybPct: resp.cyb_pct[i],
-    dviPct: resp.dvi_pct[i],
+    aPct: resp.a_pct[i],
+    bPct: resp.b_pct[i],
   }));
   const latest = resp.ratio[n - 1];
+  // 当前值在近 1/3/5/10 年窗口的分位（基于全量数据计算）
+  const winPcts =
+    latest != null && !Number.isNaN(new Date(normDate(resp.dates[n - 1])).getTime())
+      ? [1, 3, 5, 10].map((y) => {
+          const d = new Date(normDate(resp.dates[n - 1]));
+          d.setFullYear(d.getFullYear() - y);
+          const cutoff = d.toISOString().slice(0, 10);
+          const vals: number[] = [];
+          for (let i = 0; i < n; i++) {
+            if (resp.ratio[i] != null && normDate(resp.dates[i]) >= cutoff) vals.push(resp.ratio[i] as number);
+          }
+          if (!vals.length) return null;
+          const cnt = vals.reduce((acc, v) => acc + (v <= (latest as number) ? 1 : 0), 0);
+          return { y, pct: (cnt / vals.length) * 100 };
+        })
+        .filter((x): x is { y: number; pct: number } => x != null)
+      : [];
   const viewS = view?.s ?? 0;
   const viewE = view?.e ?? n - 1;
   const viewData = data.slice(viewS, viewE + 1);
@@ -2440,11 +2485,25 @@ const StyleRatioPanel: React.FC = () => {
   const lo = ratios.length ? Math.min(...ratios) : 0;
   const hiIdx = viewData.findIndex((d) => d.ratio === hi);
   const loIdx = viewData.findIndex((d) => d.ratio === lo);
-  // 参考线 0.75 / 0.35（0.75 上方=成长极致占优，0.35 下方=红利极致占优）；并入 domain 防裁剪
-  const REF_HI = 0.75;
-  const REF_LO = 0.35;
-  const domMin = Math.min(lo, REF_LO) * 0.97;
-  const domMax = Math.max(hi, REF_HI) * 1.03;
+  // 全量数据分位参考线（线性插值，与 numpy percentile 同口径）
+  const quantileOf = (sorted: number[], p: number): number | null => {
+    const m = sorted.length;
+    if (!m) return null;
+    const k = (m - 1) * p;
+    const f = Math.floor(k);
+    return sorted[f] + (sorted[Math.min(f + 1, m - 1)] - sorted[f]) * (k - f);
+  };
+  const sortedAll = quantileLines
+    ? resp.ratio.filter((v): v is number => v != null).sort((a, b) => a - b)
+    : [];
+  const q5 = quantileLines ? quantileOf(sortedAll, 0.05) : null;
+  const q95 = quantileLines ? quantileOf(sortedAll, 0.95) : null;
+  // 可选阈值参考线（如 0.75/0.35）；并入 domain 防裁剪
+  const [refHi, refLo, refHiLabel, refLoLabel] = refLines ?? [null, null, '', ''];
+  const domMin =
+    Math.min(lo, ...(refLo != null ? [refLo] : []), ...(q5 != null ? [q5] : [])) * 0.97;
+  const domMax =
+    Math.max(hi, ...(refHi != null ? [refHi] : []), ...(q95 != null ? [q95] : [])) * 1.03;
   // 极值标签防溢出：按点在窗口内的相对位置选方位（近右缘→点左侧，近左缘→点右侧，贴上下边界→横向标注）
   const spanLen = Math.max(1, viewData.length - 1);
   const yRange = domMax - domMin;
@@ -2463,7 +2522,7 @@ const StyleRatioPanel: React.FC = () => {
       <div className="mb-1 flex flex-col gap-0.5">
         <div className="flex flex-wrap items-baseline justify-between gap-2">
           <span className="text-xs font-medium text-foreground">
-            风格比值 · 创业板指 / 中证红利
+            风格比值 · {title}
             <span className="ml-2 text-[11px] font-normal text-tertiary-text">
               最新 <span className="font-mono">{latest?.toFixed(4)}</span>
               {chgPct != null && (
@@ -2490,10 +2549,22 @@ const StyleRatioPanel: React.FC = () => {
             </span>
           )}
         </div>
-        <span className="text-[10px] text-tertiary-text">
-          比值升 = 成长（创业板）占优，降 = 红利/价值占优 · 比值到 0.3 切换创业板、到 0.8 切换红利 · 数据{' '}
-          {resp.start_date} ~ {resp.latest_date}（默认近 1 年，双击全量）
-        </span>
+        <div className="flex flex-wrap items-baseline justify-between gap-x-3 gap-y-0.5">
+          <span className="text-[10px] text-tertiary-text">
+            比值升 = {nameA} 占优，降 = {nameB} 占优{note ? ` · ${note}` : ''} · 数据{' '}
+            {resp.start_date} ~ {resp.latest_date}（默认近 1 年，双击全量）
+          </span>
+          {winPcts.length > 0 && (
+            <span className="text-[10px] text-tertiary-text">
+              当前值分位
+              {winPcts.map((w) => (
+                <span key={w.y} className="ml-1.5 whitespace-nowrap">
+                  {w.y}年 <span className="font-mono">{w.pct.toFixed(1)}%</span>
+                </span>
+              ))}
+            </span>
+          )}
+        </div>
       </div>
       <div
         ref={chartWrapRef}
@@ -2526,8 +2597,8 @@ const StyleRatioPanel: React.FC = () => {
               if (!active || !payload?.length) return null;
               const row = (payload[0]?.payload ?? {}) as {
                 ratio?: number | null;
-                cybPct?: number | null;
-                dviPct?: number | null;
+                aPct?: number | null;
+                bPct?: number | null;
               };
               return (
                 <div
@@ -2540,29 +2611,49 @@ const StyleRatioPanel: React.FC = () => {
                   }}
                 >
                   <div style={{ color: '#ddd', marginBottom: 2 }}>{label}</div>
-                  <div style={{ color: '#fb923c' }}>
+                  <div style={{ color: lineColor }}>
                     比值 {row.ratio != null ? row.ratio.toFixed(4) : '--'}
                   </div>
                   <div style={{ color: '#aaa', fontSize: 11 }}>
-                    创业板指 {row.cybPct != null ? `${row.cybPct > 0 ? '+' : ''}${row.cybPct.toFixed(2)}%` : '--'}
-                    {' · '}中证红利 {row.dviPct != null ? `${row.dviPct > 0 ? '+' : ''}${row.dviPct.toFixed(2)}%` : '--'}
+                    {nameA} {row.aPct != null ? `${row.aPct > 0 ? '+' : ''}${row.aPct.toFixed(2)}%` : '--'}
+                    {' · '}{nameB} {row.bPct != null ? `${row.bPct > 0 ? '+' : ''}${row.bPct.toFixed(2)}%` : '--'}
                   </div>
                 </div>
               );
             }}
           />
-          <ReferenceLine
-            y={REF_HI}
-            stroke="#f87171"
-            strokeDasharray="4 4"
-            label={{ value: '0.75 成长极致', position: 'insideTopRight', fill: '#f87171', fontSize: 10 }}
-          />
-          <ReferenceLine
-            y={REF_LO}
-            stroke="#22d3ee"
-            strokeDasharray="4 4"
-            label={{ value: '0.35 红利极致', position: 'insideBottomRight', fill: '#22d3ee', fontSize: 10 }}
-          />
+          {q5 != null && (
+            <ReferenceLine
+              y={q5}
+              stroke="#94a3b8"
+              strokeDasharray="6 4"
+              label={{ value: `5% 分位 ${q5.toFixed(3)}`, position: 'insideBottomLeft', fill: '#94a3b8', fontSize: 10 }}
+            />
+          )}
+          {q95 != null && (
+            <ReferenceLine
+              y={q95}
+              stroke="#c084fc"
+              strokeDasharray="6 4"
+              label={{ value: `95% 分位 ${q95.toFixed(3)}`, position: 'insideTopLeft', fill: '#c084fc', fontSize: 10 }}
+            />
+          )}
+          {refHi != null && (
+            <ReferenceLine
+              y={refHi}
+              stroke="#f87171"
+              strokeDasharray="4 4"
+              label={{ value: refHiLabel, position: 'insideTopRight', fill: '#f87171', fontSize: 10 }}
+            />
+          )}
+          {refLo != null && (
+            <ReferenceLine
+              y={refLo}
+              stroke="#22d3ee"
+              strokeDasharray="4 4"
+              label={{ value: refLoLabel, position: 'insideBottomRight', fill: '#22d3ee', fontSize: 10 }}
+            />
+          )}
           {/* 视图窗口内极值点显式标注数值（高=红 / 低=绿，跟随窗口缩放平移变化） */}
           {ratios.length > 0 && viewData[hiIdx] && (
             <ReferenceDot
@@ -2602,12 +2693,12 @@ const StyleRatioPanel: React.FC = () => {
               x={data[n - 1].date}
               y={latest}
               r={2.5}
-              fill="#fb923c"
+              fill={lineColor}
               isFront
               label={{
                 value: latest.toFixed(4),
                 position: 'left',
-                fill: '#fb923c',
+                fill: lineColor,
                 fontSize: 10,
                 fontWeight: 700,
               }}
@@ -2616,7 +2707,7 @@ const StyleRatioPanel: React.FC = () => {
           <Line
             type="monotone"
             dataKey="ratio"
-            stroke="#fb923c"
+            stroke={lineColor}
             strokeWidth={1.6}
             dot={false}
             isAnimationActive={false}
@@ -3131,7 +3222,24 @@ const PublicFundPage: React.FC = () => {
                       onChipClick={(s) => setEtfTrendReq({ name: s.name, ts: Date.now() })}
                     />
                   ) : etfMarginGroup === '全部' ? (
-                    <StyleRatioPanel />
+                    <div className="flex flex-col gap-2">
+                      <StyleRatioPanel
+                        title="创业板指 / 中证红利"
+                        nameA="创业板指"
+                        nameB="中证红利"
+                        note="比值到 0.3 切换创业板、到 0.8 切换红利"
+                        refLines={[0.75, 0.35, '0.75 成长极致', '0.35 红利极致']}
+                      />
+                      <StyleRatioPanel
+                        title="科创50 / 中证红利"
+                        nameA="科创50"
+                        nameB="中证红利"
+                        codeA="000688.SH"
+                        codeB="000922.CSI"
+                        quantileLines
+                        lineColor="#60a5fa"
+                      />
+                    </div>
                   ) : undefined
                 }
               />

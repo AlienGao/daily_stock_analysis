@@ -1649,21 +1649,27 @@ _STYLE_RATIO_TTL_FALLBACK = 1800  # tushare 拉取失败时旧缓存的延长保
 
 
 class PublicFundStyleRatioResponse(BaseModel):
+    a_code: str  # 分子指数代码
+    b_code: str  # 分母指数代码
     start_date: str
     latest_date: str
     dates: List[str]  # 交易日（升序，YYYY-MM-DD）
-    ratio: List[Optional[float]]  # 创业板指 / 中证红利 收盘比值
-    cyb_close: List[float]  # 创业板指(399006.SZ)收盘
-    dvi_close: List[float]  # 中证红利(000922.CSI)收盘
-    cyb_pct: List[Optional[float]]  # 创业板指当日涨跌%（首日 None）
-    dvi_pct: List[Optional[float]]  # 中证红利当日涨跌%（首日 None）
+    ratio: List[Optional[float]]  # a / b 收盘比值
+    a_close: List[float]  # 分子指数收盘
+    b_close: List[float]  # 分母指数收盘
+    a_pct: List[Optional[float]]  # 分子指数当日涨跌%（首日 None）
+    b_pct: List[Optional[float]]  # 分母指数当日涨跌%（首日 None）
 
 
 @router.get("/etf-style-ratio", response_model=PublicFundStyleRatioResponse)
 def get_etf_style_ratio(
     start: Optional[str] = Query(None, description="起始交易日 YYYYMMDD；不传=近 1 年"),
+    a: str = Query("399006.SZ", description="分子指数 ts_code（默认创业板指）"),
+    b: str = Query("000922.CSI", description="分母指数 ts_code（默认中证红利）"),
 ):
-    """创业板指 / 中证红利 收盘比值逐日曲线（风格轮动观察：比值升=成长占优，降=红利占优）。"""
+    """两指数收盘比值逐日曲线（风格轮动观察：比值升=分子占优，降=分母占优）。"""
+    a = a.strip().upper()
+    b = b.strip().upper()
     start = "".join(ch for ch in (start or "") if ch.isdigit())
     if not start:
         start = (date.today() - timedelta(days=365)).strftime("%Y%m%d")
@@ -1674,7 +1680,7 @@ def get_etf_style_ratio(
         raise HTTPException(status_code=404, detail="margin_detail 无数据")
     latest_db_str = str(latest_db)
 
-    cache_key = (start, latest_db_str)
+    cache_key = (start, latest_db_str, a, b)
     cached = _STYLE_RATIO_CACHE.get(cache_key)
     if cached and time.time() - cached[0] < _STYLE_RATIO_CACHE_TTL:
         return PublicFundStyleRatioResponse(**cached[1])
@@ -1690,23 +1696,23 @@ def get_etf_style_ratio(
         from data_provider.tushare_fetcher import TushareFetcher
 
         api = TushareFetcher.get_instance()._api
-        cyb = _index_daily(api, "399006.SZ")  # 创业板指
-        dvi = _index_daily(api, "000922.CSI")  # 中证红利
-        if not cyb or not dvi:
-            raise RuntimeError(f"指数数据为空：创业板指 {len(cyb)} 天、中证红利 {len(dvi)} 天")
+        close_a = _index_daily(api, a)
+        close_b = _index_daily(api, b)
+        if not close_a or not close_b:
+            raise RuntimeError(f"指数数据为空：{a} {len(close_a)} 天、{b} {len(close_b)} 天")
     except Exception as exc:
-        logger.warning("风格比值曲线拉取失败: %s", exc)
+        logger.warning("风格比值曲线拉取失败(%s/%s): %s", a, b, exc)
         # 拉取失败时降级使用旧缓存（延长保鲜），无缓存则报错
         if cached and time.time() - cached[0] < _STYLE_RATIO_CACHE_TTL + _STYLE_RATIO_TTL_FALLBACK:
             return PublicFundStyleRatioResponse(**cached[1])
         raise HTTPException(status_code=502, detail="指数行情拉取失败，请稍后重试")
 
-    common = sorted(set(cyb) & set(dvi))
+    common = sorted(set(close_a) & set(close_b))
     if len(common) < 2:
         raise HTTPException(status_code=502, detail="两指数交易日交集不足")
-    cyb_close = [cyb[d] for d in common]
-    dvi_close = [dvi[d] for d in common]
-    ratio = [round(a / b, 6) if b else None for a, b in zip(cyb_close, dvi_close)]
+    a_close = [close_a[d] for d in common]
+    b_close = [close_b[d] for d in common]
+    ratio = [round(x / y, 6) if y else None for x, y in zip(a_close, b_close)]
     dates = [_fmt_trend_date(d) for d in common]
 
     def _pct_series(closes: list[float]) -> list[Optional[float]]:
@@ -1716,14 +1722,16 @@ def get_etf_style_ratio(
         return out
 
     resp = PublicFundStyleRatioResponse(
+        a_code=a,
+        b_code=b,
         start_date=dates[0],
         latest_date=dates[-1],
         dates=dates,
         ratio=ratio,
-        cyb_close=cyb_close,
-        dvi_close=dvi_close,
-        cyb_pct=_pct_series(cyb_close),
-        dvi_pct=_pct_series(dvi_close),
+        a_close=a_close,
+        b_close=b_close,
+        a_pct=_pct_series(a_close),
+        b_pct=_pct_series(b_close),
     )
     _STYLE_RATIO_CACHE.clear()
     _STYLE_RATIO_CACHE[cache_key] = (time.time(), resp.model_dump())

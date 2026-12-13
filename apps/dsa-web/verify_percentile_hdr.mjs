@@ -1,0 +1,27 @@
+import { chromium } from 'playwright';
+const exe = process.env.HOME + '/Library/Caches/ms-playwright/chromium-1217/chrome-mac-arm64/Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing';
+const browser = await chromium.launch({ executablePath: exe, headless: true });
+const page = await browser.newPage({ viewport: { width: 1600, height: 1100 } });
+page.on('console', (m) => { if (m.type() === 'error') console.log('[console.error]', m.text()); });
+await page.goto('http://localhost:5173/public-fund', { waitUntil: 'domcontentloaded', timeout: 60000 });
+await page.waitForTimeout(6000);
+await page.locator('.ant-segmented-item', { hasText: 'ETF' }).first().click();
+await page.waitForTimeout(8000);
+await page.locator('.ant-segmented-item', { hasText: '全部' }).first().click();
+await page.locator('text=/风格比值/').first().waitFor({ timeout: 60000 });
+await page.waitForTimeout(2000);
+const info = await page.evaluate(() => {
+  const el = document.querySelector('div[title*="滚轮缩放"]');
+  const card = el.closest('div.rounded-lg');
+  const head = card.querySelector(':scope > div');
+  const rows = head.querySelectorAll(':scope > div, :scope > span');
+  const tops = [...rows].map((r) => Math.round(r.getBoundingClientRect().top));
+  const m = head.textContent.match(/当前值分位(.+?)(?:$)/);
+  return { rows: new Set(tops).size, pctLine: m ? m[1].trim() : null };
+});
+console.log(JSON.stringify(info));
+const wrap = page.locator('div[title*="滚轮缩放"]');
+await wrap.scrollIntoViewIfNeeded();
+const card = wrap.locator('xpath=ancestor::div[contains(@class,"rounded-lg")]');
+await card.screenshot({ path: '/Users/justingao/Documents/daily_stock_analysis/apps/dsa-web/shot_percentile_hdr.png' });
+await browser.close();

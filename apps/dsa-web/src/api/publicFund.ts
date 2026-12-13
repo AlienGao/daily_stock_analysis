@@ -324,20 +324,26 @@ export async function fetchFundPortfolioDetail(
 }
 
 export type PublicFundStyleRatioResponse = {
+  a_code: string; // 分子指数代码
+  b_code: string; // 分母指数代码
   start_date: string;
   latest_date: string;
   dates: string[]; // 升序 YYYY-MM-DD
-  ratio: (number | null)[]; // 创业板指 / 中证红利 收盘比值
-  cyb_close: number[]; // 创业板指收盘
-  dvi_close: number[]; // 中证红利收盘
-  cyb_pct: (number | null)[]; // 创业板指当日涨跌%
-  dvi_pct: (number | null)[]; // 中证红利当日涨跌%
+  ratio: (number | null)[]; // a / b 收盘比值
+  a_close: number[]; // 分子指数收盘
+  b_close: number[]; // 分母指数收盘
+  a_pct: (number | null)[]; // 分子指数当日涨跌%
+  b_pct: (number | null)[]; // 分母指数当日涨跌%
 };
 
-export async function fetchStyleRatio(start?: string): Promise<PublicFundStyleRatioResponse> {
+export async function fetchStyleRatio(
+  start?: string,
+  a?: string,
+  b?: string,
+): Promise<PublicFundStyleRatioResponse> {
   const resp = await apiClient.get<PublicFundStyleRatioResponse>(
     '/api/v1/public-fund/etf-style-ratio',
-    { params: start ? { start } : {}, timeout: 90_000 },
+    { params: { ...(start ? { start } : {}), ...(a ? { a } : {}), ...(b ? { b } : {}) }, timeout: 90_000 },
   );
   return resp.data;
 }
