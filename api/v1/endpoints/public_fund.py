@@ -1641,6 +1641,95 @@ class PublicFundEtfMarginTrendResponse(BaseModel):
     values: Dict[str, Optional[float]]  # 日期 → 该组 ETF 融资余额合计（亿元）
 
 
+# ── 风格比值曲线（创业板指 / 中证红利，成长 vs 红利风格轮动观察） ──────
+
+_STYLE_RATIO_CACHE: dict = {}  # (start, latest_db) → (时间戳, response model_dump)
+_STYLE_RATIO_CACHE_TTL = 600
+_STYLE_RATIO_TTL_FALLBACK = 1800  # tushare 拉取失败时旧缓存的延长保鲜期
+
+
+class PublicFundStyleRatioResponse(BaseModel):
+    start_date: str
+    latest_date: str
+    dates: List[str]  # 交易日（升序，YYYY-MM-DD）
+    ratio: List[Optional[float]]  # 创业板指 / 中证红利 收盘比值
+    cyb_close: List[float]  # 创业板指(399006.SZ)收盘
+    dvi_close: List[float]  # 中证红利(000922.CSI)收盘
+    cyb_pct: List[Optional[float]]  # 创业板指当日涨跌%（首日 None）
+    dvi_pct: List[Optional[float]]  # 中证红利当日涨跌%（首日 None）
+
+
+@router.get("/etf-style-ratio", response_model=PublicFundStyleRatioResponse)
+def get_etf_style_ratio(
+    start: Optional[str] = Query(None, description="起始交易日 YYYYMMDD；不传=近 1 年"),
+):
+    """创业板指 / 中证红利 收盘比值逐日曲线（风格轮动观察：比值升=成长占优，降=红利占优）。"""
+    start = "".join(ch for ch in (start or "") if ch.isdigit())
+    if not start:
+        start = (date.today() - timedelta(days=365)).strftime("%Y%m%d")
+    db = DatabaseManager()
+    with db.get_session() as session:
+        latest_db = session.query(func.max(MarginDetail.trade_date)).scalar()
+    if not latest_db:
+        raise HTTPException(status_code=404, detail="margin_detail 无数据")
+    latest_db_str = str(latest_db)
+
+    cache_key = (start, latest_db_str)
+    cached = _STYLE_RATIO_CACHE.get(cache_key)
+    if cached and time.time() - cached[0] < _STYLE_RATIO_CACHE_TTL:
+        return PublicFundStyleRatioResponse(**cached[1])
+
+    def _index_daily(api, ts_code: str) -> dict[str, float]:
+        df = api.index_daily(
+            ts_code=ts_code, start_date=start, end_date=latest_db_str,
+            fields="trade_date,close",
+        )
+        return {str(r.trade_date): float(r.close) for r in df.itertuples()}
+
+    try:
+        from data_provider.tushare_fetcher import TushareFetcher
+
+        api = TushareFetcher.get_instance()._api
+        cyb = _index_daily(api, "399006.SZ")  # 创业板指
+        dvi = _index_daily(api, "000922.CSI")  # 中证红利
+        if not cyb or not dvi:
+            raise RuntimeError(f"指数数据为空：创业板指 {len(cyb)} 天、中证红利 {len(dvi)} 天")
+    except Exception as exc:
+        logger.warning("风格比值曲线拉取失败: %s", exc)
+        # 拉取失败时降级使用旧缓存（延长保鲜），无缓存则报错
+        if cached and time.time() - cached[0] < _STYLE_RATIO_CACHE_TTL + _STYLE_RATIO_TTL_FALLBACK:
+            return PublicFundStyleRatioResponse(**cached[1])
+        raise HTTPException(status_code=502, detail="指数行情拉取失败，请稍后重试")
+
+    common = sorted(set(cyb) & set(dvi))
+    if len(common) < 2:
+        raise HTTPException(status_code=502, detail="两指数交易日交集不足")
+    cyb_close = [cyb[d] for d in common]
+    dvi_close = [dvi[d] for d in common]
+    ratio = [round(a / b, 6) if b else None for a, b in zip(cyb_close, dvi_close)]
+    dates = [_fmt_trend_date(d) for d in common]
+
+    def _pct_series(closes: list[float]) -> list[Optional[float]]:
+        out: list[Optional[float]] = [None]
+        for i in range(1, len(closes)):
+            out.append(round((closes[i] / closes[i - 1] - 1) * 100, 2) if closes[i - 1] else None)
+        return out
+
+    resp = PublicFundStyleRatioResponse(
+        start_date=dates[0],
+        latest_date=dates[-1],
+        dates=dates,
+        ratio=ratio,
+        cyb_close=cyb_close,
+        dvi_close=dvi_close,
+        cyb_pct=_pct_series(cyb_close),
+        dvi_pct=_pct_series(dvi_close),
+    )
+    _STYLE_RATIO_CACHE.clear()
+    _STYLE_RATIO_CACHE[cache_key] = (time.time(), resp.model_dump())
+    return resp
+
+
 @router.get("/etf-margin-trend", response_model=PublicFundEtfMarginTrendResponse)
 def get_etf_margin_trend(
     group: str = Query("全部", description="ETF 分组：全部/宽基/行业主题/跨境/商品/债券/货币"),

@@ -322,3 +322,22 @@ export async function fetchFundPortfolioDetail(
   );
   return resp.data;
 }
+
+export type PublicFundStyleRatioResponse = {
+  start_date: string;
+  latest_date: string;
+  dates: string[]; // 升序 YYYY-MM-DD
+  ratio: (number | null)[]; // 创业板指 / 中证红利 收盘比值
+  cyb_close: number[]; // 创业板指收盘
+  dvi_close: number[]; // 中证红利收盘
+  cyb_pct: (number | null)[]; // 创业板指当日涨跌%
+  dvi_pct: (number | null)[]; // 中证红利当日涨跌%
+};
+
+export async function fetchStyleRatio(start?: string): Promise<PublicFundStyleRatioResponse> {
+  const resp = await apiClient.get<PublicFundStyleRatioResponse>(
+    '/api/v1/public-fund/etf-style-ratio',
+    { params: start ? { start } : {}, timeout: 90_000 },
+  );
+  return resp.data;
+}

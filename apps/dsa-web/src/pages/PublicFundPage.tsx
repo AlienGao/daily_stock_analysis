@@ -17,6 +17,7 @@ import {
   fetchNavOverview,
   fetchPortfolioIndustry,
   fetchPortfolioTop,
+  fetchStyleRatio,
   type PublicFundEtfMarginTrendResponse,
   type PublicFundIndustryItem,
   type PublicFundIndustryMarginResponse,
@@ -32,6 +33,7 @@ import {
   type PublicFundPortfolioStockItem,
   type PublicFundPortfolioTopItem,
   type PublicFundPortfolioTopResponse,
+  type PublicFundStyleRatioResponse,
 } from '../api/publicFund';
 
 const fmtYi = (yuan: number | null | undefined) => {
@@ -1883,7 +1885,8 @@ const EtfMarginGrid: React.FC<{
   onToggleMerged: (m: boolean) => void;
   group: string;
   onGroupChange: (g: string) => void;
-}> = ({ data, keyword, merged, onToggleMerged, group, onGroupChange }) => {
+  signalPanel?: React.ReactNode; // 插入在分组 Tab 栏之下、表格之上（宽基信号看板）
+}> = ({ data, keyword, merged, onToggleMerged, group, onGroupChange, signalPanel }) => {
   const wrapRef = useRef<HTMLDivElement>(null);
 
   // 默认水平滚动到最新日期（最右列）
@@ -2023,6 +2026,7 @@ const EtfMarginGrid: React.FC<{
           悬停单元格可看精确涨跌
         </span>
       </div>
+      {signalPanel}
       <Table<PublicFundEtfMarginItem>
         rowKey="code"
         columns={columns}
@@ -2274,6 +2278,351 @@ const MarginSignalBoard: React.FC<{
         <MarginSignalCard title="连续 3 日下降" hint="原始余额连降 ≥3 天" list={consecDown} tone="down" metric="daily" borderClass={borderOf('down')} onChipClick={onChipClick} flipColor={redWhen === 'down'} />
         <MarginSignalCard title="MA3 转升" hint="3 日平均余额向上 · 数字为 MA3 日差" list={ma3Up} tone="up" metric="ma3" borderClass={borderOf('up')} onChipClick={onChipClick} flipColor={redWhen === 'down'} />
         <MarginSignalCard title="连续 3 日上升" hint="原始余额连升 ≥3 天" list={consecUp} tone="up" metric="daily" borderClass={borderOf('up')} onChipClick={onChipClick} flipColor={redWhen === 'down'} />
+      </div>
+    </div>
+  );
+};
+
+// 风格比值曲线（创业板指 / 中证红利）：比值升=成长占优、降=红利/价值占优。
+// 仅 ETF 两融「全部」Tab 下展示，模块级缓存 5 分钟。
+let styleRatioCache: { resp: PublicFundStyleRatioResponse; ts: number } | null = null;
+const _STYLE_RATIO_STALE_MS = 5 * 60_000;
+
+// 默认视图：近 1 年（按交易日日期推算起点），完整数据仍可滚轮缩放查看
+const defaultViewOf = (dates: string[]): { s: number; e: number } | null => {
+  const n = dates.length;
+  if (n < 2) return null;
+  const last = dates[n - 1];
+  const iso = last.includes('-') ? last : `${last.slice(0, 4)}-${last.slice(4, 6)}-${last.slice(6, 8)}`;
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return null;
+  d.setFullYear(d.getFullYear() - 1);
+  const cutoff = d.toISOString().slice(0, 10);
+  let s = dates.findIndex((x) => (x.includes('-') ? x : `${x.slice(0, 4)}-${x.slice(4, 6)}-${x.slice(6, 8)}`) >= cutoff);
+  if (s < 0) s = 0;
+  return { s, e: n - 1 };
+};
+
+const StyleRatioPanel: React.FC = () => {
+  const [resp, setResp] = useState<PublicFundStyleRatioResponse | null>(
+    styleRatioCache ? styleRatioCache.resp : null,
+  );
+  const [isLoading, setIsLoading] = useState(!styleRatioCache);
+
+  useEffect(() => {
+    const cached = styleRatioCache;
+    const stale = cached != null && Date.now() - cached.ts >= _STYLE_RATIO_STALE_MS;
+    if (cached && !stale) {
+      setResp(cached.resp);
+      setIsLoading(false);
+      return;
+    }
+    let alive = true;
+    const start = (() => {
+      const d = new Date();
+      d.setFullYear(d.getFullYear() - 10);
+      return d.toISOString().slice(0, 10).replace(/-/g, '');
+    })();
+    fetchStyleRatio(start)
+      .then((r) => {
+        styleRatioCache = { resp: r, ts: Date.now() };
+        if (alive) {
+          setResp(r);
+          setIsLoading(false);
+        }
+      })
+      .catch(() => {
+        if (alive) setIsLoading(false);
+      });
+    return () => {
+      alive = false;
+    };
+  }, []);
+
+  // 视图窗口（滚轮缩放 / 拖拽平移），默认展示近 1 年；双击切换全量 ↔ 默认
+  const [view, setView] = useState<{ s: number; e: number } | null>(
+    styleRatioCache ? defaultViewOf(styleRatioCache.resp.dates) : null,
+  );
+  const chartWrapRef = useRef<HTMLDivElement>(null);
+  const viewRef = useRef<{ s: number; e: number } | null>(null);
+  viewRef.current = view;
+  const dragRef = useRef<{ x: number; s: number; e: number } | null>(null);
+  const respRef = useRef(resp);
+  respRef.current = resp;
+
+  useEffect(() => {
+    if (!resp) return;
+    setView(defaultViewOf(resp.dates));
+  }, [resp]);
+
+  // 滚轮缩放：以鼠标横向位置为锚点缩放时间窗口（下滚展示更大范围 / 上滚放大细节）
+  useEffect(() => {
+    const el = chartWrapRef.current;
+    const r = respRef.current;
+    if (!el || !r || r.dates.length < 2) return;
+    const n = r.dates.length;
+    const handler = (ev: WheelEvent) => {
+      ev.preventDefault();
+      const cur = viewRef.current ?? { s: 0, e: n - 1 };
+      const span = cur.e - cur.s;
+      const factor = ev.deltaY > 0 ? 1.2 : 1 / 1.2;
+      let newSpan = Math.round(span * factor);
+      if (newSpan >= n - 1) {
+        setView({ s: 0, e: n - 1 });
+        return;
+      }
+      newSpan = Math.max(20, newSpan);
+      const rect = el.getBoundingClientRect();
+      const relX = Math.min(1, Math.max(0, (ev.clientX - rect.left) / rect.width));
+      const anchor = cur.s + span * relX;
+      let s = Math.round(anchor - newSpan * relX);
+      s = Math.max(0, Math.min(s, n - 1 - newSpan));
+      setView({ s, e: s + newSpan });
+    };
+    el.addEventListener('wheel', handler, { passive: false });
+    return () => el.removeEventListener('wheel', handler);
+  }, [resp, isLoading]);
+
+  // 拖拽平移：按住左右拖动时间窗口
+  useEffect(() => {
+    const move = (ev: MouseEvent) => {
+      const d = dragRef.current;
+      const r = respRef.current;
+      if (!d || !r) return;
+      const span = d.e - d.s;
+      const w = chartWrapRef.current?.clientWidth || 1;
+      const days = Math.round((-(ev.clientX - d.x) / w) * span);
+      let s = d.s + days;
+      s = Math.max(0, Math.min(s, r.dates.length - 1 - span));
+      setView({ s, e: s + span });
+    };
+    const up = () => {
+      dragRef.current = null;
+    };
+    window.addEventListener('mousemove', move);
+    window.addEventListener('mouseup', up);
+    return () => {
+      window.removeEventListener('mousemove', move);
+      window.removeEventListener('mouseup', up);
+    };
+  }, []);
+
+  if (isLoading) {
+    return (
+      <div className="flex items-center py-3 text-xs text-secondary-text">
+        <Loader2 className="mr-1.5 h-3.5 w-3.5 animate-spin" />
+        加载风格比值曲线…
+      </div>
+    );
+  }
+  if (!resp || resp.dates.length < 2) return null;
+
+  const n = resp.ratio.length;
+  const data = resp.dates.map((d, i) => ({
+    date: d,
+    ratio: resp.ratio[i],
+    cybPct: resp.cyb_pct[i],
+    dviPct: resp.dvi_pct[i],
+  }));
+  const latest = resp.ratio[n - 1];
+  const viewS = view?.s ?? 0;
+  const viewE = view?.e ?? n - 1;
+  const viewData = data.slice(viewS, viewE + 1);
+  const dft = defaultViewOf(resp.dates) ?? { s: 0, e: n - 1 };
+  const atDefault = view != null && view.s === dft.s && view.e === dft.e;
+  const zoomed = !atDefault;
+  // 区间统计跟随当前视图窗口
+  const wFirst = viewData.find((d) => d.ratio != null)?.ratio;
+  const wLast = [...viewData].reverse().find((d) => d.ratio != null)?.ratio;
+  const chgPct = wFirst != null && wLast != null ? (wLast / wFirst - 1) * 100 : null;
+  const ratios = viewData.map((d) => d.ratio).filter((v): v is number => v != null);
+  const hi = ratios.length ? Math.max(...ratios) : 0;
+  const lo = ratios.length ? Math.min(...ratios) : 0;
+  const hiIdx = viewData.findIndex((d) => d.ratio === hi);
+  const loIdx = viewData.findIndex((d) => d.ratio === lo);
+  // 参考线 0.75 / 0.35（0.75 上方=成长极致占优，0.35 下方=红利极致占优）；并入 domain 防裁剪
+  const REF_HI = 0.75;
+  const REF_LO = 0.35;
+  const domMin = Math.min(lo, REF_LO) * 0.97;
+  const domMax = Math.max(hi, REF_HI) * 1.03;
+  // 极值标签防溢出：按点在窗口内的相对位置选方位（近右缘→点左侧，近左缘→点右侧，贴上下边界→横向标注）
+  const spanLen = Math.max(1, viewData.length - 1);
+  const yRange = domMax - domMin;
+  const edgeLabelPos = (idx: number, v: number, def: 'top' | 'bottom'): 'top' | 'bottom' | 'left' | 'right' => {
+    const rel = idx / spanLen;
+    if (v > domMax - yRange * 0.07 || v < domMin + yRange * 0.07) return rel > 0.5 ? 'left' : 'right';
+    if (rel > 0.82) return 'left';
+    if (rel < 0.12) return 'right';
+    return def;
+  };
+  const hiLabelPos = edgeLabelPos(hiIdx, hi, 'top');
+  const loLabelPos = edgeLabelPos(loIdx, lo, 'bottom');
+
+  return (
+    <div className="rounded-lg border border-tertiary-text/10 px-3 py-2">
+      <div className="mb-1 flex flex-col gap-0.5">
+        <div className="flex flex-wrap items-baseline justify-between gap-2">
+          <span className="text-xs font-medium text-foreground">
+            风格比值 · 创业板指 / 中证红利
+            <span className="ml-2 text-[11px] font-normal text-tertiary-text">
+              最新 <span className="font-mono">{latest?.toFixed(4)}</span>
+              {chgPct != null && (
+                <>
+                  {' '}· 区间 {chgPct > 0 ? '+' : ''}
+                  {chgPct.toFixed(1)}%
+                </>
+              )}{' '}
+              · 区间高 <span className="font-mono">{hi.toFixed(3)}</span>（
+              {viewData[hiIdx]?.date.slice(5)}）低 <span className="font-mono">{lo.toFixed(3)}</span>（
+              {viewData[loIdx]?.date.slice(5)}）
+            </span>
+          </span>
+          {zoomed && (
+            <span className="text-[10px] text-tertiary-text">
+              视图 <span className="font-mono">{data[viewS]?.date.slice(2)} ~ {data[viewE]?.date.slice(2)}</span>
+              <button
+                type="button"
+                className="ml-1 text-secondary-text underline decoration-dotted hover:text-foreground"
+                onClick={() => setView(dft)}
+              >
+                回近 1 年
+              </button>
+            </span>
+          )}
+        </div>
+        <span className="text-[10px] text-tertiary-text">
+          比值升 = 成长（创业板）占优，降 = 红利/价值占优 · 比值到 0.3 切换创业板、到 0.8 切换红利 · 数据{' '}
+          {resp.start_date} ~ {resp.latest_date}（默认近 1 年，双击全量）
+        </span>
+      </div>
+      <div
+        ref={chartWrapRef}
+        className={zoomed ? 'cursor-grab active:cursor-grabbing' : ''}
+        onMouseDown={(ev) => {
+          if (!zoomed) return;
+          ev.preventDefault();
+          dragRef.current = { x: ev.clientX, s: viewS, e: viewE };
+        }}
+        onDoubleClick={() => setView(atDefault ? { s: 0, e: n - 1 } : dft)}
+        title="滚轮缩放 · 按住拖动平移 · 双击切换全量/近 1 年"
+      >
+        <ResponsiveContainer width="100%" height={170}>
+          <LineChart data={viewData} margin={{ top: 6, right: 12, bottom: 0, left: 0 }}>
+          <XAxis
+            dataKey="date"
+            tick={{ fontSize: 10, fill: '#888' }}
+            tickFormatter={(v: string) => v.slice(2, 7)}
+            minTickGap={40}
+          />
+          <YAxis
+            width={58}
+            domain={[domMin, domMax]}
+            tick={{ fontSize: 10, fill: '#888' }}
+            tickFormatter={(v: number) => v.toFixed(2)}
+          />
+          <Tooltip
+            cursor={{ stroke: '#666', strokeDasharray: '3 3' }}
+            content={({ active, payload, label }) => {
+              if (!active || !payload?.length) return null;
+              const row = (payload[0]?.payload ?? {}) as {
+                ratio?: number | null;
+                cybPct?: number | null;
+                dviPct?: number | null;
+              };
+              return (
+                <div
+                  style={{
+                    background: '#1a1a2e',
+                    border: '1px solid #2a2a3e',
+                    borderRadius: 4,
+                    fontSize: 12,
+                    padding: '6px 10px',
+                  }}
+                >
+                  <div style={{ color: '#ddd', marginBottom: 2 }}>{label}</div>
+                  <div style={{ color: '#fb923c' }}>
+                    比值 {row.ratio != null ? row.ratio.toFixed(4) : '--'}
+                  </div>
+                  <div style={{ color: '#aaa', fontSize: 11 }}>
+                    创业板指 {row.cybPct != null ? `${row.cybPct > 0 ? '+' : ''}${row.cybPct.toFixed(2)}%` : '--'}
+                    {' · '}中证红利 {row.dviPct != null ? `${row.dviPct > 0 ? '+' : ''}${row.dviPct.toFixed(2)}%` : '--'}
+                  </div>
+                </div>
+              );
+            }}
+          />
+          <ReferenceLine
+            y={REF_HI}
+            stroke="#f87171"
+            strokeDasharray="4 4"
+            label={{ value: '0.75 成长极致', position: 'insideTopRight', fill: '#f87171', fontSize: 10 }}
+          />
+          <ReferenceLine
+            y={REF_LO}
+            stroke="#22d3ee"
+            strokeDasharray="4 4"
+            label={{ value: '0.35 红利极致', position: 'insideBottomRight', fill: '#22d3ee', fontSize: 10 }}
+          />
+          {/* 视图窗口内极值点显式标注数值（高=红 / 低=绿，跟随窗口缩放平移变化） */}
+          {ratios.length > 0 && viewData[hiIdx] && (
+            <ReferenceDot
+              x={viewData[hiIdx].date}
+              y={hi}
+              r={2.5}
+              fill="#f87171"
+              isFront
+              label={{
+                value: `高 ${hi.toFixed(3)}`,
+                position: hiLabelPos,
+                fill: '#f87171',
+                fontSize: 10,
+                fontWeight: 700,
+              }}
+            />
+          )}
+          {ratios.length > 0 && viewData[loIdx] && (
+            <ReferenceDot
+              x={viewData[loIdx].date}
+              y={lo}
+              r={2.5}
+              fill="#4ade80"
+              isFront
+              label={{
+                value: `低 ${lo.toFixed(3)}`,
+                position: loLabelPos,
+                fill: '#4ade80',
+                fontSize: 10,
+                fontWeight: 700,
+              }}
+            />
+          )}
+          {/* 曲线末端显式标注最新比值（末点不在视图内时隐藏） */}
+          {viewE >= n - 1 && latest != null && (
+            <ReferenceDot
+              x={data[n - 1].date}
+              y={latest}
+              r={2.5}
+              fill="#fb923c"
+              isFront
+              label={{
+                value: latest.toFixed(4),
+                position: 'left',
+                fill: '#fb923c',
+                fontSize: 10,
+                fontWeight: 700,
+              }}
+            />
+          )}
+          <Line
+            type="monotone"
+            dataKey="ratio"
+            stroke="#fb923c"
+            strokeWidth={1.6}
+            dot={false}
+            isAnimationActive={false}
+          />
+        </LineChart>
+      </ResponsiveContainer>
       </div>
     </div>
   );
@@ -2769,11 +3118,6 @@ const PublicFundPage: React.FC = () => {
             />
           ) : (
             <>
-              {etfMarginGroup === '宽基' && (
-                <MarginSignalPanel
-                  onChipClick={(s) => setEtfTrendReq({ name: s.name, ts: Date.now() })}
-                />
-              )}
               <EtfMarginGrid
                 data={etfData}
                 keyword={keyword}
@@ -2781,6 +3125,15 @@ const PublicFundPage: React.FC = () => {
                 onToggleMerged={toggleEtfMerged}
                 group={etfMarginGroup}
                 onGroupChange={setEtfMarginGroup}
+                signalPanel={
+                  etfMarginGroup === '宽基' ? (
+                    <MarginSignalPanel
+                      onChipClick={(s) => setEtfTrendReq({ name: s.name, ts: Date.now() })}
+                    />
+                  ) : etfMarginGroup === '全部' ? (
+                    <StyleRatioPanel />
+                  ) : undefined
+                }
               />
               <EtfMarginTrendChart
                 candidates={trendCandidates}
