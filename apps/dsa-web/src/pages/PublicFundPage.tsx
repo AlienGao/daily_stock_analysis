@@ -1333,6 +1333,59 @@ const EtfMarginTrendChart: React.FC<{
     return monthMarks.filter((m) => m.idx >= startIndex && m.idx <= endIndex);
   }, [monthMarks, brushRange]);
 
+  // 十字光标 overlay：recharts v3 自定义 cursor 拿不到鼠标 Y，用容器级 overlay div 自绘十字线。
+  // 绘图区边界 = 主图两条轴线（YAxis 竖线 + XAxis 横线）的 bbox 并集，排除 Brush 内部的轴线。
+  const cursorWrapRef = useRef<HTMLDivElement>(null);
+  const vCursorRef = useRef<HTMLDivElement>(null);
+  const hCursorRef = useRef<HTMLDivElement>(null);
+  const plotBoundsRef = useRef<{ left: number; right: number; top: number; bottom: number } | null>(null);
+
+  const measurePlotBounds = useCallback(() => {
+    const wrap = cursorWrapRef.current;
+    if (!wrap) return null;
+    const bs = Array.from(wrap.querySelectorAll('.recharts-cartesian-axis-line'))
+      .filter((l) => !l.closest('.recharts-brush'))
+      .map((l) => l.getBoundingClientRect());
+    if (bs.length === 0) {
+      const svg = wrap.querySelector('svg.recharts-surface');
+      if (!svg) return null;
+      const b = svg.getBoundingClientRect();
+      return { left: b.left, right: b.right, top: b.top, bottom: b.bottom };
+    }
+    return {
+      left: Math.min(...bs.map((b) => b.left)),
+      right: Math.max(...bs.map((b) => b.right)),
+      top: Math.min(...bs.map((b) => b.top)),
+      bottom: Math.max(...bs.map((b) => b.bottom)),
+    };
+  }, []);
+
+  const handleCursorMove = useCallback((e: React.MouseEvent) => {
+    const wrap = cursorWrapRef.current;
+    if (!wrap || !vCursorRef.current || !hCursorRef.current) return;
+    const bounds = plotBoundsRef.current ?? (plotBoundsRef.current = measurePlotBounds());
+    if (!bounds) return;
+    const wb = wrap.getBoundingClientRect();
+    const x = Math.min(Math.max(e.clientX, bounds.left), bounds.right) - wb.left;
+    const y = Math.min(Math.max(e.clientY, bounds.top), bounds.bottom) - wb.top;
+    const v = vCursorRef.current;
+    v.style.display = 'block';
+    v.style.left = `${x}px`;
+    v.style.top = `${bounds.top - wb.top}px`;
+    v.style.height = `${bounds.bottom - bounds.top}px`;
+    const h = hCursorRef.current;
+    h.style.display = 'block';
+    h.style.top = `${y}px`;
+    h.style.left = `${bounds.left - wb.left}px`;
+    h.style.width = `${bounds.right - bounds.left}px`;
+  }, [measurePlotBounds]);
+
+  const handleCursorLeave = useCallback(() => {
+    if (vCursorRef.current) vCursorRef.current.style.display = 'none';
+    if (hCursorRef.current) hCursorRef.current.style.display = 'none';
+    plotBoundsRef.current = null;
+  }, []);
+
   // 选择器：默认项 = 顶部当前分组的合计（不可切换分类），其余为该分类下的 ETF 细分（可搜索）
   const summaryLabel = topGroup === '全部' ? '全量（全部 ETF 合计）' : `${topGroup}合计`;
   const selValue = sel.kind === 'summary' ? 'summary' : `s:${sel.key}`;
@@ -1394,7 +1447,9 @@ const EtfMarginTrendChart: React.FC<{
         </span>
         <span className="ml-auto text-[10px] text-tertiary-text">月末圆点（红增绿跌）· 悬停查看精确值、日环比与月度变化</span>
       </div>
-      <ResponsiveContainer width="100%" height={240}>
+      <div ref={cursorWrapRef} className="relative" onMouseMove={handleCursorMove} onMouseLeave={handleCursorLeave}>
+        <div className="relative z-[1]">
+        <ResponsiveContainer width="100%" height={240}>
         <LineChart data={data} margin={{ top: 8, right: 16, bottom: 0, left: 0 }}>
           <XAxis
             dataKey="date"
@@ -1412,7 +1467,7 @@ const EtfMarginTrendChart: React.FC<{
               (max: number) => (etfPct.p90 != null ? Math.max(max, etfPct.p90) : max),
             ]}
           />
-          <Tooltip content={<MarginTrendTooltip />} cursor={{ stroke: '#3a3a52', strokeDasharray: '3 3' }} />
+          <Tooltip content={<MarginTrendTooltip />} cursor={false} />
           <Line
             type="monotone"
             dataKey="value"
@@ -1438,7 +1493,20 @@ const EtfMarginTrendChart: React.FC<{
           )}
           <MarginTrendBrush range={brushRange} onChange={setBrushRange} />
         </LineChart>
-      </ResponsiveContainer>
+        </ResponsiveContainer>
+        </div>
+        {/* 十字光标 overlay：pointer-events-none，层级低于图表（tooltip/曲线在其上方） */}
+        <div
+          ref={vCursorRef}
+          className="pointer-events-none absolute hidden z-0"
+          style={{ width: 0, borderLeft: '1px dashed #6b6b88' }}
+        />
+        <div
+          ref={hCursorRef}
+          className="pointer-events-none absolute hidden z-0"
+          style={{ height: 0, borderTop: '1px dashed #6b6b88' }}
+        />
+      </div>
       {/* 全量月度变化列表：不受上方刷选窗口限制，2023-01 起每月一行，按月倒序 */}
       {monthMarks.length > 0 && (
         <div className="mt-1 border-t border-tertiary-text/15 pt-2">
