@@ -2532,8 +2532,8 @@ const StyleRatioPanel: React.FC<StyleRatioPanelProps> = ({
                 </>
               )}{' '}
               · 区间高 <span className="font-mono">{hi.toFixed(3)}</span>（
-              {viewData[hiIdx]?.date.slice(5)}）低 <span className="font-mono">{lo.toFixed(3)}</span>（
-              {viewData[loIdx]?.date.slice(5)}）
+              {viewData[hiIdx]?.date}）低 <span className="font-mono">{lo.toFixed(3)}</span>（
+              {viewData[loIdx]?.date}）
             </span>
           </span>
           {zoomed && (
@@ -2663,7 +2663,7 @@ const StyleRatioPanel: React.FC<StyleRatioPanelProps> = ({
               fill="#f87171"
               isFront
               label={{
-                value: `高 ${hi.toFixed(3)}`,
+                value: `高 ${hi.toFixed(3)}（${viewData[hiIdx]?.date.slice(2)}）`,
                 position: hiLabelPos,
                 fill: '#f87171',
                 fontSize: 10,
@@ -2679,7 +2679,7 @@ const StyleRatioPanel: React.FC<StyleRatioPanelProps> = ({
               fill="#4ade80"
               isFront
               label={{
-                value: `低 ${lo.toFixed(3)}`,
+                value: `低 ${lo.toFixed(3)}（${viewData[loIdx]?.date.slice(2)}）`,
                 position: loLabelPos,
                 fill: '#4ade80',
                 fontSize: 10,
@@ -3227,8 +3227,8 @@ const PublicFundPage: React.FC = () => {
                         title="创业板指 / 中证红利"
                         nameA="创业板指"
                         nameB="中证红利"
-                        note="比值到 0.3 切换创业板、到 0.8 切换红利"
-                        refLines={[0.75, 0.35, '0.75 成长极致', '0.35 红利极致']}
+                        note="比值到 0.35 切换创业板、到 0.75 切换红利"
+                        quantileLines
                       />
                       <StyleRatioPanel
                         title="科创50 / 中证红利"
