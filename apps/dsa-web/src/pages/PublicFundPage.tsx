@@ -2758,7 +2758,10 @@ const StyleRatioPanel: React.FC<StyleRatioPanelProps> = ({
         <div className="flex flex-wrap items-baseline justify-between gap-x-3 gap-y-0.5">
           <span className="text-[10px] text-tertiary-text">
             比值升 = {nameA} 占优，降 = {nameB} 占优{note ? ` · ${note}` : ''} · 数据{' '}
-            {resp.start_date} ~ {resp.latest_date}（默认近 1 年，双击全量）
+            <span className="font-mono" style={{ color: lineColor }}>
+              {resp.start_date} ~ {resp.latest_date}
+            </span>
+            （默认近 1 年，双击全量）
           </span>
           {winPcts.length > 0 && (
             <span className="text-xs font-medium text-foreground">
