@@ -2317,8 +2317,9 @@ type StyleRatioPanelProps = {
   refLines?: [number, number, string, string] | null; // [阈值高, 阈值低, 高标签, 低标签]，null=不画横线
   quantileLines?: boolean; // 按全量数据在分位处画参考线（默认 5% / 95%）
   quantileLevels?: [number, number]; // 自定义分位水平（0~1），如 [0.10, 0.90]
+  showRollPct?: boolean; // 是否显式展示 3 年滚动分位（右轴副曲线 + tooltip 条目），默认不展示
   lineColor?: string; // 曲线/最新值标注颜色
-  onRank?: (key: string, pct1y: number | null, pctAll: number | null) => void; // 上报最新值近 1 年分位与全量历史分位（供父容器排序模块）
+  onRank?: (key: string, pct1y: number | null, pct3y: number | null) => void; // 上报最新值近 1 年/近 3 年滚动分位（供父容器排序模块）
 };
 
 // 底部滚动条（参考港股页 K 线的 ECharts dataZoom slider）：
@@ -2458,6 +2459,7 @@ const StyleRatioPanel: React.FC<StyleRatioPanelProps> = ({
   refLines = null,
   quantileLines = false,
   quantileLevels = [0.05, 0.95],
+  showRollPct = false,
   lineColor = '#fb923c',
   onRank,
 }) => {
@@ -2579,35 +2581,27 @@ const StyleRatioPanel: React.FC<StyleRatioPanelProps> = ({
     setView({ s, e: s + span });
   };
 
-  // 上报最新比值在近 1 年窗口与全量历史的分位（供父容器按「两者均值」升序排列各面板）
+  // 上报最新比值在近 1 年与近 3 年滚动窗口的分位（供父容器按「两者均值」升序排列各面板）
+  // 注：不使用全量历史分位参与排序——趋势资产（如伦敦金）的全量分位会被长周期上涨趋势
+  // 的「起点效应」系统性抬高，混入趋势信息而非周期位置信息，短滚动窗口对择时更有效
   useEffect(() => {
     if (!resp || !onRank) return;
     const m = resp.ratio.length;
     const lastVal = resp.ratio[m - 1];
     const lastDate = new Date(normDate(resp.dates[m - 1]));
-    let pct1y: number | null = null;
-    let pctAll: number | null = null;
-    if (lastVal != null && !Number.isNaN(lastDate.getTime())) {
-      // 全量历史分位
-      const all: number[] = [];
-      for (let i = 0; i < m; i++) {
-        if (resp.ratio[i] != null) all.push(resp.ratio[i] as number);
-      }
-      if (all.length) {
-        pctAll = (all.reduce((acc, v) => acc + (v <= lastVal ? 1 : 0), 0) / all.length) * 100;
-      }
-      // 近 1 年窗口分位
-      lastDate.setFullYear(lastDate.getFullYear() - 1);
-      const cutoff = lastDate.toISOString().slice(0, 10);
+    const pctOf = (yearsBack: number): number | null => {
+      if (lastVal == null || Number.isNaN(lastDate.getTime())) return null;
+      const d = new Date(normDate(resp.dates[m - 1]));
+      d.setFullYear(d.getFullYear() - yearsBack);
+      const cutoff = d.toISOString().slice(0, 10);
       const vals: number[] = [];
       for (let i = 0; i < m; i++) {
         if (resp.ratio[i] != null && normDate(resp.dates[i]) >= cutoff) vals.push(resp.ratio[i] as number);
       }
-      if (vals.length) {
-        pct1y = (vals.reduce((acc, v) => acc + (v <= lastVal ? 1 : 0), 0) / vals.length) * 100;
-      }
-    }
-    onRank(cacheKey, pct1y, pctAll);
+      if (!vals.length) return null;
+      return (vals.reduce((acc, v) => acc + (v <= lastVal ? 1 : 0), 0) / vals.length) * 100;
+    };
+    onRank(cacheKey, pctOf(1), pctOf(3));
   }, [resp, cacheKey, onRank]);
 
   if (isLoading) {
@@ -2634,12 +2628,46 @@ const StyleRatioPanel: React.FC<StyleRatioPanelProps> = ({
     }
     return (lo / sortedRatios.length) * 100;
   });
+  // 滚动 3 年分位曲线：每个时点与自身过去 3 年的窗口比较（count(<=v)/窗口长度）
+  // 趋势资产（如伦敦金）的全量分位被长周期上涨的「起点效应」系统性抬高，滚动窗口更贴近周期位置
+  const ROLL_MS = 3 * 365.25 * 86400000;
+  const tsArr = resp.dates.map((d) => new Date(normDate(d)).getTime());
+  const rollPct: (number | null)[] = new Array(n).fill(null);
+  {
+    const winVals: number[] = []; // 有序窗口值
+    let ws = 0;
+    const lowerBound = (arr: number[], v: number) => {
+      let lo = 0;
+      let hi = arr.length;
+      while (lo < hi) {
+        const mid = (lo + hi) >> 1;
+        if (arr[mid] < v) lo = mid + 1;
+        else hi = mid;
+      }
+      return lo;
+    };
+    for (let i = 0; i < n; i++) {
+      // 淘汰超出 3 年窗口的旧值（按时间序推进）
+      while (ws < i && tsArr[i] - tsArr[ws] > ROLL_MS) {
+        const ov = resp.ratio[ws];
+        if (ov != null) winVals.splice(lowerBound(winVals, ov), 1);
+        ws++;
+      }
+      const v = resp.ratio[i];
+      if (v != null) {
+        const k = lowerBound(winVals, v); // 窗口内 <= v 的旧值个数
+        winVals.splice(k, 0, v);
+        rollPct[i] = ((k + 1) / winVals.length) * 100;
+      }
+    }
+  }
   const data = resp.dates.map((d, i) => ({
     date: d,
     ratio: resp.ratio[i],
     aPct: resp.a_pct[i],
     bPct: resp.b_pct[i],
     pctile: pctRank[i],
+    rollPct: rollPct[i],
     idx: i,
   }));
   const latest = resp.ratio[n - 1];
@@ -2821,6 +2849,7 @@ const StyleRatioPanel: React.FC<StyleRatioPanelProps> = ({
                 aPct?: number | null;
                 bPct?: number | null;
                 pctile?: number | null;
+                rollPct?: number | null;
                 idx?: number;
               };
               // 较前一交易日差值（涨红跌绿）
@@ -2846,6 +2875,14 @@ const StyleRatioPanel: React.FC<StyleRatioPanelProps> = ({
                         {' '}· 历史分位{' '}
                         <span style={pctStyle(row.pctile) ?? undefined}>
                           {row.pctile.toFixed(1)}%
+                        </span>
+                      </span>
+                    )}
+                    {showRollPct && row.rollPct != null && (
+                      <span style={{ color: '#aaa', fontSize: 11 }}>
+                        {' '}· 3年滚动分位{' '}
+                        <span style={pctStyle(row.rollPct) ?? undefined}>
+                          {row.rollPct.toFixed(1)}%
                         </span>
                       </span>
                     )}
@@ -2958,6 +2995,30 @@ const StyleRatioPanel: React.FC<StyleRatioPanelProps> = ({
             dot={false}
             isAnimationActive={false}
           />
+          {/* 滚动 3 年分位副曲线（右轴 0-100%）：仅按需展示（如黄金等趋势资产） */}
+          {showRollPct && (
+            <>
+              <YAxis
+                yAxisId="roll"
+                orientation="right"
+                width={34}
+                domain={[0, 100]}
+                ticks={[0, 50, 100]}
+                tick={{ fontSize: 9, fill: '#777' }}
+                tickFormatter={(v: number) => `${v}%`}
+              />
+              <Line
+                yAxisId="roll"
+                type="monotone"
+                dataKey="rollPct"
+                stroke="#94a3b8"
+                strokeDasharray="4 3"
+                strokeWidth={1.2}
+                dot={false}
+                isAnimationActive={false}
+              />
+            </>
+          )}
         </LineChart>
       </ResponsiveContainer>
       </div>
@@ -3054,7 +3115,20 @@ const IndustryMarginSignalPanel: React.FC<{
 };
 
 // 风格比值面板配置：渲染顺序按「最新值近 1 年分位」升序动态排列（分位低的排前面）
-const STYLE_PANELS = [
+type StylePanelConfig = {
+  key: string;
+  title: string;
+  nameA: string;
+  nameB: string;
+  note?: string;
+  codeA: string;
+  codeB: string;
+  quantileLines?: boolean; // 是否画分位水平参考线（默认 true）
+  quantileLevels: [number, number];
+  showRollPct?: boolean; // 是否展示 3 年滚动分位副曲线（默认 false）
+  lineColor: string;
+};
+const STYLE_PANELS: StylePanelConfig[] = [
   {
     key: '399006.SZ|000922.CSI',
     title: '创业板指 / 中证红利',
@@ -3110,6 +3184,19 @@ const STYLE_PANELS = [
     quantileLevels: [0.1, 0.9] as [number, number],
     lineColor: '#a78bfa',
   },
+  {
+    key: 'XAU.SINA|DXY.ECB',
+    title: '伦敦金 / 美元指数',
+    nameA: '伦敦金',
+    nameB: '美元指数',
+    note: '比值升 = 金价涨 + 美元走弱，降 = 金价跌 + 美元走强',
+    codeA: 'XAU.SINA',
+    codeB: 'DXY.ECB',
+    quantileLines: false, // 金价长周期上行，固定分位横线意义不大，不画
+    quantileLevels: [0.1, 0.9] as [number, number],
+    showRollPct: true, // 趋势资产用 3 年滚动分位观察周期位置
+    lineColor: '#facc15',
+  },
 ];
 
 const PublicFundPage: React.FC = () => {
@@ -3146,22 +3233,23 @@ const PublicFundPage: React.FC = () => {
   // 行业两融/ETF 数据最近拉取时间（ref 不触发渲染；切回 Tab 超 5 分钟自动重拉）
   const marginFetchedAtRef = useRef(0);
   const etfFetchedAtRef = useRef(0);
-  // 各风格比值面板最新值的分位（key=面板缓存键 → {近1年分位%, 全量历史分位%}），按两者均值升序排列面板
-  const [stylePcts, setStylePcts] = useState<Record<string, { p1: number | null; pa: number | null }>>({});
-  const handleStyleRank = useCallback((key: string, p1: number | null, pa: number | null) => {
+  // 各风格比值面板最新值的分位（key=面板缓存键 → {近1年分位%, 近3年分位%}），按两者均值升序排列面板
+  // 排序弃用全量分位：趋势资产的全量分位被长周期上涨的「起点效应」抬高，短滚动窗口更贴近周期位置
+  const [stylePcts, setStylePcts] = useState<Record<string, { p1: number | null; p3: number | null }>>({});
+  const handleStyleRank = useCallback((key: string, p1: number | null, p3: number | null) => {
     setStylePcts((prev) => {
       const cur = prev[key];
-      if (cur && cur.p1 === p1 && cur.pa === pa) return prev;
-      return { ...prev, [key]: { p1, pa } };
+      if (cur && cur.p1 === p1 && cur.p3 === p3) return prev;
+      return { ...prev, [key]: { p1, p3 } };
     });
   }, []);
-  // 面板渲染顺序：排序键 = 近 1 年分位与全量历史分位的均值（两者齐全才参与，未加载的保持原序在后）
+  // 面板渲染顺序：排序键 = 近 1 年分位与近 3 年分位的均值（两者齐全才参与，未加载的保持原序在后）
   const orderedStylePanels = useMemo(() => {
     const rankOf = (key: string): number | null => {
       const p = stylePcts[key];
       if (!p) return null;
-      if (p.p1 != null && p.pa != null) return (p.p1 + p.pa) / 2;
-      return p.p1 ?? p.pa;
+      if (p.p1 != null && p.p3 != null) return (p.p1 + p.p3) / 2;
+      return p.p1 ?? p.p3;
     };
     const ranked = STYLE_PANELS.filter((p) => rankOf(p.key) != null);
     const rest = STYLE_PANELS.filter((p) => rankOf(p.key) == null);
@@ -3386,8 +3474,9 @@ const PublicFundPage: React.FC = () => {
                 note={p.note}
                 codeA={p.codeA}
                 codeB={p.codeB}
-                quantileLines
+                quantileLines={p.quantileLines ?? true}
                 quantileLevels={p.quantileLevels}
+                showRollPct={p.showRollPct ?? false}
                 lineColor={p.lineColor}
                 onRank={handleStyleRank}
               />

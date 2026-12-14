@@ -1702,6 +1702,57 @@ def _fetch_ecb_fx() -> dict[str, tuple]:
     return out
 
 
+_SINA_GLOBAL_CACHE: dict = {}  # symbol → (时间戳, {YYYYMMDD: close})
+_SINA_GLOBAL_CACHE_TTL = 3600
+
+
+def _fetch_sina_global(symbol: str, start: str) -> dict[str, float]:
+    """新浪财经全球品种日线（如 XAU=伦敦金现货、XAG=伦敦银），美元计价，更新至当日。"""
+    cached = _SINA_GLOBAL_CACHE.get(symbol)
+    if cached and time.time() - cached[0] < _SINA_GLOBAL_CACHE_TTL:
+        return {d: v for d, v in cached[1].items() if d >= start}
+    import json as _json
+    import re as _re
+    import ssl
+    import urllib.request
+    url = (
+        "https://stock2.finance.sina.com.cn/futures/api/jsonp.php/"
+        "var%20_sina_=/GlobalFuturesService.getGlobalFuturesDailyKLine?symbol=" + symbol
+    )
+    try:
+        import certifi
+        ctx = ssl.create_default_context(cafile=certifi.where())
+    except ImportError:
+        ctx = ssl.create_default_context()
+    headers = {"Referer": "https://finance.sina.com.cn", "User-Agent": "Mozilla/5.0"}
+    req = urllib.request.Request(url, headers=headers)
+    try:
+        with urllib.request.urlopen(req, timeout=30, context=ctx) as resp:
+            text = resp.read().decode("utf-8")
+    except ssl.SSLError:
+        ctx = ssl.create_default_context()
+        ctx.check_hostname = False
+        ctx.verify_mode = ssl.CERT_NONE
+        with urllib.request.urlopen(req, timeout=30, context=ctx) as resp:
+            text = resp.read().decode("utf-8")
+    m = _re.search(r"\((\[.*?\])\)", text, _re.S)
+    if not m:
+        raise RuntimeError("新浪全球品种数据解析失败")
+    out: dict[str, float] = {}
+    for row in _json.loads(m.group(1)):
+        d = str(row.get("date", "")).replace("-", "")
+        try:
+            c = float(row["close"])
+        except (KeyError, ValueError, TypeError):
+            continue
+        if c > 0:
+            out[d] = c
+    if not out:
+        raise RuntimeError("新浪全球品种数据为空")
+    _SINA_GLOBAL_CACHE[symbol] = (time.time(), out)
+    return {d: v for d, v in out.items() if d >= start}
+
+
 def _fetch_dxy_ecb(start: str) -> dict[str, float]:
     """用 ECB 六大货币对按 ICE 口径合成美元指数（日期戳准确，替代 tushare 外汇）。"""
     fx = _fetch_ecb_fx()
@@ -1712,6 +1763,26 @@ def _fetch_dxy_ecb(start: str) -> dict[str, float]:
         for d, (usd, jpy, gbp, cad, sek, chf) in fx.items()
         if d >= start
     }
+
+
+def _fetch_fut_ts(api, ts_code: str, start: str) -> dict[str, float]:
+    """tushare 期货日线（fut_daily）：单次调用有行数上限，按年分段翻页拉全史。"""
+    out: dict[str, float] = {}
+    this_year = date.today().year
+    begin_year = int(start[:4])
+    for y in range(begin_year, this_year + 1):
+        df = api.fut_daily(
+            ts_code=ts_code,
+            start_date=f"{y}0101",
+            end_date=f"{y}1231",
+        )
+        if df is None or df.empty:
+            continue
+        for r in df.itertuples():
+            d = str(r.trade_date)
+            if r.close is not None and d >= start:
+                out[d] = float(r.close)
+    return out
 
 
 def _fetch_vix_ts(api, start: str) -> dict[str, float]:
@@ -1767,11 +1838,15 @@ def get_etf_style_ratio(
         return PublicFundStyleRatioResponse(**cached[1])
 
     def _fetch_series(api, ts_code: str) -> dict[str, float]:
-        """按代码形态选择数据源：.ECB=ECB合成美元指数；.FXCM=外汇(fx_daily.bid_close)；.TS=tushare专有品种(如VIX)；无后缀=全球指数(index_global)；其余=A股指数(index_daily)。"""
+        """按代码形态选择数据源：.ECB=ECB合成美元指数；.FXCM=外汇(fx_daily.bid_close)；.TS=tushare专有品种(如VIX)；.SHF=上期所期货(fut_daily)；.SINA=新浪全球品种(如XAU伦敦金)；无后缀=全球指数(index_global)；其余=A股指数(index_daily)。"""
         if ts_code.endswith(".ECB"):
             return _fetch_dxy_ecb(start)
         if ts_code.endswith(".TS"):
             return _fetch_vix_ts(api, start)
+        if ts_code.endswith(".SHF"):
+            return _fetch_fut_ts(api, ts_code, start)
+        if ts_code.endswith(".SINA"):
+            return _fetch_sina_global(ts_code[: -len(".SINA")], start)
         if ts_code.endswith(".FXCM"):
             df = api.fx_daily(ts_code=ts_code)
             return {
