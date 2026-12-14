@@ -1647,6 +1647,91 @@ _STYLE_RATIO_CACHE: dict = {}  # (start, latest_db) → (时间戳, response mod
 _STYLE_RATIO_CACHE_TTL = 600
 _STYLE_RATIO_TTL_FALLBACK = 1800  # tushare 拉取失败时旧缓存的延长保鲜期
 
+# ECB 欧央行参考汇率（合成美元指数用）：zip 全量下载，内存缓存 1 小时
+_ECB_FX_CACHE: dict = {}  # 无参 → (时间戳, {YYYYMMDD: (usd, jpy, gbp, cad, sek, chf)})
+_ECB_FX_CACHE_TTL = 3600
+# ICE 美元指数公式系数：50.14348112 × EUR^-0.576 × JPY^0.136 × GBP^-0.119 × CAD^0.091 × SEK^0.042 × CHF^0.036
+_DXY_COEF = 50.14348112
+
+
+def _fetch_ecb_fx() -> dict[str, tuple]:
+    """拉取欧央行参考汇率（EUR 基准），返回 {YYYYMMDD: (USD, JPY, GBP, CAD, SEK, CHF)}。"""
+    cached = _ECB_FX_CACHE.get("data")
+    if cached and time.time() - cached[0] < _ECB_FX_CACHE_TTL:
+        return cached[1]
+    import io
+    import ssl
+    import urllib.request
+    import zipfile
+    url = "https://www.ecb.europa.eu/stats/eurofxref/eurofxref-hist.zip"
+    try:
+        import certifi
+        ctx = ssl.create_default_context(cafile=certifi.where())
+    except ImportError:
+        ctx = ssl.create_default_context()
+    try:
+        with urllib.request.urlopen(url, timeout=30, context=ctx) as resp:
+            raw = resp.read()
+    except ssl.SSLError:
+        # 公开只读数据，证书链异常时降级跳过校验
+        ctx = ssl.create_default_context()
+        ctx.check_hostname = False
+        ctx.verify_mode = ssl.CERT_NONE
+        with urllib.request.urlopen(url, timeout=30, context=ctx) as resp:
+            raw = resp.read()
+    out: dict[str, tuple] = {}
+    with zipfile.ZipFile(io.BytesIO(raw)) as zf:
+        name = next(n for n in zf.namelist() if n.endswith(".csv"))
+        text = zf.read(name).decode("utf-8")
+    import csv as _csv
+    for row in _csv.DictReader(text.splitlines()):
+        try:
+            usd = float(row["USD"])
+            jpy = float(row["JPY"])
+            gbp = float(row["GBP"])
+            cad = float(row["CAD"])
+            sek = float(row["SEK"])
+            chf = float(row["CHF"])
+        except (KeyError, ValueError):
+            continue  # 缺失值为 N/A
+        # GBP 与 EUR 同为「美元计价」：USDJPY/USDCAD/USDSEK/USDCHF = xxx/USD，GBPUSD = USD/GBP
+        out[row["Date"].replace("-", "")] = (usd, jpy / usd, usd / gbp, cad / usd, sek / usd, chf / usd)
+    if not out:
+        raise RuntimeError("ECB 汇率数据解析为空")
+    _ECB_FX_CACHE["data"] = (time.time(), out)
+    return out
+
+
+def _fetch_dxy_ecb(start: str) -> dict[str, float]:
+    """用 ECB 六大货币对按 ICE 口径合成美元指数（日期戳准确，替代 tushare 外汇）。"""
+    fx = _fetch_ecb_fx()
+    return {
+        d: _DXY_COEF
+        * usd ** (-0.576) * jpy ** 0.136 * gbp ** (-0.119)
+        * cad ** 0.091 * sek ** 0.042 * chf ** 0.036
+        for d, (usd, jpy, gbp, cad, sek, chf) in fx.items()
+        if d >= start
+    }
+
+
+def _fetch_vix_ts(api, start: str) -> dict[str, float]:
+    """tushare VIX 恐慌指数（vix_index）：单次调用仅返回 300 行，按年分段翻页拉全史。"""
+    out: dict[str, float] = {}
+    this_year = date.today().year
+    begin_year = int(start[:4])
+    for y in range(begin_year, this_year + 1):
+        df = api.vix_index(
+            start_date=f"{y}0101",
+            end_date=f"{y}1231",
+        )
+        if df is None or df.empty:
+            continue
+        for r in df.itertuples():
+            d = str(r.trade_date)
+            if r.close is not None and d >= start:
+                out[d] = float(r.close)
+    return out
+
 
 class PublicFundStyleRatioResponse(BaseModel):
     a_code: str  # 分子指数代码
@@ -1673,31 +1758,42 @@ def get_etf_style_ratio(
     start = "".join(ch for ch in (start or "") if ch.isdigit())
     if not start:
         start = (date.today() - timedelta(days=365)).strftime("%Y%m%d")
-    db = DatabaseManager()
-    with db.get_session() as session:
-        latest_db = session.query(func.max(MarginDetail.trade_date)).scalar()
-    if not latest_db:
-        raise HTTPException(status_code=404, detail="margin_detail 无数据")
-    latest_db_str = str(latest_db)
+    # 解耦：不锚定本地两融库日期，直接拉到自然日今天（指数收盘先于两融明细更新）
+    end_date_str = date.today().strftime("%Y%m%d")
 
-    cache_key = (start, latest_db_str, a, b)
+    cache_key = (start, a, b)
     cached = _STYLE_RATIO_CACHE.get(cache_key)
     if cached and time.time() - cached[0] < _STYLE_RATIO_CACHE_TTL:
         return PublicFundStyleRatioResponse(**cached[1])
 
-    def _index_daily(api, ts_code: str) -> dict[str, float]:
+    def _fetch_series(api, ts_code: str) -> dict[str, float]:
+        """按代码形态选择数据源：.ECB=ECB合成美元指数；.FXCM=外汇(fx_daily.bid_close)；.TS=tushare专有品种(如VIX)；无后缀=全球指数(index_global)；其余=A股指数(index_daily)。"""
+        if ts_code.endswith(".ECB"):
+            return _fetch_dxy_ecb(start)
+        if ts_code.endswith(".TS"):
+            return _fetch_vix_ts(api, start)
+        if ts_code.endswith(".FXCM"):
+            df = api.fx_daily(ts_code=ts_code)
+            return {
+                str(r.trade_date): float(r.bid_close)
+                for r in df.itertuples()
+                if r.bid_close is not None
+            }
+        if "." not in ts_code:
+            df = api.index_global(ts_code=ts_code)
+            return {str(r.trade_date): float(r.close) for r in df.itertuples() if r.close is not None}
         df = api.index_daily(
-            ts_code=ts_code, start_date=start, end_date=latest_db_str,
+            ts_code=ts_code, start_date=start, end_date=end_date_str,
             fields="trade_date,close",
         )
-        return {str(r.trade_date): float(r.close) for r in df.itertuples()}
+        return {str(r.trade_date): float(r.close) for r in df.itertuples() if r.close is not None}
 
     try:
         from data_provider.tushare_fetcher import TushareFetcher
 
         api = TushareFetcher.get_instance()._api
-        close_a = _index_daily(api, a)
-        close_b = _index_daily(api, b)
+        close_a = _fetch_series(api, a)
+        close_b = _fetch_series(api, b)
         if not close_a or not close_b:
             raise RuntimeError(f"指数数据为空：{a} {len(close_a)} 天、{b} {len(close_b)} 天")
     except Exception as exc:

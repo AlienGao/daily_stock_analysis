@@ -532,7 +532,7 @@ const navColumns: ColumnsType<PublicFundNavItem> = [
   },
 ];
 
-type ViewKey = 'funds' | 'stocks' | 'industry' | 'margin' | 'etf';
+type ViewKey = 'style' | 'funds' | 'stocks' | 'industry' | 'margin' | 'etf';
 
 // ── 基金展开：最近 4 个报告期重仓股变化 ──────────────────────
 
@@ -2315,8 +2315,137 @@ type StyleRatioPanelProps = {
   codeB?: string; // 分母指数 ts_code（默认 000922.CSI）
   note?: string; // 策略说明（如切换阈值）
   refLines?: [number, number, string, string] | null; // [阈值高, 阈值低, 高标签, 低标签]，null=不画横线
-  quantileLines?: boolean; // 按全量数据在 5% / 95% 分位画参考线
+  quantileLines?: boolean; // 按全量数据在分位处画参考线（默认 5% / 95%）
+  quantileLevels?: [number, number]; // 自定义分位水平（0~1），如 [0.10, 0.90]
   lineColor?: string; // 曲线/最新值标注颜色
+  onRank?: (key: string, pct1y: number | null, pctAll: number | null) => void; // 上报最新值近 1 年分位与全量历史分位（供父容器排序模块）
+};
+
+// 底部滚动条（参考港股页 K 线的 ECharts dataZoom slider）：
+// 全量数据缩影 + 可拖动窗口 —— 中间拖动=平移、两端拖动=缩放、点击空白=窗口居中跳转
+const StyleZoomSlider: React.FC<{
+  dates: string[];
+  values: (number | null)[];
+  total: number;
+  color: string;
+  view: { s: number; e: number };
+  onChange: (v: { s: number; e: number }) => void;
+}> = ({ dates, values, total, color, view, onChange }) => {
+  const trackRef = useRef<HTMLDivElement>(null);
+  const dragRef = useRef<{ mode: 'move' | 'l' | 'r'; x: number; s: number; e: number } | null>(null);
+
+  useEffect(() => {
+    const onMove = (ev: PointerEvent) => {
+      const d = dragRef.current;
+      if (!d) return;
+      const w = trackRef.current?.clientWidth || 1;
+      const days = Math.round(((ev.clientX - d.x) / w) * (total - 1));
+      const minSpan = 20;
+      if (d.mode === 'move') {
+        const span = d.e - d.s;
+        const s = Math.max(0, Math.min(d.s + days, total - 1 - span));
+        onChange({ s, e: s + span });
+      } else if (d.mode === 'l') {
+        const s = Math.max(0, Math.min(d.s + days, d.e - minSpan));
+        onChange({ s, e: d.e });
+      } else {
+        const e = Math.max(d.s + minSpan, Math.min(d.e + days, total - 1));
+        onChange({ s: d.s, e });
+      }
+    };
+    const onUp = () => {
+      dragRef.current = null;
+    };
+    window.addEventListener('pointermove', onMove);
+    window.addEventListener('pointerup', onUp);
+    return () => {
+      window.removeEventListener('pointermove', onMove);
+      window.removeEventListener('pointerup', onUp);
+    };
+  }, [total, onChange]);
+
+  // 全量数据缩影折线（null 断开成多段）
+  const miniPath = (() => {
+    const nums = values.filter((v): v is number => v != null);
+    if (!nums.length || total < 2) return '';
+    const lo = Math.min(...nums);
+    const hi = Math.max(...nums);
+    const rng = hi - lo || 1;
+    let d = '';
+    let pen = false;
+    for (let i = 0; i < total; i++) {
+      const v = values[i];
+      if (v == null) {
+        pen = false;
+        continue;
+      }
+      const x = (i / (total - 1)) * 1000;
+      const y = 38 - ((v - lo) / rng) * 34;
+      d += `${pen ? 'L' : 'M'}${x.toFixed(1)},${y.toFixed(1)} `;
+      pen = true;
+    }
+    return d;
+  })();
+
+  const l = (view.s / (total - 1)) * 100;
+  const r = (view.e / (total - 1)) * 100;
+
+  return (
+    <div
+      ref={trackRef}
+      className="relative mt-1 h-8 w-full select-none rounded border border-tertiary-text/10 bg-secondary-text/5"
+      style={{ cursor: 'ew-resize' }}
+      title="拖动窗口平移 · 拖两端缩放 · 点击空白跳转（与主图滚轮缩放/键盘 ←/→ 联动）"
+      onPointerDown={(ev) => {
+        ev.preventDefault();
+        const rect = trackRef.current!.getBoundingClientRect();
+        const px = Math.min(rect.width, Math.max(0, ev.clientX - rect.left));
+        const rel = px / rect.width;
+        const i = Math.round(rel * (total - 1));
+        const span = view.e - view.s;
+        const leftPx = (view.s / (total - 1)) * rect.width;
+        const rightPx = (view.e / (total - 1)) * rect.width;
+        const edgePx = 7; // 两端 7px 内视为缩放手柄
+        if (i < view.s || i > view.e) {
+          // 点击空白：窗口中心对准点击处，并可继续按住拖动
+          const s = Math.max(0, Math.min(i - Math.round(span / 2), total - 1 - span));
+          onChange({ s, e: s + span });
+          dragRef.current = { mode: 'move', x: ev.clientX, s, e: s + span };
+        } else if (px - leftPx <= edgePx) {
+          dragRef.current = { mode: 'l', x: ev.clientX, s: view.s, e: view.e };
+        } else if (rightPx - px <= edgePx) {
+          dragRef.current = { mode: 'r', x: ev.clientX, s: view.s, e: view.e };
+        } else {
+          dragRef.current = { mode: 'move', x: ev.clientX, s: view.s, e: view.e };
+        }
+      }}
+    >
+      <svg className="absolute inset-0 h-full w-full" viewBox="0 0 1000 40" preserveAspectRatio="none">
+        <path d={miniPath} fill="none" stroke={color} strokeWidth={1.2} opacity={0.4} vectorEffect="non-scaling-stroke" />
+      </svg>
+      {/* 窗口外两侧遮暗 */}
+      <div className="pointer-events-none absolute inset-y-0 left-0 bg-secondary-text/15" style={{ width: `${l}%` }} />
+      <div className="pointer-events-none absolute inset-y-0 right-0 bg-secondary-text/15" style={{ width: `${100 - r}%` }} />
+      {/* 窗口 filler：左右边框即缩放手柄 */}
+      <div
+        className="pointer-events-none absolute inset-y-0 cursor-grab active:cursor-grabbing"
+        style={{
+          left: `${l}%`,
+          width: `${Math.max(0.5, r - l)}%`,
+          background: `${color}1f`,
+          borderLeft: `2px solid ${color}`,
+          borderRight: `2px solid ${color}`,
+        }}
+      />
+      {/* 窗口两端日期 */}
+      <span className="pointer-events-none absolute left-1 top-0.5 font-mono text-[9px] text-tertiary-text">
+        {normDate(dates[view.s] ?? '').slice(2)}
+      </span>
+      <span className="pointer-events-none absolute right-1 top-0.5 font-mono text-[9px] text-tertiary-text">
+        {normDate(dates[view.e] ?? '').slice(2)}
+      </span>
+    </div>
+  );
 };
 
 const StyleRatioPanel: React.FC<StyleRatioPanelProps> = ({
@@ -2328,7 +2457,9 @@ const StyleRatioPanel: React.FC<StyleRatioPanelProps> = ({
   note,
   refLines = null,
   quantileLines = false,
+  quantileLevels = [0.05, 0.95],
   lineColor = '#fb923c',
+  onRank,
 }) => {
   const cacheKey = `${codeA}|${codeB}`;
   const cached0 = styleRatioCacheMap[cacheKey];
@@ -2435,6 +2566,50 @@ const StyleRatioPanel: React.FC<StyleRatioPanelProps> = ({
     };
   }, []);
 
+  // 键盘 ←/→ 平移视图窗口（每次移动当前跨度的 20%）
+  const shiftView = (dir: 1 | -1) => {
+    const r = respRef.current;
+    if (!r || r.dates.length < 2) return;
+    const n = r.dates.length;
+    const cur = viewRef.current ?? defaultViewOf(r.dates) ?? { s: 0, e: n - 1 };
+    const span = cur.e - cur.s;
+    const step = Math.max(1, Math.round(span * 0.2));
+    let s = cur.s + dir * step;
+    s = Math.max(0, Math.min(s, n - 1 - span));
+    setView({ s, e: s + span });
+  };
+
+  // 上报最新比值在近 1 年窗口与全量历史的分位（供父容器按「两者均值」升序排列各面板）
+  useEffect(() => {
+    if (!resp || !onRank) return;
+    const m = resp.ratio.length;
+    const lastVal = resp.ratio[m - 1];
+    const lastDate = new Date(normDate(resp.dates[m - 1]));
+    let pct1y: number | null = null;
+    let pctAll: number | null = null;
+    if (lastVal != null && !Number.isNaN(lastDate.getTime())) {
+      // 全量历史分位
+      const all: number[] = [];
+      for (let i = 0; i < m; i++) {
+        if (resp.ratio[i] != null) all.push(resp.ratio[i] as number);
+      }
+      if (all.length) {
+        pctAll = (all.reduce((acc, v) => acc + (v <= lastVal ? 1 : 0), 0) / all.length) * 100;
+      }
+      // 近 1 年窗口分位
+      lastDate.setFullYear(lastDate.getFullYear() - 1);
+      const cutoff = lastDate.toISOString().slice(0, 10);
+      const vals: number[] = [];
+      for (let i = 0; i < m; i++) {
+        if (resp.ratio[i] != null && normDate(resp.dates[i]) >= cutoff) vals.push(resp.ratio[i] as number);
+      }
+      if (vals.length) {
+        pct1y = (vals.reduce((acc, v) => acc + (v <= lastVal ? 1 : 0), 0) / vals.length) * 100;
+      }
+    }
+    onRank(cacheKey, pct1y, pctAll);
+  }, [resp, cacheKey, onRank]);
+
   if (isLoading) {
     return (
       <div className="flex items-center py-3 text-xs text-secondary-text">
@@ -2446,13 +2621,35 @@ const StyleRatioPanel: React.FC<StyleRatioPanelProps> = ({
   if (!resp || resp.dates.length < 2) return null;
 
   const n = resp.ratio.length;
+  // 每日比值在全量数据中的历史分位（升序 + 二分上界，count(<=v)/n）
+  const sortedRatios = resp.ratio.filter((v): v is number => v != null).sort((a, b) => a - b);
+  const pctRank = resp.ratio.map((v) => {
+    if (v == null) return null;
+    let lo = 0;
+    let hi = sortedRatios.length;
+    while (lo < hi) {
+      const mid = (lo + hi) >> 1;
+      if (sortedRatios[mid] <= v) lo = mid + 1;
+      else hi = mid;
+    }
+    return (lo / sortedRatios.length) * 100;
+  });
   const data = resp.dates.map((d, i) => ({
     date: d,
     ratio: resp.ratio[i],
     aPct: resp.a_pct[i],
     bPct: resp.b_pct[i],
+    pctile: pctRank[i],
+    idx: i,
   }));
   const latest = resp.ratio[n - 1];
+  // 分位分级高亮：<5% 红色加粗（极端低位），5~10% 浅红（低位预警）
+  const pctStyle = (p: number | null | undefined) => {
+    if (p == null) return undefined;
+    if (p < 5) return { color: '#ef4444', fontWeight: 700 };
+    if (p < 10) return { color: '#f87171' };
+    return undefined;
+  };
   // 当前值在近 1/3/5/10 年窗口的分位（基于全量数据计算）
   const winPcts =
     latest != null && !Number.isNaN(new Date(normDate(resp.dates[n - 1])).getTime())
@@ -2496,33 +2693,42 @@ const StyleRatioPanel: React.FC<StyleRatioPanelProps> = ({
   const sortedAll = quantileLines
     ? resp.ratio.filter((v): v is number => v != null).sort((a, b) => a - b)
     : [];
-  const q5 = quantileLines ? quantileOf(sortedAll, 0.05) : null;
-  const q95 = quantileLines ? quantileOf(sortedAll, 0.95) : null;
-  // 可选阈值参考线（如 0.75/0.35）；并入 domain 防裁剪
+  const [qLoLvl, qHiLvl] = quantileLevels;
+  const q5 = quantileLines ? quantileOf(sortedAll, qLoLvl) : null;
+  const q95 = quantileLines ? quantileOf(sortedAll, qHiLvl) : null;
+  // 可选阈值参考线（如 0.75/0.35）；并入 domain，上下各留 ~7% 空间容纳竖放标签
   const [refHi, refLo, refHiLabel, refLoLabel] = refLines ?? [null, null, '', ''];
   const domMin =
-    Math.min(lo, ...(refLo != null ? [refLo] : []), ...(q5 != null ? [q5] : [])) * 0.97;
+    Math.min(lo, ...(refLo != null ? [refLo] : []), ...(q5 != null ? [q5] : [])) * 0.93;
   const domMax =
-    Math.max(hi, ...(refHi != null ? [refHi] : []), ...(q95 != null ? [q95] : [])) * 1.03;
-  // 极值标签防溢出：按点在窗口内的相对位置选方位（近右缘→点左侧，近左缘→点右侧，贴上下边界→横向标注）
+    Math.max(hi, ...(refHi != null ? [refHi] : []), ...(q95 != null ? [q95] : [])) * 1.07;
+  // 极值标签：竖放在峰上/谷下（天然避开曲线），贴近左右缘时水平内移防出界
   const spanLen = Math.max(1, viewData.length - 1);
-  const yRange = domMax - domMin;
-  const edgeLabelPos = (idx: number, v: number, def: 'top' | 'bottom'): 'top' | 'bottom' | 'left' | 'right' => {
+  const extremeLabelDx = (idx: number) => {
     const rel = idx / spanLen;
-    if (v > domMax - yRange * 0.07 || v < domMin + yRange * 0.07) return rel > 0.5 ? 'left' : 'right';
-    if (rel > 0.82) return 'left';
-    if (rel < 0.12) return 'right';
-    return def;
+    return rel > 0.85 ? -60 : rel < 0.15 ? 60 : 0;
   };
-  const hiLabelPos = edgeLabelPos(hiIdx, hi, 'top');
-  const loLabelPos = edgeLabelPos(loIdx, lo, 'bottom');
+  const hiLabelDx = extremeLabelDx(hiIdx);
+  const loLabelDx = extremeLabelDx(loIdx);
+  // 最新值标签：按曲线进入末端的方向垂直避让（升势文字放上方、跌势放下方），贴近上下缘时反向
+  const lastPrev = n >= 2 ? resp.ratio[n - 2] : null;
+  const lastRising = latest != null && lastPrev != null ? latest >= lastPrev : true;
+  const relLast = latest != null ? (latest - domMin) / (domMax - domMin) : 0.5;
+  const lastDy0 = lastRising ? -12 : 12;
+  const lastDy =
+    latest != null && ((lastRising && relLast > 0.85) || (!lastRising && relLast < 0.15))
+      ? -lastDy0
+      : lastDy0;
 
   return (
     <div className="rounded-lg border border-tertiary-text/10 px-3 py-2">
       <div className="mb-1 flex flex-col gap-0.5">
         <div className="flex flex-wrap items-baseline justify-between gap-2">
           <span className="text-xs font-medium text-foreground">
-            风格比值 · {title}
+            风格比值 ·{' '}
+            <span style={{ color: lineColor }}>
+              {title}
+            </span>
             <span className="ml-2 text-[11px] font-normal text-tertiary-text">
               最新 <span className="font-mono">{latest?.toFixed(4)}</span>
               {chgPct != null && (
@@ -2555,11 +2761,14 @@ const StyleRatioPanel: React.FC<StyleRatioPanelProps> = ({
             {resp.start_date} ~ {resp.latest_date}（默认近 1 年，双击全量）
           </span>
           {winPcts.length > 0 && (
-            <span className="text-[10px] text-tertiary-text">
+            <span className="text-xs font-medium text-foreground">
               当前值分位
               {winPcts.map((w) => (
                 <span key={w.y} className="ml-1.5 whitespace-nowrap">
-                  {w.y}年 <span className="font-mono">{w.pct.toFixed(1)}%</span>
+                  {w.y}年{' '}
+                  <span className="font-mono" style={pctStyle(w.pct)}>
+                    {w.pct.toFixed(1)}%
+                  </span>
                 </span>
               ))}
             </span>
@@ -2568,18 +2777,27 @@ const StyleRatioPanel: React.FC<StyleRatioPanelProps> = ({
       </div>
       <div
         ref={chartWrapRef}
-        className={zoomed ? 'cursor-grab active:cursor-grabbing' : ''}
+        tabIndex={0}
+        className={zoomed ? 'cursor-grab outline-none active:cursor-grabbing' : 'outline-none'}
+        onKeyDown={(ev) => {
+          if (ev.key === 'ArrowLeft') {
+            ev.preventDefault();
+            shiftView(-1);
+          } else if (ev.key === 'ArrowRight') {
+            ev.preventDefault();
+            shiftView(1);
+          }
+        }}
         onMouseDown={(ev) => {
           if (!zoomed) return;
           ev.preventDefault();
           dragRef.current = { x: ev.clientX, s: viewS, e: viewE };
         }}
         onDoubleClick={() => setView(atDefault ? { s: 0, e: n - 1 } : dft)}
-        title="滚轮缩放 · 按住拖动平移 · 双击切换全量/近 1 年"
+        title="滚轮缩放 · 按住拖动平移 · 双击切换全量/近 1 年 · 键盘 ←/→ 平移（点击图表聚焦后生效）· 底部滚动条可拖动"
       >
         <ResponsiveContainer width="100%" height={170}>
-          <LineChart data={viewData} margin={{ top: 6, right: 12, bottom: 0, left: 0 }}>
-          <XAxis
+          <LineChart data={viewData} margin={{ top: 6, right: 12, bottom: 0, left: 0 }}>          <XAxis
             dataKey="date"
             tick={{ fontSize: 10, fill: '#888' }}
             tickFormatter={(v: string) => v.slice(2, 7)}
@@ -2599,7 +2817,14 @@ const StyleRatioPanel: React.FC<StyleRatioPanelProps> = ({
                 ratio?: number | null;
                 aPct?: number | null;
                 bPct?: number | null;
+                pctile?: number | null;
+                idx?: number;
               };
+              // 较前一交易日差值（涨红跌绿）
+              const prev = row.idx != null && row.idx > 0 ? resp.ratio[row.idx - 1] : null;
+              const diff = row.ratio != null && prev != null ? row.ratio - prev : null;
+              const diffPct = diff != null && prev ? (diff / prev) * 100 : null;
+              const diffColor = diff == null || diff === 0 ? '#aaa' : diff > 0 ? '#ef4444' : '#22c55e';
               return (
                 <div
                   style={{
@@ -2613,7 +2838,22 @@ const StyleRatioPanel: React.FC<StyleRatioPanelProps> = ({
                   <div style={{ color: '#ddd', marginBottom: 2 }}>{label}</div>
                   <div style={{ color: lineColor }}>
                     比值 {row.ratio != null ? row.ratio.toFixed(4) : '--'}
+                    {row.pctile != null && (
+                      <span style={{ color: '#aaa', fontSize: 11 }}>
+                        {' '}· 历史分位{' '}
+                        <span style={pctStyle(row.pctile) ?? undefined}>
+                          {row.pctile.toFixed(1)}%
+                        </span>
+                      </span>
+                    )}
                   </div>
+                  {diff != null && (
+                    <div style={{ color: diffColor, fontSize: 11 }}>
+                      较前日 {diff > 0 ? '+' : ''}
+                      {diff.toFixed(4)}
+                      {diffPct != null && `（${diffPct > 0 ? '+' : ''}${diffPct.toFixed(2)}%）`}
+                    </div>
+                  )}
                   <div style={{ color: '#aaa', fontSize: 11 }}>
                     {nameA} {row.aPct != null ? `${row.aPct > 0 ? '+' : ''}${row.aPct.toFixed(2)}%` : '--'}
                     {' · '}{nameB} {row.bPct != null ? `${row.bPct > 0 ? '+' : ''}${row.bPct.toFixed(2)}%` : '--'}
@@ -2627,7 +2867,7 @@ const StyleRatioPanel: React.FC<StyleRatioPanelProps> = ({
               y={q5}
               stroke="#94a3b8"
               strokeDasharray="6 4"
-              label={{ value: `5% 分位 ${q5.toFixed(3)}`, position: 'insideBottomLeft', fill: '#94a3b8', fontSize: 10 }}
+              label={{ value: `${Math.round(qLoLvl * 100)}% 分位 ${q5.toFixed(3)}`, position: 'insideBottomLeft', fill: '#94a3b8', fontSize: 10 }}
             />
           )}
           {q95 != null && (
@@ -2635,7 +2875,7 @@ const StyleRatioPanel: React.FC<StyleRatioPanelProps> = ({
               y={q95}
               stroke="#c084fc"
               strokeDasharray="6 4"
-              label={{ value: `95% 分位 ${q95.toFixed(3)}`, position: 'insideTopLeft', fill: '#c084fc', fontSize: 10 }}
+              label={{ value: `${Math.round(qHiLvl * 100)}% 分位 ${q95.toFixed(3)}`, position: 'insideTopLeft', fill: '#c084fc', fontSize: 10 }}
             />
           )}
           {refHi != null && (
@@ -2664,7 +2904,8 @@ const StyleRatioPanel: React.FC<StyleRatioPanelProps> = ({
               isFront
               label={{
                 value: `高 ${hi.toFixed(3)}（${viewData[hiIdx]?.date.slice(2)}）`,
-                position: hiLabelPos,
+                position: 'top',
+                dx: hiLabelDx,
                 fill: '#f87171',
                 fontSize: 10,
                 fontWeight: 700,
@@ -2680,7 +2921,8 @@ const StyleRatioPanel: React.FC<StyleRatioPanelProps> = ({
               isFront
               label={{
                 value: `低 ${lo.toFixed(3)}（${viewData[loIdx]?.date.slice(2)}）`,
-                position: loLabelPos,
+                position: 'bottom',
+                dx: loLabelDx,
                 fill: '#4ade80',
                 fontSize: 10,
                 fontWeight: 700,
@@ -2698,6 +2940,7 @@ const StyleRatioPanel: React.FC<StyleRatioPanelProps> = ({
               label={{
                 value: latest.toFixed(4),
                 position: 'left',
+                dy: lastDy,
                 fill: lineColor,
                 fontSize: 10,
                 fontWeight: 700,
@@ -2715,6 +2958,17 @@ const StyleRatioPanel: React.FC<StyleRatioPanelProps> = ({
         </LineChart>
       </ResponsiveContainer>
       </div>
+      {/* 底部滚动条：全量缩影 + 拖动窗口平移/缩放（参考港股 K 线 dataZoom slider） */}
+      {n >= 30 && view != null && (
+        <StyleZoomSlider
+          dates={resp.dates}
+          values={resp.ratio}
+          total={n}
+          color={lineColor}
+          view={view}
+          onChange={setView}
+        />
+      )}
     </div>
   );
 };
@@ -2796,8 +3050,67 @@ const IndustryMarginSignalPanel: React.FC<{
   );
 };
 
+// 风格比值面板配置：渲染顺序按「最新值近 1 年分位」升序动态排列（分位低的排前面）
+const STYLE_PANELS = [
+  {
+    key: '399006.SZ|000922.CSI',
+    title: '创业板指 / 中证红利',
+    nameA: '创业板指',
+    nameB: '中证红利',
+    note: '比值到 0.35 切换创业板、到 0.75 切换红利',
+    codeA: '399006.SZ',
+    codeB: '000922.CSI',
+    quantileLevels: [0.05, 0.95] as [number, number],
+    lineColor: '#fb923c',
+  },
+  {
+    key: '000688.SH|000922.CSI',
+    title: '科创50 / 中证红利',
+    nameA: '科创50',
+    nameB: '中证红利',
+    note: undefined,
+    codeA: '000688.SH',
+    codeB: '000922.CSI',
+    quantileLevels: [0.05, 0.95] as [number, number],
+    lineColor: '#60a5fa',
+  },
+  {
+    key: '000852.SH|000300.SH',
+    title: '中证1000 / 沪深300',
+    nameA: '中证1000',
+    nameB: '沪深300',
+    note: '比值升 = 小盘占优，降 = 大盘占优（大小盘风格轮动）',
+    codeA: '000852.SH',
+    codeB: '000300.SH',
+    quantileLevels: [0.1, 0.9] as [number, number],
+    lineColor: '#34d399',
+  },
+  {
+    key: 'HKTECH|DXY.ECB',
+    title: '恒生科技 / 美元指数',
+    nameA: '恒生科技',
+    nameB: '美元指数',
+    note: '比值升 = 科技上涨 + 美元走弱组合，降 = 科技走弱 + 美元走强',
+    codeA: 'HKTECH',
+    codeB: 'DXY.ECB',
+    quantileLevels: [0.1, 0.9] as [number, number],
+    lineColor: '#f472b6',
+  },
+  {
+    key: 'IXIC|VIX.TS',
+    title: '纳斯达克 / VIX恐慌指数',
+    nameA: '纳斯达克',
+    nameB: 'VIX',
+    note: '比值升 = 股涨 + 恐慌降温（risk-on），降 = 股跌 + 恐慌升温（risk-off）；',
+    codeA: 'IXIC',
+    codeB: 'VIX.TS',
+    quantileLevels: [0.1, 0.9] as [number, number],
+    lineColor: '#a78bfa',
+  },
+];
+
 const PublicFundPage: React.FC = () => {
-  const [view, setView] = useState<ViewKey>('funds');
+  const [view, setView] = useState<ViewKey>('style');
   const [data, setData] = useState<PublicFundPortfolioTopResponse | null>(null);
   const [industryData, setIndustryData] = useState<PublicFundIndustryResponse | null>(null);
   const [navData, setNavData] = useState<PublicFundNavResponse | null>(null);
@@ -2830,6 +3143,28 @@ const PublicFundPage: React.FC = () => {
   // 行业两融/ETF 数据最近拉取时间（ref 不触发渲染；切回 Tab 超 5 分钟自动重拉）
   const marginFetchedAtRef = useRef(0);
   const etfFetchedAtRef = useRef(0);
+  // 各风格比值面板最新值的分位（key=面板缓存键 → {近1年分位%, 全量历史分位%}），按两者均值升序排列面板
+  const [stylePcts, setStylePcts] = useState<Record<string, { p1: number | null; pa: number | null }>>({});
+  const handleStyleRank = useCallback((key: string, p1: number | null, pa: number | null) => {
+    setStylePcts((prev) => {
+      const cur = prev[key];
+      if (cur && cur.p1 === p1 && cur.pa === pa) return prev;
+      return { ...prev, [key]: { p1, pa } };
+    });
+  }, []);
+  // 面板渲染顺序：排序键 = 近 1 年分位与全量历史分位的均值（两者齐全才参与，未加载的保持原序在后）
+  const orderedStylePanels = useMemo(() => {
+    const rankOf = (key: string): number | null => {
+      const p = stylePcts[key];
+      if (!p) return null;
+      if (p.p1 != null && p.pa != null) return (p.p1 + p.pa) / 2;
+      return p.p1 ?? p.pa;
+    };
+    const ranked = STYLE_PANELS.filter((p) => rankOf(p.key) != null);
+    const rest = STYLE_PANELS.filter((p) => rankOf(p.key) == null);
+    ranked.sort((a, b) => (rankOf(a.key) as number) - (rankOf(b.key) as number));
+    return [...ranked, ...rest];
+  }, [stylePcts]);
 
   useEffect(() => {
     const timer = setTimeout(() => {
@@ -3010,6 +3345,7 @@ const PublicFundPage: React.FC = () => {
               value={view}
               onChange={(v) => setView(v)}
               options={[
+                { label: '风格比值', value: 'style' },
                 { label: '基金全量', value: 'funds' },
                 { label: '个股全量', value: 'stocks' },
                 { label: 'ETF两融', value: 'etf' },
@@ -3035,6 +3371,25 @@ const PublicFundPage: React.FC = () => {
 
         {error ? (
           <EmptyState title="加载失败" description={error} />
+        ) : view === 'style' ? (
+          // 风格比值独立 Tab：不依赖组合/两融数据；面板按最新值近 1 年分位升序动态排列
+          <div className="flex flex-col gap-2">
+            {orderedStylePanels.map((p) => (
+              <StyleRatioPanel
+                key={p.key}
+                title={p.title}
+                nameA={p.nameA}
+                nameB={p.nameB}
+                note={p.note}
+                codeA={p.codeA}
+                codeB={p.codeB}
+                quantileLines
+                quantileLevels={p.quantileLevels}
+                lineColor={p.lineColor}
+                onRank={handleStyleRank}
+              />
+            ))}
+          </div>
         ) : isLoading && !data && !industryData ? (
           // 仅首次加载显示全屏 loading；排序/翻页触发的刷新用表格内 loading 遮罩，避免表格闪没
           <div className="flex items-center justify-center py-16 text-secondary-text">
@@ -3221,25 +3576,6 @@ const PublicFundPage: React.FC = () => {
                     <MarginSignalPanel
                       onChipClick={(s) => setEtfTrendReq({ name: s.name, ts: Date.now() })}
                     />
-                  ) : etfMarginGroup === '全部' ? (
-                    <div className="flex flex-col gap-2">
-                      <StyleRatioPanel
-                        title="创业板指 / 中证红利"
-                        nameA="创业板指"
-                        nameB="中证红利"
-                        note="比值到 0.35 切换创业板、到 0.75 切换红利"
-                        quantileLines
-                      />
-                      <StyleRatioPanel
-                        title="科创50 / 中证红利"
-                        nameA="科创50"
-                        nameB="中证红利"
-                        codeA="000688.SH"
-                        codeB="000922.CSI"
-                        quantileLines
-                        lineColor="#60a5fa"
-                      />
-                    </div>
                   ) : undefined
                 }
               />
