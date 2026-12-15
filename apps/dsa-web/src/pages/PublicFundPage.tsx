@@ -2293,19 +2293,22 @@ const normDate = (s: string): string =>
   s.includes('-') ? s : `${s.slice(0, 4)}-${s.slice(4, 6)}-${s.slice(6, 8)}`;
 
 // 默认视图：近 1 年（按交易日日期推算起点），完整数据仍可滚轮缩放查看
-const defaultViewOf = (dates: string[]): { s: number; e: number } | null => {
+// 泛化版 windowViewOf：按任意年数推算视图窗口（起点=最早满足 cutoff 的交易日，终点=最新）
+const windowViewOf = (dates: string[], years: number): { s: number; e: number } | null => {
   const n = dates.length;
   if (n < 2) return null;
   const last = dates[n - 1];
   const iso = normDate(last);
   const d = new Date(iso);
   if (Number.isNaN(d.getTime())) return null;
-  d.setFullYear(d.getFullYear() - 1);
+  d.setFullYear(d.getFullYear() - years);
   const cutoff = d.toISOString().slice(0, 10);
   let s = dates.findIndex((x) => normDate(x) >= cutoff);
   if (s < 0) s = 0;
   return { s, e: n - 1 };
 };
+const defaultViewOf = (dates: string[]): { s: number; e: number } | null =>
+  windowViewOf(dates, 1);
 
 type StyleRatioPanelProps = {
   title: string; // 展示名，如「创业板指 / 中证红利」
@@ -2789,19 +2792,33 @@ const StyleRatioPanel: React.FC<StyleRatioPanelProps> = ({
             <span className="font-mono" style={{ color: lineColor }}>
               {resp.start_date} ~ {resp.latest_date}
             </span>
-            （默认近 1 年，双击全量）
+            （默认近 1 年，双击全量；点击右上分位年份可框选对应区间）
           </span>
           {winPcts.length > 0 && (
             <span className="text-xs font-medium text-foreground">
               当前值分位
-              {winPcts.map((w) => (
-                <span key={w.y} className="ml-1.5 whitespace-nowrap">
-                  {w.y}年{' '}
-                  <span className="font-mono" style={pctStyle(w.pct)}>
-                    {w.pct.toFixed(1)}%
-                  </span>
-                </span>
-              ))}
+              {winPcts.map((w) => {
+                const win = windowViewOf(resp.dates, w.y);
+                const active = view != null && win != null && view.s === win.s && view.e === win.e;
+                return (
+                  <button
+                    key={w.y}
+                    type="button"
+                    className={`ml-1.5 whitespace-nowrap ${
+                      active
+                        ? 'underline decoration-solid underline-offset-2'
+                        : 'cursor-pointer hover:underline decoration-dotted underline-offset-2'
+                    }`}
+                    onClick={() => win && setView(win)}
+                    title={`框选近 ${w.y} 年视图（与滚轮缩放/底部滚动条联动）`}
+                  >
+                    {w.y}年{' '}
+                    <span className="font-mono" style={pctStyle(w.pct)}>
+                      {w.pct.toFixed(1)}%
+                    </span>
+                  </button>
+                );
+              })}
             </span>
           )}
         </div>
@@ -3178,7 +3195,7 @@ const STYLE_PANELS: StylePanelConfig[] = [
     title: '港股创新药 / 美元指数',
     nameA: '港股创新药',
     nameB: '美元指数',
-    note: '国证港股通创新药指数；比值升 = 创新药上涨 + 美元走弱（离岸成长资产双重受益），降反之',
+    note: '比值升 = 创新药上涨 + 美元走弱，降反之',
     codeA: '987018.CNI',
     codeB: 'DXY.ECB',
     quantileLevels: [0.1, 0.9] as [number, number],
