@@ -8,7 +8,7 @@ await page.goto('http://127.0.0.1:5173/', { waitUntil: 'domcontentloaded' });
 await page.waitForTimeout(1200);
 const nav = page.locator('text=公募').first();
 if (await nav.count()) await nav.click().catch(() => {});
-await page.waitForTimeout(20000);
+await page.waitForTimeout(60000);
 
 const panels = await page.$$eval('div.rounded-lg.border', (els) => {
   return els
@@ -26,7 +26,7 @@ const panels = await page.$$eval('div.rounded-lg.border', (els) => {
       };
     });
 });
-console.log('面板数:', panels.length, panels.length === 6 ? 'PASS' : 'FAIL');
+console.log('面板数:', panels.length, panels.length === 7 ? "PASS" : "FAIL");
 let allPass = true;
 for (const p of panels) {
   const isGold = p.title.includes('伦敦金');

@@ -3174,6 +3174,17 @@ const STYLE_PANELS: StylePanelConfig[] = [
     lineColor: '#f472b6',
   },
   {
+    key: '987018.CNI|DXY.ECB',
+    title: '港股创新药 / 美元指数',
+    nameA: '港股创新药',
+    nameB: '美元指数',
+    note: '国证港股通创新药指数；比值升 = 创新药上涨 + 美元走弱（离岸成长资产双重受益），降反之',
+    codeA: '987018.CNI',
+    codeB: 'DXY.ECB',
+    quantileLevels: [0.1, 0.9] as [number, number],
+    lineColor: '#22d3ee',
+  },
+  {
     key: 'IXIC|VIX.TS',
     title: '纳斯达克 / VIX恐慌指数',
     nameA: '纳斯达克',
