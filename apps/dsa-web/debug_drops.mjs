@@ -1,0 +1,21 @@
+import { chromium } from 'playwright';
+const exe = process.env.HOME + '/Library/Caches/ms-playwright/chromium-1217/chrome-mac-arm64/Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing';
+const browser = await chromium.launch({ executablePath: exe, headless: true });
+const page = await browser.newPage({ viewport: { width: 1500, height: 2400 } });
+await page.goto('http://127.0.0.1:5173/', { waitUntil: 'domcontentloaded' });
+await page.waitForTimeout(1200);
+const nav = page.locator('text=公募').first();
+if (await nav.count()) await nav.click().catch(() => {});
+// 等 VIX 面板出现（最多 90 秒）
+await page.waitForSelector('div.rounded-lg.border:has-text("纳斯达克 / VIX")', { timeout: 90000 });
+await page.waitForTimeout(2000);
+const panel = page.locator('div.rounded-lg.border', { hasText: '纳斯达克 / VIX' }).first();
+const txt = await panel.textContent();
+console.log('面板含分位标签:', txt.includes('当前值分位'));
+const circles = await panel.locator('svg circle').evaluateAll(els => els.map(e => e.getAttribute('fill')).slice(0, 30));
+console.log('circle fills:', circles);
+console.log('recharts-reference-dot 数量:', await panel.locator('svg .recharts-reference-dot').count());
+const drops = [...txt.matchAll(/↓[\d.]+%（[\d-]+）/g)].map(m => m[0]);
+console.log('暴跌标签:', drops);
+await browser.close();
+console.log('DONE');

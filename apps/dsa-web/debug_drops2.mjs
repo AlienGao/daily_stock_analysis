@@ -1,0 +1,13 @@
+import { chromium } from 'playwright';
+const exe = process.env.HOME + '/Library/Caches/ms-playwright/chromium-1217/chrome-mac-arm64/Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing';
+const browser = await chromium.launch({ executablePath: exe, headless: true });
+const page = await browser.newPage({ viewport: { width: 1500, height: 2400 } });
+page.on('console', (m) => { if (m.text().includes('DROP DEBUG')) console.log('CONSOLE:', m.text()); });
+await page.goto('http://127.0.0.1:5173/', { waitUntil: 'domcontentloaded' });
+await page.waitForTimeout(1200);
+const nav = page.locator('text=公募').first();
+if (await nav.count()) await nav.click().catch(() => {});
+await page.waitForSelector('div.rounded-lg.border:has-text("纳斯达克 / VIX")', { timeout: 90000 });
+await page.waitForTimeout(2000);
+await browser.close();
+console.log('DONE');

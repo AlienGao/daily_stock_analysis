@@ -2321,6 +2321,7 @@ type StyleRatioPanelProps = {
   quantileLines?: boolean; // 按全量数据在分位处画参考线（默认 5% / 95%）
   quantileLevels?: [number, number]; // 自定义分位水平（0~1），如 [0.10, 0.90]
   showRollPct?: boolean; // 是否显式展示 3 年滚动分位（右轴副曲线 + tooltip 条目），默认不展示
+  dropMarks?: boolean; // 是否标注单日下跌超 20% 的点位（如 VIX 恐慌跳升日），默认关闭
   lineColor?: string; // 曲线/最新值标注颜色
   onRank?: (key: string, pct1y: number | null, pct3y: number | null) => void; // 上报最新值近 1 年/近 3 年滚动分位（供父容器排序模块）
 };
@@ -2463,6 +2464,7 @@ const StyleRatioPanel: React.FC<StyleRatioPanelProps> = ({
   quantileLines = false,
   quantileLevels = [0.05, 0.95],
   showRollPct = false,
+  dropMarks = false,
   lineColor = '#fb923c',
   onRank,
 }) => {
@@ -2713,6 +2715,22 @@ const StyleRatioPanel: React.FC<StyleRatioPanelProps> = ({
   const lo = ratios.length ? Math.min(...ratios) : 0;
   const hiIdx = viewData.findIndex((d) => d.ratio === hi);
   const loIdx = viewData.findIndex((d) => d.ratio === lo);
+  // 单日暴跌点位：比值较前一交易日跌幅超 20%（对应 VIX 恐慌跳升日，如 2020-03、2024-08-05）
+  const crashMarks: { i: number; drop: number }[] = [];
+  if (dropMarks) {
+    for (let i = 1; i < n; i++) {
+      const a = resp.ratio[i - 1];
+      const b = resp.ratio[i];
+      if (a == null || b == null || !a) continue;
+      const chg = b / a - 1;
+      if (chg <= -0.2) crashMarks.push({ i, drop: -chg * 100 });
+    }
+  }
+  // 视图窗口内跌幅最大的 5 个点显示数值标签，其余只画红点（全量 26 年有 ~77 个点，全标会拥挤）
+  const viewCrashes = crashMarks.filter((m) => m.i >= viewS && m.i <= viewE);
+  const labeledCrash = new Set(
+    [...viewCrashes].sort((a, b) => b.drop - a.drop).slice(0, 5).map((m) => m.i),
+  );
   // 全量数据分位参考线（线性插值，与 numpy percentile 同口径）
   const quantileOf = (sorted: number[], p: number): number | null => {
     const m = sorted.length;
@@ -2986,6 +3004,34 @@ const StyleRatioPanel: React.FC<StyleRatioPanelProps> = ({
               }}
             />
           )}
+          {/* 单日暴跌点位（跌幅 >20%，VIX 恐慌跳升日）：红点标注，窗口内跌幅最大的 5 个显示标签 */}
+          {viewCrashes.map((m) => {
+            const d = data[m.i];
+            if (!d || d.ratio == null) return null;
+            const labeled = labeledCrash.has(m.i);
+            return (
+              <ReferenceDot
+                key={m.i}
+                x={d.date}
+                y={d.ratio}
+                r={labeled ? 3 : 2.2}
+                fill="#ef4444"
+                isFront
+                label={
+                  labeled
+                    ? {
+                        value: `↓${m.drop.toFixed(1)}%（${d.date.slice(2)}）`,
+                        position: 'top',
+                        dx: extremeLabelDx(m.i - viewS),
+                        fill: '#ef4444',
+                        fontSize: 10,
+                        fontWeight: 700,
+                      }
+                    : undefined
+                }
+              />
+            );
+          })}
           {/* 曲线末端显式标注最新比值（末点不在视图内时隐藏） */}
           {viewE >= n - 1 && latest != null && (
             <ReferenceDot
@@ -3143,6 +3189,7 @@ type StylePanelConfig = {
   quantileLines?: boolean; // 是否画分位水平参考线（默认 true）
   quantileLevels: [number, number];
   showRollPct?: boolean; // 是否展示 3 年滚动分位副曲线（默认 false）
+  dropMarks?: boolean; // 是否标注单日下跌超 20% 的点位（默认 false）
   lineColor: string;
 };
 const STYLE_PANELS: StylePanelConfig[] = [
@@ -3210,6 +3257,7 @@ const STYLE_PANELS: StylePanelConfig[] = [
     codeA: 'IXIC',
     codeB: 'VIX.TS',
     quantileLevels: [0.1, 0.9] as [number, number],
+    dropMarks: true, // VIX 跳升日比值单日可跌 20%+（如 2020-03、2024-08-05），红点标注
     lineColor: '#a78bfa',
   },
   {
@@ -3505,6 +3553,7 @@ const PublicFundPage: React.FC = () => {
                 quantileLines={p.quantileLines ?? true}
                 quantileLevels={p.quantileLevels}
                 showRollPct={p.showRollPct ?? false}
+                dropMarks={p.dropMarks ?? false}
                 lineColor={p.lineColor}
                 onRank={handleStyleRank}
               />
