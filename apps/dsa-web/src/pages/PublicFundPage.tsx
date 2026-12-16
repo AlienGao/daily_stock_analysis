@@ -2731,6 +2731,39 @@ const StyleRatioPanel: React.FC<StyleRatioPanelProps> = ({
   const labeledCrash = new Set(
     [...viewCrashes].sort((a, b) => b.drop - a.drop).slice(0, 5).map((m) => m.i),
   );
+  // 前高：从当前值往前数最近的一个「高峰」——到该点后比值又回落 ≥5% 才确认（zigzag 摆动法），
+  // 即最近一个已确认的摆动高点；5% 阈值过滤日常小幅波动造成的假峰
+  const SWING_PCT = 0.05;
+  let prevHigh: { i: number; v: number } | null = null;
+  {
+    let dir: 'up' | 'down' = 'up'; // up=正在寻找高峰 / down=高峰已确认、正在寻找低点
+    let hiI = -1;
+    let hiV = -Infinity;
+    let loV = Infinity;
+    for (let i = 0; i < n; i++) {
+      const v = resp.ratio[i];
+      if (v == null) continue;
+      if (dir === 'up') {
+        if (v > hiV) {
+          hiV = v;
+          hiI = i;
+        } else if (v <= hiV * (1 - SWING_PCT)) {
+          prevHigh = { i: hiI, v: hiV }; // 高峰确认：其后回落已超 5%
+          dir = 'down';
+          loV = v;
+        }
+      } else if (v < loV) {
+        loV = v;
+      } else if (v >= loV * (1 + SWING_PCT)) {
+        dir = 'up'; // 低点确认，开始寻找下一个高峰
+        hiV = v;
+        hiI = i;
+      }
+    }
+  }
+  const prevHighBroken = prevHigh != null && latest != null && latest >= prevHigh.v;
+  const prevHighNear =
+    !prevHighBroken && prevHigh != null && latest != null && latest >= prevHigh.v * 0.95;
   // 全量数据分位参考线（线性插值，与 numpy percentile 同口径）
   const quantileOf = (sorted: number[], p: number): number | null => {
     const m = sorted.length;
@@ -2780,6 +2813,25 @@ const StyleRatioPanel: React.FC<StyleRatioPanelProps> = ({
             </span>
             <span className="ml-2 text-[11px] font-normal text-tertiary-text">
               最新 <span className="font-mono">{latest?.toFixed(4)}</span>
+              {prevHigh && latest != null && (
+                <span
+                  className="ml-1 whitespace-nowrap"
+                  style={
+                    prevHighNear || prevHighBroken
+                      ? { color: '#ef4444', fontWeight: 700 }
+                      : undefined
+                  }
+                >
+                  · 前高 <span className="font-mono">{prevHigh.v.toFixed(3)}</span>
+                  （{resp.dates[prevHigh.i].slice(2)}）
+                  {prevHighBroken ? '，已突破' : '，相差 '}
+                  {!prevHighBroken && (
+                    <span className="font-mono">
+                      {((latest / prevHigh.v - 1) * 100).toFixed(1)}%
+                    </span>
+                  )}
+                </span>
+              )}
               {chgPct != null && (
                 <>
                   {' '}· 区间 {chgPct > 0 ? '+' : ''}
@@ -2953,6 +3005,7 @@ const StyleRatioPanel: React.FC<StyleRatioPanelProps> = ({
               label={{ value: `${Math.round(qHiLvl * 100)}% 分位 ${q95.toFixed(3)}`, position: 'insideTopLeft', fill: '#c084fc', fontSize: 10 }}
             />
           )}
+          {/* 前高信息已改为图表上方文字描述（头部「前高 x.xxx（yy-mm-dd），相差 x.x%」），不再画参考线 */}
           {refHi != null && (
             <ReferenceLine
               y={refHi}
