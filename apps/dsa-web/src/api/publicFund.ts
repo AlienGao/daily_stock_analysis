@@ -347,3 +347,30 @@ export async function fetchStyleRatio(
   );
   return resp.data;
 }
+
+export type AshareMvKlinePoint = {
+  date: string; // YYYY-MM-DD
+  open: number;
+  high: number;
+  low: number;
+  close: number;
+  pct_change: number | null; // 指数日涨跌 %
+  mv: number | null; // 总市值（万亿元）
+  pe: number | null; // 中证全指 PE-TTM
+};
+
+export type AshareMvKlineResponse = {
+  start_date: string;
+  end_date: string;
+  total: number;
+  points: AshareMvKlinePoint[];
+};
+
+/** A 股总市值 K 线（中证全指 OHLC + 总市值/PE，index_daily + index_dailybasic 合并） */
+export async function fetchAshareMvKline(start: string, end: string): Promise<AshareMvKlineResponse> {
+  const resp = await apiClient.get<AshareMvKlineResponse>('/api/v1/market/ashare-mv-kline', {
+    params: { start_date: start, end_date: end },
+    timeout: 120_000,
+  });
+  return resp.data;
+}

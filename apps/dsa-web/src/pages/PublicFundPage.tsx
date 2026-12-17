@@ -5,8 +5,11 @@ import type { ColumnsType } from 'antd/es/table';
 import { pinyin } from 'pinyin-pro';
 import { Brush, Legend, Line, LineChart, ReferenceDot, ReferenceLine, ResponsiveContainer, Tooltip, XAxis, YAxis } from 'recharts';
 import { Landmark, Loader2, RefreshCw, Search } from 'lucide-react';
-import { AppPage, Button, EmptyState } from '../components/common';
+import { AppPage, Button, Card, EmptyState } from '../components/common';
+import { CandlestickMiniChart } from '../components/charts/CandlestickMiniChart';
+import type { DrawLine } from '../components/charts/CandlestickMiniChart';
 import {
+  fetchAshareMvKline,
   fetchEtfMargin,
   fetchEtfMarginTrend,
   fetchFundPortfolioDetail,
@@ -3242,6 +3245,305 @@ const IndustryMarginSignalPanel: React.FC<{
   );
 };
 
+// A 股总市值看板（中证全指蜡烛图，近 10 年）：固定在风格比值面板最上方
+type MvKlineRow = {
+  date: string;
+  open: number;
+  high: number;
+  low: number;
+  close: number;
+  mv: number | null;
+  pe: number | null;
+};
+
+const MV_DRAW_LINES_KEY = 'mv-board-draw-lines-v1';
+
+const AshareMvBoard: React.FC = () => {
+  const [rows, setRows] = useState<MvKlineRow[] | null>(null);
+  const [error, setError] = useState(false);
+  // 画线：模式开关 + 已画线段（localStorage 持久化，跨刷新保留）；删线模式点击单条删除
+  const [drawMode, setDrawMode] = useState(false);
+  const [deleteLineMode, setDeleteLineMode] = useState(false);
+  const [drawLines, setDrawLines] = useState<DrawLine[]>(() => {
+    try {
+      const raw = localStorage.getItem(MV_DRAW_LINES_KEY);
+      return raw ? (JSON.parse(raw) as DrawLine[]) : [];
+    } catch {
+      return [];
+    }
+  });
+
+  const persistDrawLines = (next: DrawLine[]) => {
+    try {
+      localStorage.setItem(MV_DRAW_LINES_KEY, JSON.stringify(next));
+    } catch {
+      /* ignore */
+    }
+  };
+
+  const addDrawLine = (line: DrawLine) => {
+    setDrawLines((prev) => {
+      const next = [...prev, line];
+      persistDrawLines(next);
+      return next;
+    });
+  };
+  const removeDrawLine = (index: number) => {
+    setDrawLines((prev) => {
+      const next = prev.filter((_, i) => i !== index);
+      persistDrawLines(next);
+      return next;
+    });
+  };
+  const clearDrawLines = () => {
+    setDrawLines([]);
+    try {
+      localStorage.removeItem(MV_DRAW_LINES_KEY);
+    } catch {
+      /* ignore */
+    }
+  };
+
+  useEffect(() => {
+    let alive = true;
+    // 近 20 年：起点按当前日期回推
+    const end = new Date();
+    const start = new Date(end);
+    start.setFullYear(start.getFullYear() - 20);
+    const fmt = (d: Date) => d.toISOString().slice(0, 10);
+    fetchAshareMvKline(fmt(start), fmt(end))
+      .then((resp) => {
+        if (alive) {
+          setRows(
+            (resp.points ?? []).map((p) => ({
+              date: p.date,
+              open: p.open,
+              high: p.high,
+              low: p.low,
+              close: p.close,
+              mv: p.mv,
+              pe: p.pe,
+            })),
+          );
+        }
+      })
+      .catch(() => {
+        if (alive) setError(true);
+      });
+    return () => {
+      alive = false;
+    };
+  }, []);
+
+  // 统计：最新总市值 / 峰值 / 距峰值回撤 / 区间涨幅（基于总市值序列，2011-08 起）
+  const stats = useMemo(() => {
+    if (!rows?.length) return null;
+    const withMv = rows.filter((r) => r.mv != null);
+    if (!withMv.length) return null;
+    const latest = withMv[withMv.length - 1];
+    const peak = withMv.reduce((a, b) => (b.mv! > a.mv! ? b : a), withMv[0]);
+    const first = withMv[0];
+    return {
+      latestMv: latest.mv!,
+      latestPe: latest.pe,
+      peakMv: peak.mv!,
+      peakDate: peak.date,
+      drawdown: ((latest.mv! / peak.mv! - 1) * 100),
+      totalChg: first.mv! > 0 ? (latest.mv! / first.mv! - 1) * 100 : null,
+      firstDate: first.date,
+    };
+  }, [rows]);
+
+  // tooltip 附加行：与数据对齐的「总市值 · PE」
+  const tooltipExtra = useMemo(
+    () =>
+      rows?.map(
+        (r) =>
+          r.mv != null
+            ? `总市值 <b>${r.mv.toFixed(2)}</b> 万亿${r.pe != null ? `&nbsp;&nbsp;PE <b>${r.pe.toFixed(1)}</b>` : ''}`
+            : null,
+      ) ?? undefined,
+    [rows],
+  );
+
+  // 全历史收盘价 90% 分位（水平参考线）
+  const quantiles = useMemo(() => {
+    if (!rows?.length) return null;
+    const sorted = rows
+      .map((r) => r.close)
+      .filter((v): v is number => v != null)
+      .sort((a, b) => a - b);
+    if (!sorted.length) return null;
+    const q = (p: number) => {
+      const k = (sorted.length - 1) * p;
+      const f = Math.floor(k);
+      return sorted[f] + (sorted[Math.min(f + 1, sorted.length - 1)] - sorted[f]) * (k - f);
+    };
+    return { p90: q(0.9) };
+  }, [rows]);
+
+  // 近 20 年主要底部的 PE 平均值（zigzag 摆动法：回撤/反弹 ≥15% 才确认峰谷，与风格比值前高算法同思路）
+  const bottomPeAvg = useMemo(() => {
+    if (!rows?.length) return null;
+    const closes = rows.map((r) => r.close);
+    const n = closes.length;
+    const SWING = 0.15;
+    const pivots: Array<{ i: number; t: 'H' | 'L' }> = [];
+    let extremeI = 0;
+    let trend: 'U' | 'D' | null = null;
+    for (let i = 1; i < n; i++) {
+      const chg = closes[i] / closes[extremeI] - 1;
+      if (trend === null) {
+        if (chg >= SWING) { pivots.push({ i: extremeI, t: 'L' }); trend = 'U'; extremeI = i; }
+        else if (chg <= -SWING) { pivots.push({ i: extremeI, t: 'H' }); trend = 'D'; extremeI = i; }
+        else if (closes[i] > closes[extremeI]) extremeI = i;
+      } else if (trend === 'U') {
+        if (closes[i] > closes[extremeI]) extremeI = i;
+        else if (chg <= -SWING) { pivots.push({ i: extremeI, t: 'H' }); trend = 'D'; extremeI = i; }
+      } else {
+        if (closes[i] < closes[extremeI]) extremeI = i;
+        else if (chg >= SWING) { pivots.push({ i: extremeI, t: 'L' }); trend = 'U'; extremeI = i; }
+      }
+    }
+    if (trend !== 'U') pivots.push({ i: extremeI, t: 'L' });
+    const pes: number[] = [];
+    for (const p of pivots) {
+      // 排除过近（<60 日）尚未确认的底；PE 数据 2011-08 起，此前底部无 PE 自动跳过
+      if (p.t !== 'L' || p.i > n - 60) continue;
+      const row = rows[p.i];
+      if (row?.pe != null) pes.push(row.pe);
+    }
+    if (!pes.length) return null;
+    return pes.reduce((a, b) => a + b, 0) / pes.length;
+  }, [rows]);
+
+  // 默认展示近 3 年：按日期计算 dataZoom 初始起点（可手动缩放回看全量 20 年）
+  const initialStartPct = useMemo(() => {
+    if (!rows?.length) return 0;
+    const cutoff = new Date();
+    cutoff.setFullYear(cutoff.getFullYear() - 3);
+    const first3 = rows.findIndex((r) => new Date(r.date) >= cutoff);
+    if (first3 <= 0) return 0;
+    return Math.min(100, Math.round((first3 / rows.length) * 100));
+  }, [rows]);
+
+  if (error) return null;
+  return (
+    <Card title="A股总市值走势（近 20 年，中证全指）">
+      {stats && (
+        <div className="mb-1 flex flex-wrap items-baseline gap-x-4 gap-y-1 text-xs">
+          <span className="text-secondary-text">
+            最新总市值{' '}
+            <span className="font-mono font-medium" style={{ color: '#2dd4bf' }}>
+              {stats.latestMv.toFixed(2)} 万亿
+            </span>
+            {stats.latestPe != null && (
+              <span className="ml-1 text-tertiary-text">PE {stats.latestPe.toFixed(1)}</span>
+            )}
+            {stats.latestPe != null && bottomPeAvg != null && (
+              <span className="ml-2 text-tertiary-text">
+                底部PE均值 <span className="font-mono">{bottomPeAvg.toFixed(1)}</span>
+                {(() => {
+                  const diff = (stats.latestPe / bottomPeAvg - 1) * 100;
+                  return (
+                    <span
+                      className="ml-1 font-mono"
+                      style={{ color: diff > 0 ? '#fb923c' : '#22c55e' }}
+                    >
+                      距均值 {diff > 0 ? '+' : ''}
+                      {diff.toFixed(0)}%
+                    </span>
+                  );
+                })()}
+              </span>
+            )}
+          </span>
+          <span className="text-secondary-text">
+            峰值{' '}
+            <span className="font-mono">
+              {stats.peakMv.toFixed(2)} 万亿（{stats.peakDate.slice(0, 7)}）
+            </span>
+            <span className="ml-1 font-mono" style={{ color: '#f87171' }}>
+              距峰值 {stats.drawdown > 0 ? '+' : ''}
+              {stats.drawdown.toFixed(1)}%
+            </span>
+          </span>
+          {stats.totalChg != null && (
+            <span className="text-secondary-text">
+              {stats.firstDate.slice(0, 7)} 至今{' '}
+              <span className="font-mono font-medium" style={{ color: stats.totalChg > 0 ? '#ef4444' : '#22c55e' }}>
+                {stats.totalChg > 0 ? '+' : ''}
+                {stats.totalChg.toFixed(0)}%
+              </span>
+            </span>
+          )}
+        </div>
+      )}
+      <div className="mb-1 flex items-center gap-2">
+        <Button
+          size="xsm"
+          variant={drawMode ? 'primary' : 'outline'}
+          onClick={() => {
+            setDrawMode((v) => !v);
+            setDeleteLineMode(false);
+          }}
+        >
+          {drawMode ? '完成画线' : '画线'}
+        </Button>
+        {drawLines.length > 0 && (
+          <>
+            <Button
+              size="xsm"
+              variant={deleteLineMode ? 'danger' : 'danger-subtle'}
+              onClick={() => {
+                setDeleteLineMode((v) => !v);
+                setDrawMode(false);
+              }}
+            >
+              {deleteLineMode ? '退出删线' : '删线'}
+            </Button>
+            <Button size="xsm" variant="danger-subtle" onClick={clearDrawLines}>
+              清除 {drawLines.length} 条
+            </Button>
+          </>
+        )}
+        {drawMode && (
+          <span className="text-tertiary-text text-xs">在图上点击两个点画一条线，可连续画多段</span>
+        )}
+        {deleteLineMode && (
+          <span className="text-tertiary-text text-xs">点击图中要删除的线（红色加粗），可连续删多条</span>
+        )}
+      </div>
+      {rows ? (
+        <CandlestickMiniChart
+          data={rows.map((r) => ({ date: r.date, price: r.close, open: r.open, high: r.high, low: r.low }))}
+          height={280}
+          initialStart={initialStartPct}
+          tooltipExtra={tooltipExtra}
+          drawMode={drawMode}
+          drawLines={drawLines}
+          onDrawLine={addDrawLine}
+          deleteMode={deleteLineMode}
+          onDeleteLine={removeDrawLine}
+          refLines={
+            quantiles
+              ? [{ value: quantiles.p90, label: `90%分位 ${quantiles.p90.toFixed(0)}`, color: '#fb923c', labelSide: 'top' }]
+              : undefined
+          }
+        />
+      ) : (
+        <div className="flex items-center justify-center py-12 text-secondary-text">
+          <Loader2 className="mr-2 h-4 w-4 animate-spin" />
+          加载 A 股总市值 K 线…
+        </div>
+      )}
+      <p className="text-secondary-text mt-1 text-xs">
+        蜡烛 = 中证全指日 K 线（MA20），红涨绿跌；默认展示近 3 年，可拖动缩放回看 20 年全量。悬停查看当日总市值与 PE。总市值口径 ≈ 全 A 剔除 ST/上市不满 3 个月的次新股；总市值/PE 自 2011-08 起（此前无该数据），90% 分位横线按全历史收盘价计算，底部 PE 均值 = 回撤 ≥15% 确认的主要底部的 PE 平均
+      </p>
+    </Card>
+  );
+};
+
 // 风格比值面板配置：渲染顺序按「最新值近 1 年分位」升序动态排列（分位低的排前面）
 type StylePanelConfig = {
   key: string;
@@ -3606,6 +3908,7 @@ const PublicFundPage: React.FC = () => {
         ) : view === 'style' ? (
           // 风格比值独立 Tab：不依赖组合/两融数据；面板按最新值近 1 年分位升序动态排列
           <div className="flex flex-col gap-2">
+            <AshareMvBoard />
             {orderedStylePanels.map((p) => (
               <StyleRatioPanel
                 key={p.key}

@@ -42,6 +42,8 @@ from api.v1.schemas.market import (
     HkStockRealtimeResponse,
     VixCurvePoint,
     VixCurveResponse,
+    MvKlinePoint,
+    AshareMvKlineResponse,
 )
 from src.services.hk_ggt_monitor_service import HkGgtMonitorService
 from src.services.hk_stock_service import HkStockService
@@ -721,4 +723,99 @@ def get_vix_curve(
     resp = VixCurveResponse(start_date=start_date, end_date=end_date, total=len(points), points=points)
     _VIX_CACHE.clear()
     _VIX_CACHE[cache_key] = (_time.time(), resp)
+    return resp
+
+
+
+# ── A 股总市值 K 线（中证全指 000985.CSI：index_daily OHLC + index_dailybasic 总市值/PE） ──
+
+_MV_CACHE: dict = {}
+_MV_CACHE_TTL = 600  # 秒
+
+_MV_INDEX_CODE = '000985.CSI'
+
+
+@router.get(
+    "/ashare-mv-kline",
+    response_model=AshareMvKlineResponse,
+    responses={500: {"model": ErrorResponse}},
+    summary="A 股总市值 K 线（中证全指 OHLC + 总市值/PE）",
+)
+def get_ashare_mv_kline(
+    start_date: str = Query(..., description="起始日期 YYYY-MM-DD"),
+    end_date: str = Query(..., description="结束日期 YYYY-MM-DD"),
+) -> AshareMvKlineResponse:
+    """按日期区间返回全 A 蜡烛图数据（升序）。
+
+    蜡烛：中证全指日 OHLC（index_daily）；总市值/PE：index_dailybasic。
+    中证全指 ≈ 全 A 剔除 ST/上市不满 3 个月次新，总市值比全市场 daily_basic 加总口径低约 5%。
+    """
+    import time as _time
+
+    import pandas as _pd
+
+    from data_provider.tushare_fetcher import TushareFetcher
+
+    start = start_date.replace("-", "")
+    end = end_date.replace("-", "")
+    cache_key = (start, end)
+    cached = _MV_CACHE.get(cache_key)
+    if cached is not None and _time.time() - cached[0] < _MV_CACHE_TTL:
+        return cached[1]
+
+    api = TushareFetcher.get_instance()._api
+    if api is None:
+        raise HTTPException(status_code=500, detail={"error": "internal_error", "message": "Tushare API 未初始化"})
+
+    try:
+        # 1) 指数 OHLC（一次拉齐，10 年约 2440 行）
+        kline = api.index_daily(
+            ts_code=_MV_INDEX_CODE, start_date=start, end_date=end,
+            fields='trade_date,open,high,low,close,pct_chg',
+        )
+        # 2) 总市值/PE（分页）
+        frames = []
+        offset = 0
+        while True:
+            df = api.index_dailybasic(
+                ts_code=_MV_INDEX_CODE, start_date=start, end_date=end, offset=offset,
+                fields='trade_date,total_mv,pe',
+            )
+            if df is None or df.empty:
+                break
+            frames.append(df)
+            if len(df) < 3000:  # 单次返回上限 3000 行
+                break
+            offset += 3000
+    except Exception as exc:
+        logger.error("ashare-mv-kline fetch failed [%s, %s]: %s", start_date, end_date, exc)
+        raise HTTPException(status_code=500, detail={"error": "internal_error", "message": str(exc)}) from exc
+
+    basic = _pd.concat(frames).drop_duplicates("trade_date") if frames else _pd.DataFrame()
+    basic_map = {str(r.trade_date): (r.total_mv, r.pe) for r in basic.itertuples()}
+
+    points: list[MvKlinePoint] = []
+    if kline is not None and not kline.empty:
+        kline = kline.sort_values("trade_date")
+        for r in kline.itertuples():
+            raw = str(r.trade_date)
+            if any(v is None or v != v for v in (r.open, r.high, r.low, r.close)):
+                continue
+            mv, pe = basic_map.get(raw, (None, None))
+            points.append(
+                MvKlinePoint(
+                    date=f"{raw[:4]}-{raw[4:6]}-{raw[6:]}",
+                    open=float(r.open),
+                    high=float(r.high),
+                    low=float(r.low),
+                    close=float(r.close),
+                    pct_change=float(r.pct_chg) if r.pct_chg is not None and r.pct_chg == r.pct_chg else None,
+                    mv=round(float(mv) / 1e12, 4) if mv is not None and mv == mv and mv > 0 else None,
+                    pe=float(pe) if pe is not None and pe == pe else None,
+                )
+            )
+
+    resp = AshareMvKlineResponse(start_date=start_date, end_date=end_date, total=len(points), points=points)
+    _MV_CACHE.clear()
+    _MV_CACHE[cache_key] = (_time.time(), resp)
     return resp

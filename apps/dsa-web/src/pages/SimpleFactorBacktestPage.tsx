@@ -325,6 +325,7 @@ const SimpleFactorBacktestPage: React.FC = () => {
     };
   }, [result]);
 
+
   // 切换持有期时，重置为只展示当前持有期曲线
   useEffect(() => {
     setHiddenLines(new Set(holdDays.filter(h => String(h) !== summaryPeriod).map(h => `hd${h}`)));
@@ -852,6 +853,7 @@ const SimpleFactorBacktestPage: React.FC = () => {
     if (!startDate || !endDate) return vixCurve;
     return vixCurve.filter((p) => p.date >= startDate && p.date <= endDate);
   }, [vixCurve, brushRange, chartData]);
+
 
   // VIX 恐慌标记：单日涨幅 ≥15%、首次突破 30/40，叠加手工历史事件表（日期 YYYYMMDD）
   // desc 为事件背景/数值上下文，悬停时显示在事件名下方
@@ -1626,7 +1628,8 @@ const SimpleFactorBacktestPage: React.FC = () => {
                 )}
                 {chartData.length > 0 ? (
                   <ResponsiveContainer width="100%" height={300}>
-                    <LineChart data={chartData}>
+                    {/* syncId + syncMethod="value"：与美股恐慌曲线 tooltip 按日期联动 */}
+                    <LineChart data={chartData} syncId="capital-vix-sync" syncMethod="value">
                       <CartesianGrid strokeDasharray="3 3" stroke="#2a2a3e" />
                       <XAxis
                         dataKey="date"
@@ -1735,7 +1738,8 @@ const SimpleFactorBacktestPage: React.FC = () => {
               {visibleVixData.length > 0 && (
                 <Card title="美股恐慌曲线 (VIX)">
                   <ResponsiveContainer width="100%" height={180}>
-                    <LineChart data={visibleVixData}>
+                    {/* syncId + syncMethod="value"：与资金曲线 tooltip 按日期联动 */}
+                    <LineChart data={visibleVixData} syncId="capital-vix-sync" syncMethod="value">
                       <CartesianGrid strokeDasharray="3 3" stroke="#2a2a3e" />
                       <XAxis
                         dataKey="date"
@@ -1863,6 +1867,7 @@ const SimpleFactorBacktestPage: React.FC = () => {
                   </p>
                 </Card>
               )}
+
 
               {/* Rank IC（已隐藏） */}
               {/*

@@ -578,3 +578,21 @@ class VixCurveResponse(BaseModel):
     end_date: str
     total: int
     points: List[VixCurvePoint] = Field(default_factory=list)
+
+
+class MvKlinePoint(BaseModel):
+    date: str
+    open: float
+    high: float
+    low: float
+    close: float
+    pct_change: Optional[float] = None  # 指数日涨跌 %
+    mv: Optional[float] = None  # 总市值（万亿元）
+    pe: Optional[float] = None  # 中证全指 PE-TTM
+
+
+class AshareMvKlineResponse(BaseModel):
+    start_date: str
+    end_date: str
+    total: int
+    points: List[MvKlinePoint] = Field(default_factory=list)
