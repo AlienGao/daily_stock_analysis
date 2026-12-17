@@ -2834,8 +2834,20 @@ const StyleRatioPanel: React.FC<StyleRatioPanelProps> = ({
               )}
               {chgPct != null && (
                 <>
-                  {' '}· 区间 {chgPct > 0 ? '+' : ''}
-                  {chgPct.toFixed(1)}%
+                  {' '}· 区间{' '}
+                  <span
+                    className="font-mono"
+                    style={
+                      chgPct > 20
+                        ? { color: '#ef4444', fontWeight: 700 }
+                        : chgPct < -20
+                          ? { color: '#22c55e', fontWeight: 700 }
+                          : undefined
+                    }
+                  >
+                    {chgPct > 0 ? '+' : ''}
+                    {chgPct.toFixed(1)}%
+                  </span>
                 </>
               )}{' '}
               · 区间高 <span className="font-mono">{hi.toFixed(3)}</span>（
