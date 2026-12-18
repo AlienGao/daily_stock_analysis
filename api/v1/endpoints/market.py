@@ -44,6 +44,11 @@ from api.v1.schemas.market import (
     VixCurveResponse,
     MvKlinePoint,
     AshareMvKlineResponse,
+    IndexPeBasicItem,
+    IndexPeBasicResponse,
+    IndexPeSeriesItem,
+    IndexPeDjItem,
+    IndexPeDjResponse,
 )
 from src.services.hk_ggt_monitor_service import HkGgtMonitorService
 from src.services.hk_stock_service import HkStockService
@@ -818,4 +823,210 @@ def get_ashare_mv_kline(
     resp = AshareMvKlineResponse(start_date=start_date, end_date=end_date, total=len(points), points=points)
     _MV_CACHE.clear()
     _MV_CACHE[cache_key] = (_time.time(), resp)
+    return resp
+
+
+# ---------- 指数 PE 估值（index_dailybasic） ----------
+
+_PE_CACHE: dict = {}
+_PE_CACHE_TTL = 600  # 秒
+
+
+@router.get("/index-pe-basic", response_model=IndexPeBasicResponse)
+def get_index_pe_basic(
+    codes: str = Query(..., description="逗号分隔的指数代码，如 399006.SZ,000922.CSI"),
+    with_series: bool = Query(False, description="是否附带 pe_ttm 全历史序列（供 tooltip 按日查询）"),
+):
+    """批量返回指数最新 PE（pe/pe_ttm）及 PE-TTM 全历史分位（index_dailybasic）。
+
+    仅部分指数支持：A 股规模/风格指数（创业板指、科创50、中证1000、沪深300、中证红利等）；
+    港股/国证指数与全球指数无此数据。分位基于该指数全历史 pe_ttm 计算。
+    with_series=true 时响应含 series 字段（ts_code → [YYYYMMDD, pe_ttm] 紧凑对）。
+    """
+    import time as _time
+
+    import pandas as _pd
+
+    from data_provider.tushare_fetcher import TushareFetcher
+
+    code_list = [c.strip() for c in codes.split(",") if c.strip()]
+    if not code_list:
+        raise HTTPException(status_code=400, detail={"error": "bad_request", "message": "codes 不能为空"})
+    if len(code_list) > 10:
+        raise HTTPException(status_code=400, detail={"error": "bad_request", "message": "codes 最多 10 个"})
+    cache_key = tuple(code_list) + (with_series,)
+    cached = _PE_CACHE.get(cache_key)
+    if cached is not None and _time.time() - cached[0] < _PE_CACHE_TTL:
+        return cached[1]
+
+    api = TushareFetcher.get_instance()._api
+    if api is None:
+        raise HTTPException(status_code=500, detail={"error": "internal_error", "message": "Tushare API 未初始化"})
+
+    items: list[IndexPeBasicItem] = []
+    series_items: list[IndexPeSeriesItem] = []
+    for code in code_list:
+        try:
+            frames = []
+            offset = 0
+            while True:
+                df = api.index_dailybasic(
+                    ts_code=code, start_date="20100101", end_date="20991231", offset=offset,
+                    fields="trade_date,pe,pe_ttm",
+                )
+                if df is None or df.empty:
+                    break
+                frames.append(df)
+                if len(df) < 3000:
+                    break
+                offset += 3000
+        except Exception as exc:
+            logger.warning("index-pe-basic fetch failed for %s: %s", code, exc)
+            continue
+        if not frames:
+            continue
+        full = _pd.concat(frames).drop_duplicates("trade_date").sort_values("trade_date")
+        latest = full.iloc[-1]
+        pe_ttm_val = latest["pe_ttm"] if "pe_ttm" in full.columns else None
+        pct = None
+        if pe_ttm_val is not None and pe_ttm_val == pe_ttm_val:
+            pe_series = full["pe_ttm"].dropna()
+            if len(pe_series):
+                pct = round(float((pe_series <= pe_ttm_val).mean() * 100), 1)
+        items.append(
+            IndexPeBasicItem(
+                ts_code=code,
+                name=code,
+                trade_date=str(latest["trade_date"]),
+                pe=float(latest["pe"]) if latest["pe"] is not None and latest["pe"] == latest["pe"] else None,
+                pe_ttm=float(pe_ttm_val) if pe_ttm_val is not None and pe_ttm_val == pe_ttm_val else None,
+                pct=pct,
+            )
+        )
+        if with_series:
+            # 每个点的分位 = 该 PE 值在全历史分布中的位置（与最新值分位同口径：<= 计数占比），
+            # 用排序数组 + bisect 批量计算，与头部「当前 PE 分位」在最新日一致
+            import bisect as _bisect
+
+            pe_vals = [v for v in full["pe_ttm"] if v == v]
+            sorted_vals = sorted(pe_vals)
+            total_n = len(sorted_vals)
+            pts = []
+            for r in full.itertuples():
+                if r.pe_ttm is None or r.pe_ttm != r.pe_ttm:
+                    continue
+                pct_v = round(_bisect.bisect_right(sorted_vals, r.pe_ttm) / total_n * 100, 1) if total_n else 0.0
+                pts.append([str(r.trade_date), float(r.pe_ttm), pct_v])
+            series_items.append(IndexPeSeriesItem(ts_code=code, points=pts))
+
+    resp = IndexPeBasicResponse(items=items)
+    if with_series:
+        resp.series = series_items
+    _PE_CACHE.clear()
+    _PE_CACHE[cache_key] = (_time.time(), resp)
+    return resp
+
+
+# ---------- 指数 PE 估值（蛋卷基金快照，覆盖 tushare 不支持的指数） ----------
+
+_DJ_PE_CACHE: dict = {}
+_DJ_PE_URL = "https://danjuanfunds.com/djapi/index_eva/dj"
+_DJ_PE_HISTORY_URL = "https://danjuanfunds.com/djapi/index_eva/pe_history"
+_DJ_HEADERS = {"User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)"}
+
+
+@router.get("/index-pe-dj", response_model=IndexPeDjResponse)
+def get_index_pe_dj(
+    codes: str = Query(..., description="逗号分隔的蛋卷指数代码，如 CSIH30533,CSIH11136"),
+    with_history: bool = Query(False, description="是否附带周频 PE 历史序列（day=all，约 10 年）"),
+):
+    """蛋卷基金指数估值快照：PE/PB 及自 begin_at 起的分位（一般约 10 年口径）。
+
+    覆盖 tushare index_dailybasic 不支持的指数：中概互联50（CSIH30533）、中国互联（CSIH11136）等。
+    PE 为成份股加权口径（与万得一致），与中证官网总股本加权数值存在差异。
+    每日更新一次，后端缓存 600 秒。with_history=true 时响应含 history 字段
+    （蛋卷 pe_history 接口，周频采样，point 格式 [YYYYMMDD, pe, 分位%]，分位按该周频序列 <= 计数占比）。
+    """
+    import bisect as _bisect
+    import json as _json
+    import time as _time
+    from urllib.request import Request, urlopen
+
+    code_list = [c.strip().upper() for c in codes.split(",") if c.strip()]
+    if not code_list:
+        raise HTTPException(status_code=400, detail={"error": "bad_request", "message": "codes 不能为空"})
+    if len(code_list) > 10:
+        raise HTTPException(status_code=400, detail={"error": "bad_request", "message": "codes 最多 10 个"})
+    cache_key = tuple(code_list) + (with_history,)
+    cached = _DJ_PE_CACHE.get(cache_key)
+    if cached is not None and _time.time() - cached[0] < _PE_CACHE_TTL:
+        return cached[1]
+
+    def _dj_get(path: str, timeout: int = 15):
+        req = Request(_DJ_PE_URL.replace("/index_eva/dj", path), headers=_DJ_HEADERS)
+        with urlopen(req, timeout=timeout) as f:
+            return _json.loads(f.read().decode("utf-8"))
+
+    try:
+        payload = _dj_get("/index_eva/dj")
+    except Exception as exc:
+        logger.warning("index-pe-dj fetch failed: %s", exc)
+        raise HTTPException(status_code=502, detail={"error": "upstream_error", "message": f"蛋卷接口请求失败: {exc}"})
+
+    raw = {it.get("index_code"): it for it in (payload.get("data") or {}).get("items") or []}
+
+    def _fmt(ms) -> Optional[str]:
+        try:
+            return date.fromtimestamp(ms / 1000).isoformat() if ms else None
+        except Exception:
+            return None
+
+    items: list[IndexPeDjItem] = []
+    history_items: list[IndexPeSeriesItem] = []
+    for code in code_list:
+        it = raw.get(code)
+        if not it:
+            continue
+        pe = it.get("pe")
+        pe_pct = it.get("pe_percentile")
+        pb = it.get("pb")
+        pb_pct = it.get("pb_percentile")
+        items.append(
+            IndexPeDjItem(
+                index_code=code,
+                name=it.get("name") or code,
+                date=_fmt(it.get("ts")) or "",
+                pe=float(pe) if pe else None,
+                pe_pct=round(float(pe_pct) * 100, 2) if pe_pct is not None else None,
+                pct_begin=_fmt(it.get("begin_at")),
+                pb=float(pb) if pb else None,
+                pb_pct=round(float(pb_pct) * 100, 2) if pb_pct is not None else None,
+            )
+        )
+        if with_history:
+            try:
+                hp = _dj_get(f"/index_eva/pe_history/{code}?day=all")
+                rows = (hp.get("data") or {}).get("index_eva_pe_growths") or []
+                vals = sorted(float(r["pe"]) for r in rows if r.get("pe") is not None)
+                total_n = len(vals)
+                pts = []
+                for r in rows:
+                    if r.get("pe") is None:
+                        continue
+                    ts_ms = r.get("ts")
+                    if not ts_ms:
+                        continue
+                    d = date.fromtimestamp(ts_ms / 1000)
+                    pct_v = round(_bisect.bisect_right(vals, float(r["pe"])) / total_n * 100, 1) if total_n else 0.0
+                    pts.append([d.strftime("%Y%m%d"), float(r["pe"]), pct_v])
+                pts.sort(key=lambda x: x[0])
+                history_items.append(IndexPeSeriesItem(ts_code=code, points=pts))
+            except Exception as exc:
+                logger.warning("index-pe-dj history fetch failed for %s: %s", code, exc)
+
+    resp = IndexPeDjResponse(items=items)
+    if with_history:
+        resp.history = history_items
+    _DJ_PE_CACHE.clear()
+    _DJ_PE_CACHE[cache_key] = (_time.time(), resp)
     return resp

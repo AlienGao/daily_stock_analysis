@@ -4,6 +4,8 @@ import { cn } from '../../utils/cn';
 interface CardProps {
   title?: string;
   subtitle?: string;
+  /** 标题行右侧插槽（如操作按钮），与标题同行、右对齐 */
+  extra?: React.ReactNode;
   children: React.ReactNode;
   className?: string;
   style?: React.CSSProperties;
@@ -18,6 +20,7 @@ interface CardProps {
 export const Card: React.FC<CardProps> = ({
   title,
   subtitle,
+  extra,
   children,
   className = '',
   style,
@@ -44,10 +47,13 @@ export const Card: React.FC<CardProps> = ({
     return (
       <div className={cn(variantStyles.gradient, className)} style={style}>
         <div className={cn('gradient-border-card-inner', paddingStyles[padding])}>
-          {(title || subtitle) && (
-            <div className="mb-3">
-              {subtitle ? <span className="label-uppercase">{subtitle}</span> : null}
-              {title ? <h3 className="mt-1 text-lg font-semibold text-foreground">{title}</h3> : null}
+          {(title || subtitle || extra) && (
+            <div className="mb-3 flex items-start justify-between gap-3">
+              <div>
+                {subtitle ? <span className="label-uppercase">{subtitle}</span> : null}
+                {title ? <h3 className="mt-1 text-lg font-semibold text-foreground">{title}</h3> : null}
+              </div>
+              {extra}
             </div>
           )}
           {children}
@@ -61,10 +67,13 @@ export const Card: React.FC<CardProps> = ({
       style={style}
       className={cn('rounded-2xl', variantStyles[variant], hoverStyles, paddingStyles[padding], className)}
     >
-      {(title || subtitle) && (
-        <div className="mb-3">
-          {subtitle ? <span className="label-uppercase">{subtitle}</span> : null}
-          {title ? <h3 className="mt-1 text-lg font-semibold text-foreground">{title}</h3> : null}
+      {(title || subtitle || extra) && (
+        <div className="mb-3 flex items-start justify-between gap-3">
+          <div>
+            {subtitle ? <span className="label-uppercase">{subtitle}</span> : null}
+            {title ? <h3 className="mt-1 text-lg font-semibold text-foreground">{title}</h3> : null}
+          </div>
+          {extra}
         </div>
       )}
       {children}

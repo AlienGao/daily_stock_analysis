@@ -17,6 +17,8 @@ import {
   fetchIndustryMarginStocks,
   fetchIndustryMarginTrend,
   fetchIndustryTrend,
+  fetchIndexPeBasic,
+  fetchIndexPeDj,
   fetchNavOverview,
   fetchPortfolioIndustry,
   fetchPortfolioTop,
@@ -37,6 +39,8 @@ import {
   type PublicFundPortfolioTopItem,
   type PublicFundPortfolioTopResponse,
   type PublicFundStyleRatioResponse,
+  type IndexPeBasicItem,
+  type IndexPeDjItem,
 } from '../api/publicFund';
 
 const fmtYi = (yuan: number | null | undefined) => {
@@ -2291,9 +2295,43 @@ const MarginSignalBoard: React.FC<{
 const _STYLE_RATIO_STALE_MS = 5 * 60_000;
 const styleRatioCacheMap: Record<string, { resp: PublicFundStyleRatioResponse; ts: number }> = {};
 
+// 指数 PE 估值缓存（ts_code → 数据；null=后端确认不支持），跨面板共享避免重复请求
+const indexPeCacheMap: Record<string, IndexPeBasicItem | null> = {};
+// 指数 PE 历史序列缓存（ts_code → { YYYY-MM-DD → [pe_ttm, 全史分位%] }），供 tooltip 按日查询
+const indexPeSeriesCacheMap: Record<string, Record<string, [number, number]>> = {};
+
+// 蛋卷基金估值快照缓存（面板代码 → 数据；null=蛋卷也没有），tushare 不支持的指数（中概互联等）走这里
+const indexPeDjCacheMap: Record<string, IndexPeDjItem | null> = {};
+// 面板指数代码 → 蛋卷 index_code 映射
+const DJ_INDEX_CODE_MAP: Record<string, string> = {
+  'H30533.CSI': 'CSIH30533', // 中概互联50
+  'H11136.CNI': 'CSIH11136', // 中国互联网
+};
+
 // 日期归一化：兼容 YYYYMMDD / YYYY-MM-DD
 const normDate = (s: string): string =>
   s.includes('-') ? s : `${s.slice(0, 4)}-${s.slice(4, 6)}-${s.slice(6, 8)}`;
+
+// PE 序列按日查询：先精确匹配，落空则回退最近一个 ≤8 天前的采样点（蛋卷序列为周频）
+const lookupPePoint = (
+  m: Record<string, [number, number]> | undefined,
+  d: string,
+): [number, number] | undefined => {
+  if (!m) return undefined;
+  if (m[d]) return m[d];
+  const target = new Date(d).getTime();
+  if (!Number.isFinite(target)) return undefined;
+  let best: [number, number] | undefined;
+  let bestGap = 8 * 86_400_000;
+  for (const k of Object.keys(m)) {
+    const gap = target - new Date(k).getTime();
+    if (gap >= 0 && gap < bestGap) {
+      bestGap = gap;
+      best = m[k];
+    }
+  }
+  return best;
+};
 
 // 默认视图：近 1 年（按交易日日期推算起点），完整数据仍可滚轮缩放查看
 // 泛化版 windowViewOf：按任意年数推算视图窗口（起点=最早满足 cutoff 的交易日，终点=最新）
@@ -2507,6 +2545,81 @@ const StyleRatioPanel: React.FC<StyleRatioPanelProps> = ({
       alive = false;
     };
   }, [cacheKey, codeA, codeB]);
+
+  // 指数 PE 估值（分子/分母能取到的才显示，港股/全球指数后端不返回）；附带历史序列供 tooltip 按日查询
+  const [peInfo, setPeInfo] = useState<Record<string, IndexPeBasicItem | null> | null>(null);
+  const [peSeries, setPeSeries] = useState<Record<string, Record<string, [number, number]>> | null>(null);
+  useEffect(() => {
+    const codes = [codeA, codeB];
+    const apply = () => {
+      setPeInfo(Object.fromEntries(codes.map((c) => [c, indexPeCacheMap[c] ?? null])));
+      setPeSeries(
+        Object.fromEntries(codes.map((c) => [c, indexPeSeriesCacheMap[c] ?? null])) as Record<
+          string,
+          Record<string, [number, number]>
+        >,
+      );
+    };
+    apply();
+    const missing = codes.filter((c) => !(c in indexPeCacheMap));
+    if (!missing.length) return;
+    let alive = true;
+    fetchIndexPeBasic(missing, true)
+      .then((r) => {
+        for (const it of r.items) indexPeCacheMap[it.ts_code] = it;
+        for (const s of r.series ?? []) {
+          indexPeSeriesCacheMap[s.ts_code] = Object.fromEntries(
+            s.points.map(([d, v, p]) => [normDate(d), [v, p]]),
+          );
+        }
+        for (const c of missing) if (!(c in indexPeCacheMap)) indexPeCacheMap[c] = null;
+        if (alive) apply();
+      })
+      .catch(() => {
+        for (const c of missing) indexPeCacheMap[c] = null;
+        if (alive) apply();
+      });
+    return () => {
+      alive = false;
+    };
+  }, [codeA, codeB]);
+
+  // 蛋卷估值快照（中概互联等 tushare 不支持的指数）：PE + 自 begin_at 起的分位（一般约 10 年口径）
+  const [peDjInfo, setPeDjInfo] = useState<Record<string, IndexPeDjItem | null> | null>(null);
+  useEffect(() => {
+    const panelCodes = [codeA, codeB].filter((c) => DJ_INDEX_CODE_MAP[c]);
+    if (!panelCodes.length) {
+      setPeDjInfo(null);
+      return;
+    }
+    const apply = () => {
+      setPeDjInfo(Object.fromEntries(panelCodes.map((c) => [c, indexPeDjCacheMap[c] ?? null])));
+    };
+    apply();
+    const missing = panelCodes.filter((c) => !(c in indexPeDjCacheMap));
+    if (!missing.length) return;
+    let alive = true;
+    fetchIndexPeDj(missing.map((c) => DJ_INDEX_CODE_MAP[c]), true)
+      .then((r) => {
+        const byDj = Object.fromEntries(r.items.map((it) => [it.index_code, it]));
+        for (const c of missing) indexPeDjCacheMap[c] = byDj[DJ_INDEX_CODE_MAP[c]] ?? null;
+        for (const s of r.history ?? []) {
+          const panelCode = missing.find((c) => DJ_INDEX_CODE_MAP[c] === s.ts_code);
+          if (!panelCode) continue;
+          indexPeSeriesCacheMap[panelCode] = Object.fromEntries(
+            s.points.map(([d, v, p]) => [normDate(String(d)), [Number(v), Number(p)]]),
+          );
+        }
+        if (alive) apply();
+      })
+      .catch(() => {
+        for (const c of missing) indexPeDjCacheMap[c] = null;
+        if (alive) apply();
+      });
+    return () => {
+      alive = false;
+    };
+  }, [codeA, codeB]);
 
   // 视图窗口（滚轮缩放 / 拖拽平移），默认展示近 1 年；双击切换全量 ↔ 默认
   const [view, setView] = useState<{ s: number; e: number } | null>(
@@ -2856,6 +2969,27 @@ const StyleRatioPanel: React.FC<StyleRatioPanelProps> = ({
               · 区间高 <span className="font-mono">{hi.toFixed(3)}</span>（
               {viewData[hiIdx]?.date}）低 <span className="font-mono">{lo.toFixed(3)}</span>（
               {viewData[loIdx]?.date}）
+              {peInfo &&
+                [codeA, codeB].map((c, i) => {
+                  const dj = peDjInfo?.[c];
+                  const it = dj ? { pe_ttm: dj.pe, pct: dj.pe_pct } : peInfo[c];
+                  if (!it?.pe_ttm) return null;
+                  return (
+                    <span key={c} className="whitespace-nowrap">
+                      {' '}· {i === 0 ? nameA : nameB} PE{' '}
+                      <span className="font-mono">{it.pe_ttm.toFixed(1)}</span>
+                      {it.pct != null && (
+                        <>
+                          （{dj ? '近10年分位' : '分位'}{' '}
+                          <span className="font-mono" style={pctStyle(it.pct)}>
+                            {it.pct.toFixed(it.pct < 1 ? 1 : 0)}%
+                          </span>
+                          ）
+                        </>
+                      )}
+                    </span>
+                  );
+                })}
             </span>
           </span>
           {zoomed && (
@@ -2997,9 +3131,52 @@ const StyleRatioPanel: React.FC<StyleRatioPanelProps> = ({
                     </div>
                   )}
                   <div style={{ color: '#aaa', fontSize: 11 }}>
-                    {nameA} {row.aPct != null ? `${row.aPct > 0 ? '+' : ''}${row.aPct.toFixed(2)}%` : '--'}
-                    {' · '}{nameB} {row.bPct != null ? `${row.bPct > 0 ? '+' : ''}${row.bPct.toFixed(2)}%` : '--'}
+                    {nameA}{' '}
+                    <span
+                      style={{
+                        color:
+                          row.aPct == null || row.aPct === 0 ? '#aaa' : row.aPct > 0 ? '#ef4444' : '#22c55e',
+                      }}
+                    >
+                      {row.aPct != null ? `${row.aPct > 0 ? '+' : ''}${row.aPct.toFixed(2)}%` : '--'}
+                    </span>
+                    {' · '}
+                    {nameB}{' '}
+                    <span
+                      style={{
+                        color:
+                          row.bPct == null || row.bPct === 0 ? '#aaa' : row.bPct > 0 ? '#ef4444' : '#22c55e',
+                      }}
+                    >
+                      {row.bPct != null ? `${row.bPct > 0 ? '+' : ''}${row.bPct.toFixed(2)}%` : '--'}
+                    </span>
                   </div>
+                  {(() => {
+                    // 当日 PE 及全史分位（A股指数=日频全史；蛋卷指数=周频近10年，取最近采样点）
+                    if (!peSeries) return null;
+                    const d = String(label ?? '');
+                    const entries = [codeA, codeB]
+                      .map((c, i) => ({ it: lookupPePoint(peSeries[c], d), label: i === 0 ? nameA : nameB }))
+                      .filter((e) => e.it != null);
+                    if (!entries.length) return null;
+                    return (
+                      <div style={{ color: '#aaa', fontSize: 11, marginTop: 2 }}>
+                        {entries.map((e, i) => (
+                          <span key={e.label}>
+                            {i > 0 && ' · '}
+                            {e.label} PE{' '}
+                            <span style={{ color: '#ddd', fontFamily: 'monospace' }}>{e.it![0].toFixed(1)}</span>
+                            {e.it![1] != null && (
+                              <>
+                                {' '}（分位{' '}
+                                <span style={pctStyle(e.it![1])}>{e.it![1].toFixed(0)}%</span>）
+                              </>
+                            )}
+                          </span>
+                        ))}
+                      </div>
+                    );
+                  })()}
                 </div>
               );
             }}
@@ -3429,7 +3606,40 @@ const AshareMvBoard: React.FC = () => {
 
   if (error) return null;
   return (
-    <Card title="A股总市值走势（近 20 年，中证全指）">
+    <Card
+      title="A股总市值走势（近 20 年，中证全指）"
+      extra={
+        <div className="flex items-center gap-2">
+          <Button
+            size="xsm"
+            variant={drawMode ? 'primary' : 'outline'}
+            onClick={() => {
+              setDrawMode((v) => !v);
+              setDeleteLineMode(false);
+            }}
+          >
+            {drawMode ? '完成画线' : '画线'}
+          </Button>
+          {drawLines.length > 0 && (
+            <>
+              <Button
+                size="xsm"
+                variant={deleteLineMode ? 'danger' : 'danger-subtle'}
+                onClick={() => {
+                  setDeleteLineMode((v) => !v);
+                  setDrawMode(false);
+                }}
+              >
+                {deleteLineMode ? '退出删线' : '删线'}
+              </Button>
+              <Button size="xsm" variant="danger-subtle" onClick={clearDrawLines}>
+                清除 {drawLines.length} 条
+              </Button>
+            </>
+          )}
+        </div>
+      }
+    >
       {stats && (
         <div className="mb-1 flex flex-wrap items-baseline gap-x-4 gap-y-1 text-xs">
           <span className="text-secondary-text">
@@ -3479,41 +3689,12 @@ const AshareMvBoard: React.FC = () => {
           )}
         </div>
       )}
-      <div className="mb-1 flex items-center gap-2">
-        <Button
-          size="xsm"
-          variant={drawMode ? 'primary' : 'outline'}
-          onClick={() => {
-            setDrawMode((v) => !v);
-            setDeleteLineMode(false);
-          }}
-        >
-          {drawMode ? '完成画线' : '画线'}
-        </Button>
-        {drawLines.length > 0 && (
-          <>
-            <Button
-              size="xsm"
-              variant={deleteLineMode ? 'danger' : 'danger-subtle'}
-              onClick={() => {
-                setDeleteLineMode((v) => !v);
-                setDrawMode(false);
-              }}
-            >
-              {deleteLineMode ? '退出删线' : '删线'}
-            </Button>
-            <Button size="xsm" variant="danger-subtle" onClick={clearDrawLines}>
-              清除 {drawLines.length} 条
-            </Button>
-          </>
-        )}
-        {drawMode && (
-          <span className="text-tertiary-text text-xs">在图上点击两个点画一条线，可连续画多段</span>
-        )}
-        {deleteLineMode && (
-          <span className="text-tertiary-text text-xs">点击图中要删除的线（红色加粗），可连续删多条</span>
-        )}
-      </div>
+      {drawMode && (
+        <div className="mb-1 text-tertiary-text text-xs">在图上点击两个点画一条线，可连续画多段</div>
+      )}
+      {deleteLineMode && (
+        <div className="mb-1 text-tertiary-text text-xs">点击图中要删除的线（红色加粗），可连续删多条</div>
+      )}
       {rows ? (
         <CandlestickMiniChart
           data={rows.map((r) => ({ date: r.date, price: r.close, open: r.open, high: r.high, low: r.low }))}
@@ -3557,6 +3738,7 @@ type StylePanelConfig = {
   quantileLevels: [number, number];
   showRollPct?: boolean; // 是否展示 3 年滚动分位副曲线（默认 false）
   dropMarks?: boolean; // 是否标注单日下跌超 20% 的点位（默认 false）
+  hidden?: boolean; // 隐藏面板（配置保留便于恢复）
   lineColor: string;
 };
 const STYLE_PANELS: StylePanelConfig[] = [
@@ -3594,6 +3776,7 @@ const STYLE_PANELS: StylePanelConfig[] = [
     lineColor: '#34d399',
   },
   {
+    // 暂时隐藏（保留配置便于恢复）
     key: 'HKTECH|DXY.ECB',
     title: '恒生科技 / 美元指数',
     nameA: '恒生科技',
@@ -3603,6 +3786,7 @@ const STYLE_PANELS: StylePanelConfig[] = [
     codeB: 'DXY.ECB',
     quantileLevels: [0.1, 0.9] as [number, number],
     lineColor: '#f472b6',
+    hidden: true,
   },
   {
     key: '987018.CNI|DXY.ECB',
@@ -3614,6 +3798,17 @@ const STYLE_PANELS: StylePanelConfig[] = [
     codeB: 'DXY.ECB',
     quantileLevels: [0.1, 0.9] as [number, number],
     lineColor: '#22d3ee',
+  },
+  {
+    key: 'H30533.CSI|DXY.ECB',
+    title: '中概互联 / 美元指数',
+    nameA: '中概互联',
+    nameB: '美元指数',
+    note: '比值升 = 中概互联上涨 + 美元走弱，降反之',
+    codeA: 'H30533.CSI',
+    codeB: 'DXY.ECB',
+    quantileLevels: [0.1, 0.9] as [number, number],
+    lineColor: '#a3e635',
   },
   {
     key: 'IXIC|VIX.TS',
@@ -3694,8 +3889,8 @@ const PublicFundPage: React.FC = () => {
       if (p.p1 != null && p.p3 != null) return (p.p1 + p.p3) / 2;
       return p.p1 ?? p.p3;
     };
-    const ranked = STYLE_PANELS.filter((p) => rankOf(p.key) != null);
-    const rest = STYLE_PANELS.filter((p) => rankOf(p.key) == null);
+    const ranked = STYLE_PANELS.filter((p) => !p.hidden && rankOf(p.key) != null);
+    const rest = STYLE_PANELS.filter((p) => !p.hidden && rankOf(p.key) == null);
     ranked.sort((a, b) => (rankOf(a.key) as number) - (rankOf(b.key) as number));
     return [...ranked, ...rest];
   }, [stylePcts]);

@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """Market statistics API schemas."""
 
-from typing import Dict, List, Optional
+from typing import Dict, List, Optional, Union
 
 from pydantic import BaseModel, Field
 
@@ -596,3 +596,42 @@ class AshareMvKlineResponse(BaseModel):
     end_date: str
     total: int
     points: List[MvKlinePoint] = Field(default_factory=list)
+
+
+class IndexPeBasicItem(BaseModel):
+    ts_code: str
+    name: str
+    trade_date: str  # 最新交易日 YYYYMMDD
+    pe: Optional[float] = None  # 静态 PE
+    pe_ttm: Optional[float] = None  # PE-TTM
+    pct: Optional[float] = None  # PE-TTM 全历史分位 %（0-100）
+
+
+class IndexPeSeriesItem(BaseModel):
+    ts_code: str
+    # [YYYYMMDD, pe_ttm, 全史分位%] 紧凑对（null/NaN 已剔除）
+    points: List[List[Union[str, float]]] = Field(default_factory=list)
+
+
+class IndexPeBasicResponse(BaseModel):
+    items: List[IndexPeBasicItem] = Field(default_factory=list)
+    series: List[IndexPeSeriesItem] = Field(default_factory=list)  # with_series=true 时返回
+
+
+class IndexPeDjItem(BaseModel):
+    """蛋卷基金指数估值快照（覆盖 tushare 不支持的指数，如中概互联50）"""
+
+    index_code: str  # 蛋卷代码，如 CSIH30533
+    name: str
+    date: str  # 数据日期 YYYY-MM-DD
+    pe: Optional[float] = None
+    pe_pct: Optional[float] = None  # PE 分位 %（0-100，自 begin_at 起算，一般约 10 年）
+    pct_begin: Optional[str] = None  # 分位起算日期 YYYY-MM-DD
+    pb: Optional[float] = None
+    pb_pct: Optional[float] = None  # PB 分位 %（0-100）
+
+
+class IndexPeDjResponse(BaseModel):
+    items: List[IndexPeDjItem] = Field(default_factory=list)
+    # with_history=true 时返回：周频 PE 历史序列（蛋卷 pe_history，day=all 约 10 年）
+    history: List[IndexPeSeriesItem] = Field(default_factory=list)

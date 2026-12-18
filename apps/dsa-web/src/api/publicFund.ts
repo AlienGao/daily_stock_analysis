@@ -374,3 +374,56 @@ export async function fetchAshareMvKline(start: string, end: string): Promise<As
   });
   return resp.data;
 }
+
+export type IndexPeBasicItem = {
+  ts_code: string;
+  name: string;
+  trade_date: string; // YYYYMMDD
+  pe: number | null; // 静态 PE
+  pe_ttm: number | null; // PE-TTM
+  pct: number | null; // PE-TTM 全历史分位 %（0-100）
+};
+
+export type IndexPeBasicResponse = {
+  items: IndexPeBasicItem[];
+  series?: IndexPeSeriesItem[]; // with_series=true 时返回
+};
+
+export type IndexPeSeriesItem = {
+  ts_code: string;
+  points: Array<[string, number, number]>; // [YYYYMMDD, pe_ttm, 全史分位%]
+};
+
+/** 批量指数 PE 估值（index_dailybasic，仅 A 股规模/风格指数支持）；withSeries 附带全历史序列 */
+export async function fetchIndexPeBasic(codes: string[], withSeries = false): Promise<IndexPeBasicResponse> {
+  const resp = await apiClient.get<IndexPeBasicResponse>('/api/v1/market/index-pe-basic', {
+    params: { codes: codes.join(','), ...(withSeries ? { with_series: true } : {}) },
+    timeout: 120_000,
+  });
+  return resp.data;
+}
+
+export type IndexPeDjItem = {
+  index_code: string; // 蛋卷代码，如 CSIH30533
+  name: string;
+  date: string; // YYYY-MM-DD
+  pe: number | null;
+  pe_pct: number | null; // PE 分位 %（0-100，自 begin_at 起算，一般约 10 年）
+  pct_begin: string | null;
+  pb: number | null;
+  pb_pct: number | null;
+};
+
+export type IndexPeDjResponse = {
+  items: IndexPeDjItem[];
+  history?: IndexPeSeriesItem[]; // with_history=true 时返回：周频 PE 历史序列（约 10 年）
+};
+
+/** 蛋卷基金指数估值快照（覆盖 tushare 不支持的指数，如中概互联50 CSIH30533）；withHistory 附带周频 PE 历史序列 */
+export async function fetchIndexPeDj(codes: string[], withHistory = false): Promise<IndexPeDjResponse> {
+  const resp = await apiClient.get<IndexPeDjResponse>('/api/v1/market/index-pe-dj', {
+    params: { codes: codes.join(','), ...(withHistory ? { with_history: true } : {}) },
+    timeout: 30_000,
+  });
+  return resp.data;
+}
