@@ -1,6 +1,6 @@
 import type React from 'react';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { Input, Segmented, Select, Table } from 'antd';
+import { Input, Segmented, Select, Slider, Table } from 'antd';
 import type { ColumnsType } from 'antd/es/table';
 import { pinyin } from 'pinyin-pro';
 import { Brush, Legend, Line, LineChart, ReferenceDot, ReferenceLine, ResponsiveContainer, Tooltip, XAxis, YAxis } from 'recharts';
@@ -19,6 +19,7 @@ import {
   fetchIndustryTrend,
   fetchIndexPeBasic,
   fetchIndexPeDj,
+  fetchIndexClose,
   fetchNavOverview,
   fetchPortfolioIndustry,
   fetchPortfolioTop,
@@ -841,6 +842,32 @@ const MarginTrendBrush: React.FC<{
   />
 );
 
+// ETF 融资余额趋势图的时间窗口滑块：antd Slider range 受控，替代 recharts Brush
+// （Brush 的受控 startIndex/endIndex 在数据热切换时内部状态错位回全量；Slider + data 切片完全确定性）
+const EtfMarginSlider: React.FC<{
+  dates: string[];
+  range: { startIndex: number; endIndex: number } | null;
+  onChange: (r: { startIndex: number; endIndex: number }) => void;
+}> = ({ dates, range, onChange }) => (
+  <Slider
+    range
+    min={0}
+    max={Math.max(dates.length - 1, 1)}
+    step={1}
+    value={[range?.startIndex ?? 0, range?.endIndex ?? Math.max(dates.length - 1, 1)]}
+    onChange={(v) => {
+      if (Array.isArray(v) && v[1] >= v[0]) onChange({ startIndex: v[0], endIndex: v[1] });
+    }}
+    tooltip={{ formatter: (v) => dates[Number(v)] ?? '' }}
+    styles={{
+      rail: { background: '#1a1a2e' },
+      track: { background: '#38bdf8' },
+      handle: { borderColor: '#38bdf8' },
+    }}
+    className="mt-1"
+  />
+);
+
 // 线性插值分位数（0~1）
 const _percentile = (values: number[], p: number): number | null => {
   if (values.length === 0) return null;
@@ -887,13 +914,18 @@ const MarginTrendTooltip: React.FC<{
       const name = String(item.name ?? '');
       const row = item.payload ?? {};
       const num = (v: unknown): number | null => (typeof v === 'number' ? v : null);
+      const isMargin = name === '融资余额';
       return {
         name,
         color: item.color ?? '#ddd',
-        value: num(row.value ?? row[name]),
-        chg: num(row[`${name}__chg`] ?? row.chg),
-        monthChg: num(row[`${name}__monthChg`] ?? row.monthChg),
-        monthPct: num(row[`${name}__monthPct`] ?? row.monthPct),
+        value: num(item.value ?? row.value ?? row[name]),
+        chg: isMargin ? num(row[`${name}__chg`] ?? row.chg) : null,
+        monthChg: isMargin ? num(row[`${name}__monthChg`] ?? row.monthChg) : null,
+        monthPct: isMargin ? num(row[`${name}__monthPct`] ?? row.monthPct) : null,
+        idxPct: num(row.idxPct),
+        peVal: num(row.peVal),
+        pePct: num(row.pePct),
+        peSrc: typeof row.peSrc === 'string' ? (row.peSrc as 'tushare' | 'dj') : null,
       };
     })
     .filter((r) => r.value != null);
@@ -912,8 +944,15 @@ const MarginTrendTooltip: React.FC<{
       {rows.map((r) => (
         <div key={r.name}>
           <div style={{ color: r.color }}>
-            {r.name}：{r.value!.toLocaleString('zh-CN', { maximumFractionDigits: 0 })} 亿
+            {r.name}：
+            {r.name === '融资余额'
+              ? `${r.value!.toLocaleString('zh-CN', { maximumFractionDigits: 0 })} 亿`
+              : r.value!.toLocaleString('zh-CN', { maximumFractionDigits: 2 })}
             {r.chg != null ? `（${r.chg > 0 ? '+' : ''}${r.chg.toFixed(2)}%）` : ''}
+            {r.chg == null && r.idxPct != null ? `（历史分位 ${r.idxPct.toFixed(0)}%）` : ''}
+            {r.chg == null && r.peVal != null
+              ? ` · PE ${r.peVal.toFixed(1)}（${r.peSrc === 'dj' ? '近10年' : '全史'}分位 ${r.pePct != null ? `${r.pePct.toFixed(0)}%` : '--'}）`
+              : ''}
           </div>
           {r.monthChg != null && (
             <div style={{ color: r.monthChg > 0 ? '#ef4444' : '#22c55e', paddingLeft: 8, fontSize: 11 }}>
@@ -1204,11 +1243,88 @@ export type EtfTrendCandidate = {
 };
 type EtfTrendSel = { kind: 'summary' } | { kind: 'etf'; key: string; codes: string[] };
 
+// 合并指数标签 → 指数代码（融资余额曲线叠加宽基走势用；映射不到的指数不叠加）
+const INDEX_LABEL_CODE_MAP: Record<string, string> = {
+  沪深300: '000300.SH',
+  上证50: '000016.SH',
+  上证180: '000010.SH',
+  中证500: '000905.SH',
+  中证800: '000906.SH',
+  中证1000: '000852.SH',
+  中证2000: '932000.CSI',
+  中证A500: '000510.SH',
+  中证A50: '930050.CSI',
+  中证100: '000903.SH',
+  科创50: '000688.SH',
+  科创100: '000698.SH',
+  科创综指: '000680.SH',
+  创业板50: '399673.SZ',
+  创业板: '399006.SZ',
+  深证100: '399330.SZ',
+  北证50: '899050.BJ',
+  双创: '931643.CSI',
+  恒生: 'HSI',
+  恒生科技: 'HKTECH',
+  恒生互联网: 'H30455.CSI',
+  中概互联: 'H30533.CSI',
+  纳斯达克100: 'NDX',
+  标普500: 'SPX',
+  // 行业主题（键=两融合并行名称；代码为该行业 ETF 实际跟踪的主流指数，tushare index_daily 全部可得）
+  半导体: 'H30184.CSI',
+  证券: '399975.SZ',
+  芯片: '980017.SZ',
+  机器人: '930822.CSI',
+  通信: '931160.CSI',
+  创新药: '931152.CSI',
+  医疗: '399989.SZ',
+  人工智能: '931071.CSI',
+  军工: '399967.SZ',
+  消费: '000932.SH',
+  '有色金属(行业)': '930708.CSI',
+  医药: '000933.SH',
+  黄金产业: '931238.CSI',
+  游戏: '930901.CSI',
+  银行: '399986.SZ',
+  光伏: '931151.CSI',
+  新能源车: '930997.CSI',
+  电池: '931719.CSI',
+  化工: '000813.CSI',
+  养殖: '930707.CSI',
+  电力: 'H30199.CSI',
+  房地产: '931775.CSI',
+  云计算: '930851.CSI',
+  传媒: '399971.SZ',
+  新能源: '399941.SZ',
+};
+// 指数收盘价缓存：code → { byDate, ts }（10 分钟保鲜）
+const indexCloseCache = new Map<string, { byDate: Map<string, number>; ts: number }>();
+const _INDEX_CLOSE_STALE_MS = 10 * 60_000;
+
+// 宽基 PE 支持：tushare index_dailybasic 有全史日频序列的指数 / 仅有蛋卷快照的指数
+const TUSHARE_PE_CODES = new Set([
+  '000300.SH', '000016.SH', '000905.SH', '000852.SH', '932000.CSI',
+  '000510.SH', '399006.SZ', '399673.SZ', '000688.SH',
+  // 行业指数（index_dailybasic 有全史日频 PE）
+  'H30184.CSI', // 半导体
+  '399975.SZ', // 证券
+  '399967.SZ', // 军工
+  '399986.SZ', // 银行
+]);
+const DJ_SNAPSHOT_PE_CODES = new Set([
+  '399330.SZ', '000010.SH', // 深证100 / 上证180（蛋卷近10年分位，无序列）
+  '399989.SZ', // 医疗
+  '399971.SZ', // 传媒
+]); // 蛋卷快照（近10年分位，无序列）
+// tushare PE 全史序列缓存：ts_code → { YYYY-MM-DD → [pe_ttm, 全史分位%] }
+const wjPeSeriesCache = new Map<string, Map<string, [number, number]>>();
+// 蛋卷快照 PE 缓存：ts_code → { pe, pct }
+const wjPeDjCache = new Map<string, { pe: number; pct: number }>();
+
 const EtfMarginTrendChart: React.FC<{
   candidates: EtfTrendCandidate[];
   merged: boolean;
   topGroup: string; // 顶部网格当前分组 Tab（分类合计跟随它，不可在图表内切换）
-  selRequest?: { name: string; ts: number } | null; // 信号 chip 点击请求：切换到对应合并指数并滚动到本图
+  selRequest?: { name: string; ts: number; scroll?: boolean } | null; // 外部点击请求（信号 chip / 网格行）切换到对应合并指数；scroll=false 不滚动
 }> = ({ candidates, merged, topGroup, selRequest }) => {
   const [sel, setSel] = useState<EtfTrendSel>({ kind: 'summary' });
   const selKey = sel.kind === 'etf' ? `codes:${[...sel.codes].sort().join(',')}` : `group:${topGroup}`;
@@ -1269,13 +1385,113 @@ const EtfMarginTrendChart: React.FC<{
     selReqTsRef.current = selRequest.ts;
     const cand = candidates.find((c) => c.label === selRequest.name);
     if (cand) setSel({ kind: 'etf', key: cand.key, codes: cand.codes });
-    rootRef.current?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    if (selRequest.scroll !== false) rootRef.current?.scrollIntoView({ behavior: 'smooth', block: 'center' });
   }, [selRequest, candidates]);
 
-  // 数据/分组变化后默认刷选近 3 个月
+  // 数据/分组变化后默认刷选近 1 年
   useEffect(() => {
     setBrushRange(resp ? _defaultBrushRange(resp.dates) : null);
   }, [resp]);
+
+  // 叠加指数走势：选中具体合并指数且标签能映射到指数代码时，拉取指数收盘序列（右轴，起点=100）
+  const [idxSeries, setIdxSeries] = useState<{ label: string; byDate: Map<string, number> } | null>(null);
+  const respStartDate = resp?.start_date;
+  useEffect(() => {
+    if (sel.kind !== 'etf') {
+      setIdxSeries(null);
+      return;
+    }
+    const cand = candidates.find((c) => c.key === sel.key);
+    const idxCode = cand ? INDEX_LABEL_CODE_MAP[cand.label] : undefined;
+    if (!idxCode || !cand) {
+      setIdxSeries(null);
+      return;
+    }
+    let alive = true;
+    const apply = (byDate: Map<string, number>) => {
+      if (alive) setIdxSeries({ label: cand.label, byDate });
+    };
+    const cached = indexCloseCache.get(idxCode);
+    if (cached && Date.now() - cached.ts < _INDEX_CLOSE_STALE_MS) {
+      apply(cached.byDate);
+      return;
+    }
+    // 多拉 10 年历史：tooltip 的指数历史分位需要足够长的扩展窗口（曲线只画融资余额区间，不受影响）
+    const sd = respStartDate ? new Date(respStartDate) : null;
+    const fetchStart = sd
+      ? `${sd.getFullYear() - 10}0101`
+      : '20160101';
+    fetchIndexClose(idxCode, fetchStart)
+      .then((r) => {
+        const byDate = new Map<string, number>(r.dates.map((d, i) => [d, r.closes[i]] as const));
+        indexCloseCache.set(idxCode, { byDate, ts: Date.now() });
+        apply(byDate);
+      })
+      .catch(() => {
+        if (alive) setIdxSeries(null);
+      });
+    return () => {
+      alive = false;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [selKey, candidates, respStartDate]);
+
+  // 叠加指数的 PE：tushare 全史序列（按日对齐 tooltip）/ 蛋卷快照（仅最新值+近10年分位）
+  const [peInfo, setPeInfo] = useState<
+    { src: 'tushare'; byDate: Map<string, [number, number]> } | { src: 'dj'; pe: number; pct: number } | null
+  >(null);
+  useEffect(() => {
+    const load = (code: string | undefined) => {
+      if (!code) {
+        setPeInfo(null);
+        return;
+      }
+      if (TUSHARE_PE_CODES.has(code)) {
+        const cached = wjPeSeriesCache.get(code);
+        if (cached) {
+          setPeInfo({ src: 'tushare', byDate: cached });
+          return;
+        }
+        fetchIndexPeBasic([code], true)
+          .then((r) => {
+            const s = r.series?.find((h) => h.ts_code === code);
+            if (!s?.points?.length) return;
+            const m = new Map<string, [number, number]>(
+              s.points.map(([d, v, p]) => [normDate(String(d)), [Number(v), Number(p)] as [number, number]]),
+            );
+            wjPeSeriesCache.set(code, m);
+            setPeInfo({ src: 'tushare', byDate: m });
+          })
+          .catch(() => {});
+      } else if (DJ_SNAPSHOT_PE_CODES.has(code)) {
+        const cached = wjPeDjCache.get(code);
+        if (cached) {
+          setPeInfo({ src: 'dj', ...cached });
+          return;
+        }
+        const [num, mkt] = code.split('.');
+        fetchIndexPeDj([`${mkt}${num}`])
+          .then((r) => {
+            const it = r.items.find((i) => i.index_code === `${mkt}${num}`);
+            if (it?.pe != null && it.pe_pct != null) {
+              const snap = { pe: it.pe, pct: it.pe_pct };
+              wjPeDjCache.set(code, snap);
+              setPeInfo({ src: 'dj', ...snap });
+            }
+          })
+          .catch(() => {});
+      } else {
+        setPeInfo(null);
+      }
+    };
+    if (sel.kind !== 'etf') {
+      setPeInfo(null);
+      return;
+    }
+    const cand = candidates.find((c) => c.key === sel.key);
+    load(cand ? INDEX_LABEL_CODE_MAP[cand.label] : undefined);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [selKey, candidates]);
 
   // 每月末（当月最后一个交易日）融资余额较上月末的变化
   const monthMarks = useMemo(() => {
@@ -1324,6 +1540,11 @@ const EtfMarginTrendChart: React.FC<{
         chg: null as number | null,
         monthChg: mm?.chg ?? null,
         monthPct: mm?.pct ?? null,
+        idxVal: null as number | null,
+        idxPct: null as number | null,
+        peVal: null as number | null,
+        pePct: null as number | null,
+        peSrc: null as 'tushare' | 'dj' | null,
       };
     });
     let prev: number | null = null;
@@ -1334,8 +1555,57 @@ const EtfMarginTrendChart: React.FC<{
           : null;
       if (row.value != null) prev = row.value;
     }
+    // 叠加指数走势：直接使用指数实际点位（右轴独立刻度）；
+    // 历史分位在指数全序列（含融资余额窗口之前的多拉历史）上按扩展窗口计算，再按日查表
+    if (idxSeries) {
+      const sorted: number[] = [];
+      const pctByDate = new Map<string, number>();
+      const bisect = (v: number) => {
+        let lo = 0;
+        let hi = sorted.length;
+        while (lo < hi) {
+          const mid = (lo + hi) >> 1;
+          if (sorted[mid] < v) lo = mid + 1;
+          else hi = mid;
+        }
+        return lo;
+      };
+      for (const [d, c] of idxSeries.byDate) {
+        const i = bisect(c);
+        sorted.splice(i, 0, c);
+        pctByDate.set(d, ((i + 1) / sorted.length) * 100);
+      }
+      for (const row of rows) {
+        const c = idxSeries.byDate.get(row.date) ?? null;
+        row.idxVal = c;
+        row.idxPct = pctByDate.get(row.date) ?? null;
+      }
+    }
+    // PE：tushare 按日对齐（全史分位）；蛋卷快照所有行统一填最新值（近10年分位）
+    if (peInfo) {
+      for (const row of rows) {
+        if (peInfo.src === 'tushare') {
+          const hit = peInfo.byDate.get(row.date);
+          if (hit) {
+            row.peVal = hit[0];
+            row.pePct = hit[1];
+            row.peSrc = 'tushare';
+          }
+        } else {
+          row.peVal = peInfo.pe;
+          row.pePct = peInfo.pct;
+          row.peSrc = 'dj';
+        }
+      }
+    }
     return rows;
-  }, [resp, monthByDate]);
+  }, [resp, monthByDate, idxSeries, peInfo]);
+
+  // 主图数据 = 当前时间窗口切片（窗口由底部 Slider 控制，切换指数时重置为近 1 年）
+  const visibleData = useMemo(() => {
+    if (!data.length || !brushRange) return data;
+    return data.slice(brushRange.startIndex, brushRange.endIndex + 1);
+  }, [data, brushRange]);
 
   // 该分组全历史 10%/90% 分位参考线
   const etfHistVals = useMemo(
@@ -1347,12 +1617,14 @@ const EtfMarginTrendChart: React.FC<{
     [etfHistVals],
   );
 
-  // 只保留当前刷选窗口内的月末圆点，避免 ReferenceDot 越界
+  // 只保留当前时间窗口内的月末圆点（按日期过滤——主图 data 已按窗口切片）
   const visibleMarks = useMemo(() => {
-    if (!brushRange) return monthMarks;
-    const { startIndex, endIndex } = brushRange;
-    return monthMarks.filter((m) => m.idx >= startIndex && m.idx <= endIndex);
-  }, [monthMarks, brushRange]);
+    if (!brushRange || !resp) return monthMarks;
+    const from = resp.dates[brushRange.startIndex];
+    const to = resp.dates[brushRange.endIndex];
+    if (!from || !to) return monthMarks;
+    return monthMarks.filter((m) => m.date >= from && m.date <= to);
+  }, [monthMarks, brushRange, resp]);
 
   // 十字光标 overlay：recharts v3 自定义 cursor 拿不到鼠标 Y，用容器级 overlay div 自绘十字线。
   // 绘图区边界 = 主图两条轴线（YAxis 竖线 + XAxis 横线）的 bbox 并集，排除 Brush 内部的轴线。
@@ -1466,12 +1738,17 @@ const EtfMarginTrendChart: React.FC<{
           {selName}融资余额变化（亿元）· {resp.etf_count} 只 ETF · 数据自 {resp.start_date} ·
           最新交易日 <span className="font-mono">{resp.latest_date}</span>
         </span>
+        {idxSeries && (
+          <span className="text-xs text-tertiary-text">
+            · 已叠加<span style={{ color: '#f59e0b' }}>{idxSeries.label}指数</span>（右轴，指数点位）
+          </span>
+        )}
         <span className="ml-auto text-[10px] text-tertiary-text">月末圆点（红增绿跌）· 悬停查看精确值、日环比与月度变化</span>
       </div>
       <div ref={cursorWrapRef} className="relative" onMouseMove={handleCursorMove} onMouseLeave={handleCursorLeave}>
         <div className="relative z-[1]">
         <ResponsiveContainer width="100%" height={240}>
-        <LineChart data={data} margin={{ top: 8, right: 16, bottom: 0, left: 0 }}>
+        <LineChart data={visibleData} margin={{ top: 8, right: 16, bottom: 0, left: 0 }}>
           <XAxis
             dataKey="date"
             tick={{ fontSize: 10 }}
@@ -1488,6 +1765,16 @@ const EtfMarginTrendChart: React.FC<{
               (max: number) => (etfPct.p90 != null ? Math.max(max, etfPct.p90) : max),
             ]}
           />
+          {idxSeries && (
+            <YAxis
+              yAxisId="right"
+              orientation="right"
+              width={48}
+              tick={{ fontSize: 10 }}
+              tickFormatter={(v: number) => v.toLocaleString('zh-CN', { maximumFractionDigits: 0 })}
+              domain={['auto', 'auto']}
+            />
+          )}
           <Tooltip content={<MarginTrendTooltip />} cursor={false} />
           <Line
             type="monotone"
@@ -1499,6 +1786,19 @@ const EtfMarginTrendChart: React.FC<{
             activeDot={{ r: 3 }}
             connectNulls
           />
+          {idxSeries && (
+            <Line
+              yAxisId="right"
+              type="monotone"
+              dataKey="idxVal"
+              name={`${idxSeries.label}指数`}
+              stroke="#f59e0b"
+              strokeWidth={1.5}
+              dot={false}
+              activeDot={{ r: 3 }}
+              connectNulls
+            />
+          )}
           {visibleMarks.map((m) => (
             <ReferenceDot
               key={m.date}
@@ -1512,9 +1812,10 @@ const EtfMarginTrendChart: React.FC<{
           {etfPct.p10 != null && etfPct.p90 != null && (
             <PercentileRefLines p10={etfPct.p10} p90={etfPct.p90} />
           )}
-          <MarginTrendBrush range={brushRange} onChange={setBrushRange} />
         </LineChart>
         </ResponsiveContainer>
+        {/* 时间窗口滑块：antd Slider 受控（替代 recharts Brush——其受控窗口在数据热切换时内部状态错位） */}
+        <EtfMarginSlider dates={resp.dates} range={brushRange} onChange={setBrushRange} />
         </div>
         {/* 十字光标 overlay：pointer-events-none，层级低于图表（tooltip/曲线在其上方） */}
         <div
@@ -1885,15 +2186,18 @@ const IndustryMarginGrid: React.FC<{
 };
 
 // ── ETF 两融余额网格（按品种分组，红涨绿跌背景） ──────────────────
+// ETF 两融隐藏分组：债券/货币不展示（网格行、分组 Tab、每日合计、趋势候选全部过滤）
+const ETF_MARGIN_HIDDEN_GROUPS = new Set(['债券', '货币']);
+
 const EtfMarginGrid: React.FC<{
   data: PublicFundEtfMarginResponse;
   keyword: string;
-  merged: boolean;
-  onToggleMerged: (m: boolean) => void;
+  merged: boolean; // 恒为 true（仅保留按指数合并，单只已取消）
   group: string;
   onGroupChange: (g: string) => void;
+  onRowClick?: (row: PublicFundEtfMarginItem) => void; // 点击行 → 切换底部趋势图曲线
   signalPanel?: React.ReactNode; // 插入在分组 Tab 栏之下、表格之上（宽基信号看板）
-}> = ({ data, keyword, merged, onToggleMerged, group, onGroupChange, signalPanel }) => {
+}> = ({ data, keyword, merged, group, onGroupChange, onRowClick, signalPanel }) => {
   const wrapRef = useRef<HTMLDivElement>(null);
 
   // 默认水平滚动到最新日期（最右列）
@@ -1908,6 +2212,7 @@ const EtfMarginGrid: React.FC<{
   const lastDate = data.dates[data.dates.length - 1];
   const kw = keyword.toLowerCase();
   const rows = data.items.filter((it) => {
+    if (ETF_MARGIN_HIDDEN_GROUPS.has(it.group)) return false; // 债券/货币不展示
     if (group !== '全部' && it.group !== group) return false;
     if (kw && !it.code.toLowerCase().includes(kw) && !matchKw(kw, it.name)) return false;
     return true;
@@ -1946,6 +2251,7 @@ const EtfMarginGrid: React.FC<{
     const kw2 = keyword.toLowerCase();
     const cnt: Record<string, number> = { 全部: 0 };
     for (const it of data.items) {
+      if (ETF_MARGIN_HIDDEN_GROUPS.has(it.group)) continue; // 债券/货币不展示
       if (kw2 && !it.code.toLowerCase().includes(kw2) && !matchKw(kw2, it.name)) continue;
       cnt['全部'] = (cnt['全部'] ?? 0) + 1;
       cnt[it.group] = (cnt[it.group] ?? 0) + 1;
@@ -2015,22 +2321,16 @@ const EtfMarginGrid: React.FC<{
           value={group}
           onChange={(v) => onGroupChange(v)}
           options={[{ label: `全部 (${groupCounts['全部'] ?? 0})`, value: '全部' },
-            ...data.groups.map((g) => ({ label: `${g} (${groupCounts[g] ?? 0})`, value: g }))]}
-        />
-        <Segmented<boolean>
-          value={merged}
-          onChange={(v) => onToggleMerged(v)}
-          options={[
-            { label: '单只', value: false },
-            { label: '按指数合并', value: true },
-          ]}
+            ...data.groups
+              .filter((g) => !ETF_MARGIN_HIDDEN_GROUPS.has(g))
+              .map((g) => ({ label: `${g} (${groupCounts[g] ?? 0})`, value: g }))]}
         />
         <span className="text-xs text-secondary-text">
           ETF 融资余额网格（亿元）· <span className="text-red-400">红</span> = 较上一交易日上涨，
           <span className="text-green-400">绿</span> = 下降，颜色深浅代表幅度 ·
           底部「每日合计」统计当前筛选的数据（随分组与搜索联动）·
           两融数据 T+1 公布，最新交易日 <span className="font-mono">{data.latest_date}</span>，
-          悬停单元格可看精确涨跌
+          悬停单元格可看精确涨跌{onRowClick ? '，点击行可切换底部趋势曲线' : ''}
         </span>
       </div>
       {signalPanel}
@@ -2041,6 +2341,7 @@ const EtfMarginGrid: React.FC<{
         size="small"
         sticky
         pagination={false}
+        onRow={onRowClick ? (row) => ({ onClick: () => onRowClick(row), style: { cursor: 'pointer' } }) : undefined}
         scroll={{ x: 270 + data.dates.length * 84, y: 'calc(100vh - 360px)' }}
         summary={() => (
           <Table.Summary fixed>
@@ -3857,10 +4158,10 @@ const PublicFundPage: React.FC = () => {
   // 行业信号 chip 点击定位（传给下方网格滚动到对应行）
   const [marginLocate, setMarginLocate] = useState<{ name: string; ts: number } | null>(null);
   // ETF 宽基信号 chip 点击 → 底部折线图切换到对应宽基
-  const [etfTrendReq, setEtfTrendReq] = useState<{ name: string; ts: number } | null>(null);
+  const [etfTrendReq, setEtfTrendReq] = useState<{ name: string; ts: number; scroll?: boolean } | null>(null);
   const [etfData, setEtfData] = useState<PublicFundEtfMarginResponse | null>(null);
   const [etfLoading, setEtfLoading] = useState(false);
-  const [etfMerged, setEtfMerged] = useState(true); // 默认按指数合并
+  const etfMerged = true; // 仅保留按指数合并（单只视图已取消）
   const [etfMarginGroup, setEtfMarginGroup] = useState<string>('全部');
   const [isLoading, setIsLoading] = useState(true);
   const [navLoading, setNavLoading] = useState(false);
@@ -3991,17 +4292,12 @@ const PublicFundPage: React.FC = () => {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [view, loadMargin, loadEtfMargin]);
 
-  // 合并方式切换时重新取数
-  const toggleEtfMerged = useCallback((m: boolean) => {
-    setEtfMerged(m);
-    void loadEtfMargin(m);
-  }, [loadEtfMargin]);
-
-  // 底部趋势图候选：随顶部网格的分组 Tab / 搜索关键词 / 合并方式联动（口径与网格 rows 一致）
+  // 底部趋势图候选：随顶部网格的分组 Tab / 搜索关键词联动（口径与网格 rows 一致，恒为按指数合并）
   const trendCandidates = useMemo<EtfTrendCandidate[]>(() => {
     if (!etfData) return [];
     const kwLc = keyword.toLowerCase();
     return etfData.items
+      .filter((it) => !ETF_MARGIN_HIDDEN_GROUPS.has(it.group)) // 债券/货币不展示
       .filter((it) => etfMarginGroup === '全部' || it.group === etfMarginGroup)
       .filter((it) => !kwLc || it.code.toLowerCase().includes(kwLc) || matchKw(kwLc, it.name))
       .map((it) =>
@@ -4311,13 +4607,13 @@ const PublicFundPage: React.FC = () => {
                 data={etfData}
                 keyword={keyword}
                 merged={etfMerged}
-                onToggleMerged={toggleEtfMerged}
                 group={etfMarginGroup}
                 onGroupChange={setEtfMarginGroup}
+                onRowClick={(row) => setEtfTrendReq({ name: row.name ?? row.code, ts: Date.now(), scroll: false })}
                 signalPanel={
                   etfMarginGroup === '宽基' ? (
                     <MarginSignalPanel
-                      onChipClick={(s) => setEtfTrendReq({ name: s.name, ts: Date.now() })}
+                      onChipClick={(s) => setEtfTrendReq({ name: s.name, ts: Date.now(), scroll: true })}
                     />
                   ) : undefined
                 }

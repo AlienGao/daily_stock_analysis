@@ -1817,6 +1817,75 @@ class PublicFundStyleRatioResponse(BaseModel):
     b_pct: List[Optional[float]]  # 分母指数当日涨跌%（首日 None）
 
 
+class IndexCloseResponse(BaseModel):
+    code: str
+    start_date: str
+    latest_date: str
+    dates: List[str]  # 交易日（升序，YYYY-MM-DD）
+    closes: List[float]
+
+
+# 指数收盘价序列缓存：(code, start) → (ts, resp)
+_INDEX_CLOSE_CACHE: dict = {}
+_INDEX_CLOSE_CACHE_TTL = 600
+
+
+@router.get("/index-close", response_model=IndexCloseResponse)
+def get_index_close(
+    code: str = Query(..., description="指数代码：A股指数 ts_code（如 000300.SH）、无后缀全球指数（如 HKTECH）、.ECB 美元指数"),
+    start: Optional[str] = Query(None, description="起始交易日 YYYYMMDD；不传=近 1 年"),
+):
+    """指数收盘价逐日序列（融资余额曲线叠加指数走势等用途）。
+
+    数据源路由与 etf-style-ratio 一致：无后缀=index_global、.ECB=美元指数、其余=index_daily。
+    """
+    import time as _time
+
+    code = code.strip().upper()
+    start_d = "".join(ch for ch in (start or "") if ch.isdigit())
+    if not start_d:
+        start_d = (date.today() - timedelta(days=365)).strftime("%Y%m%d")
+    end_d = date.today().strftime("%Y%m%d")
+
+    cache_key = (code, start_d)
+    cached = _INDEX_CLOSE_CACHE.get(cache_key)
+    if cached and _time.time() - cached[0] < _INDEX_CLOSE_CACHE_TTL:
+        return IndexCloseResponse(**cached[1])
+
+    try:
+        from data_provider.tushare_fetcher import TushareFetcher
+
+        api = TushareFetcher.get_instance()._api
+        if code.endswith(".ECB"):
+            close_map = _fetch_dxy_ecb(start_d)
+        elif "." not in code:
+            df = api.index_global(ts_code=code)
+            close_map = {str(r.trade_date): float(r.close) for r in df.itertuples() if r.close is not None}
+        else:
+            df = api.index_daily(
+                ts_code=code, start_date=start_d, end_date=end_d,
+                fields="trade_date,close",
+            )
+            close_map = {str(r.trade_date): float(r.close) for r in df.itertuples() if r.close is not None}
+    except Exception as exc:
+        logger.warning("index-close 拉取失败(%s): %s", code, exc)
+        raise HTTPException(status_code=502, detail=f"指数行情拉取失败：{code}")
+
+    if not close_map:
+        raise HTTPException(status_code=404, detail=f"指数无行情数据：{code}")
+    dates = sorted(close_map)
+    resp = IndexCloseResponse(
+        code=code,
+        start_date=_fmt_trend_date(dates[0]),
+        latest_date=_fmt_trend_date(dates[-1]),
+        dates=[_fmt_trend_date(d) for d in dates],
+        closes=[close_map[d] for d in dates],
+    )
+    _INDEX_CLOSE_CACHE.clear()
+    _INDEX_CLOSE_CACHE[cache_key] = (_time.time(), resp.model_dump())
+    return resp
+
+
 @router.get("/etf-style-ratio", response_model=PublicFundStyleRatioResponse)
 def get_etf_style_ratio(
     start: Optional[str] = Query(None, description="起始交易日 YYYYMMDD；不传=近 1 年"),

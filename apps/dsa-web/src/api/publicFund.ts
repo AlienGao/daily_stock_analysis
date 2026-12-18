@@ -375,6 +375,23 @@ export async function fetchAshareMvKline(start: string, end: string): Promise<As
   return resp.data;
 }
 
+export type IndexCloseResponse = {
+  code: string;
+  start_date: string;
+  latest_date: string;
+  dates: string[]; // YYYY-MM-DD 升序
+  closes: number[];
+};
+
+/** 指数收盘价逐日序列（融资余额曲线叠加指数走势等用途） */
+export async function fetchIndexClose(code: string, start?: string): Promise<IndexCloseResponse> {
+  const resp = await apiClient.get<IndexCloseResponse>('/api/v1/public-fund/index-close', {
+    params: { code, ...(start ? { start } : {}) },
+    timeout: 60_000,
+  });
+  return resp.data;
+}
+
 export type IndexPeBasicItem = {
   ts_code: string;
   name: string;

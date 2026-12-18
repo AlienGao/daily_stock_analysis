@@ -1,0 +1,17 @@
+import { chromium } from 'playwright';
+const exe = process.env.HOME + '/Library/Caches/ms-playwright/chromium-1217/chrome-mac-arm64/Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing';
+const browser = await chromium.launch({ executablePath: exe, headless: true });
+const page = await browser.newPage({ viewport: { width: 1600, height: 1500 } });
+await page.goto('http://localhost:5173/public-fund', { waitUntil: 'domcontentloaded', timeout: 60000 });
+await page.waitForTimeout(7000);
+await page.locator('.ant-segmented-item', { hasText: 'ETF' }).first().click();
+await page.waitForTimeout(8000);
+await page.locator('.ant-table-tbody tr.ant-table-row', { hasText: '沪深300' }).first().scrollIntoViewIfNeeded();
+await page.locator('.ant-table-tbody tr.ant-table-row', { hasText: '沪深300' }).first().locator('td').nth(1).click();
+await page.waitForTimeout(9000);
+const chart = page.locator('.recharts-wrapper').last();
+await chart.scrollIntoViewIfNeeded();
+await page.waitForTimeout(600);
+await page.screenshot({ path: 'shot_slider_final.png' });
+console.log('saved');
+await browser.close();
