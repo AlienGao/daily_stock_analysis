@@ -17,6 +17,7 @@ from contextlib import contextmanager
 import hashlib
 import json
 import logging
+import math
 import re
 import threading
 import time
@@ -40,7 +41,6 @@ from sqlalchemy import (
     Index,
     UniqueConstraint,
     CheckConstraint,
-    case,
     Text,
     text,
     select,
@@ -71,6 +71,7 @@ from src.agent.tools.execution import TOOL_CANCEL_EVENT, is_tool_cancellation_re
 from src.config import get_config
 from src.core.stock_execution_context import get_current_stock_cancellation, is_current_stock_cancelled
 from src.schemas.decision_profile import extract_legacy_decision_profile
+from src.utils.data_processing import normalize_non_finite_json_values
 from src.utils.sniper_points import extract_sniper_points, parse_sniper_value
 
 logger = logging.getLogger(__name__)
@@ -78,9 +79,6 @@ T = TypeVar("T")
 CURRENT_SCHEMA_VERSION = "2026-06-05-create-all-baseline"
 CHAT_STATE_SCHEMA_VERSION = "2026-10-06-chat-active-stock"
 INTELLIGENCE_ITEM_NULL_SCOPE_VALUE = "__dsa_null_scope__"
-# 按日历史快照：代表报告在聚合与点查之间被并发删除时，对该 raw code 重新聚合的
-# 最大次数（OR-COR-afa444c6）
-_DAILY_SNAPSHOT_REREAD_ATTEMPTS = 3
 
 # 与 StockAnalysisPipeline：首页/接口异步单股在保存 analysis_history 时使用；同日同股仅保留最新一条
 INTERACTIVE_ANALYSIS_QUERY_SOURCES = frozenset({"api", "web"})
@@ -189,6 +187,9 @@ class StockDaily(Base):
     
     def to_dict(self) -> Dict[str, Any]:
         """转换为字典"""
+        volume_ratio = self.volume_ratio
+        if volume_ratio is not None and not math.isfinite(volume_ratio):
+            volume_ratio = None  # 兼容旧日线记录中持久化的无穷量比
         return {
             'code': self.code,
             'date': self.date,
@@ -202,7 +203,7 @@ class StockDaily(Base):
             'ma5': self.ma5,
             'ma10': self.ma10,
             'ma20': self.ma20,
-            'volume_ratio': self.volume_ratio,
+            'volume_ratio': volume_ratio,
             'data_source': self.data_source,
             'canonical_id': self.canonical_id,
         }
@@ -4750,7 +4751,9 @@ class DatabaseManager(metaclass=_DatabaseManagerMeta):
 
     @staticmethod
     def _normalize_sql_value(value: Any) -> Any:
-        return None if pd.isna(value) else value
+        if pd.isna(value) or (isinstance(value, float) and not math.isfinite(value)):
+            return None
+        return value
     
     def get_session(self) -> Session:
         """
@@ -4815,8 +4818,11 @@ class DatabaseManager(metaclass=_DatabaseManagerMeta):
                 )
             ).scalar_one_or_none()
             
-            return result is not None
-    
+            if result is None:
+                return False
+            from src.core.trading_calendar import was_cached_before_close
+            return not was_cached_before_close(code, target_date, result.updated_at)
+
     def get_latest_data(
         self, 
         code: str, 
@@ -5816,112 +5822,116 @@ class DatabaseManager(metaclass=_DatabaseManagerMeta):
         day_start: datetime,
         day_end: datetime,
     ) -> Tuple[List[Tuple[AnalysisHistory, int]], Dict[str, int]]:
-        """
-        单次读取当日与全局两个聚合快照（issue #1661，OR-COR-afa444c6）。
-
-        返回 ``([([AnalysisHistory, 当日份数], ...), ...], {raw code: 全局最新 id})``：
-        前者为窗口 ``[day_start, day_end)`` 内每股（raw code 维度）最新一条分析及
-        其当日份数；后者为每股全局最新一条分析的主键 ID（供服务层判断 is_latest）。
-
-        当日聚合与全局聚合以条件聚合放进同一条 SELECT（SQLite 读自动提交语义下
-        两次独立查询可能读到不同快照：其间提交的新报告会产生「当日列表给旧记录
-        + 时效标记按新记录」的撕裂组合）。排除谓词 code=MARKET 与
-        report_type=market_review；当日行按 (created_at desc, id desc) 排序。
-
-        代表报告实体仍需按主键点查，与聚合不在同一个读快照：若某 raw code 的
-        当日最新一份在两条 SELECT 之间被并发删除，则全量重新聚合（最多
-        ``_DAILY_SNAPSHOT_REREAD_ATTEMPTS`` 次；别名组其余成员的 day_count 也在
-        同一删除窗口内失效，只重查缺失代码会保留过期份数），退回为当日次新一份，
-        而不是把整只股票从当日列表里漏掉（OR-COR-afa444c6）。
-        """
-        in_day = and_(
-            AnalysisHistory.created_at >= day_start,
-            AnalysisHistory.created_at < day_end,
-        )
-        day_max_id_expr = case((in_day, AnalysisHistory.id), else_=None)
-        day_count_expr = case((in_day, 1), else_=0)
-        snapshot_query = (
+        """Read daily representatives and latest IDs in one SQLite snapshot."""
+        history = AnalysisHistory.__table__
+        eligible = or_(history.c.report_type.is_(None), history.c.report_type != "market_review")
+        daily = (
             select(
-                AnalysisHistory.code,
-                func.max(day_max_id_expr).label("day_max_id"),
-                func.sum(day_count_expr).label("day_count"),
-                func.max(AnalysisHistory.id).label("global_max_id"),
+                history.c.code,
+                func.max(history.c.id).label("day_max_id"),
+                func.count().label("day_count"),
             )
             .where(
-                and_(
-                    AnalysisHistory.code != "MARKET",
-                    or_(
-                        AnalysisHistory.report_type.is_(None),
-                        AnalysisHistory.report_type != "market_review",
-                    ),
-                )
+                eligible,
+                history.c.code != "MARKET",
+                history.c.created_at >= day_start,
+                history.c.created_at < day_end,
             )
-            .group_by(AnalysisHistory.code)
+            .group_by(history.c.code)
+            .cte("daily_history")
         )
 
-        def _resolve_day_rows(
-            reader: Session, rows: List[Any]
-        ) -> Tuple[Dict[int, AnalysisHistory], List[str]]:
-            """按主键点查 ``rows`` 聚合出的当日代表行。
+        # SQLite can advance from one raw code to the next using its code index.
+        # Keep all raw codes available for service-level alias normalization,
+        # including aliases with reports only outside the requested day.
+        code_scan = history.alias("history_codes")
+        codes = select(func.min(code_scan.c.code).label("code")).cte("raw_codes", recursive=True)
+        next_code = (
+            select(func.min(code_scan.c.code))
+            .where(code_scan.c.code > codes.c.code)
+            .correlate(codes)
+            .scalar_subquery()
+        )
+        codes = codes.union_all(select(next_code).where(codes.c.code.is_not(None)))
 
-            返回 ``({id: record}, 代表行已不存在的 raw code 列表)``。默认 SQLite 连接
-            的两次读取没有共同快照：聚合与点查之间，代表报告可能已被并发请求经
-            按记录 ID 删除接口删掉（OR-COR-afa444c6）。
-            """
-            wanted_ids = sorted({
-                int(row.day_max_id) for row in rows if row.day_max_id is not None
-            })
-            found: Dict[int, AnalysisHistory] = {}
-            if wanted_ids:
-                for record in reader.execute(
-                    select(AnalysisHistory).where(AnalysisHistory.id.in_(wanted_ids))
-                ).scalars().all():
-                    found[int(record.id)] = record
-            missing = sorted({
-                str(row.code)
-                for row in rows
-                if row.day_max_id is not None and int(row.day_max_id) not in found
-            })
-            return found, missing
+        latest = (
+            select(history.c.id)
+            .where(history.c.code == codes.c.code, eligible)
+            .order_by(history.c.id.desc())
+            .limit(1)
+            .correlate(codes)
+            .scalar_subquery()
+        )
+        snapshot = (
+            select(AnalysisHistory, codes.c.code, latest, daily.c.day_count)
+            .select_from(codes.outerjoin(daily, daily.c.code == codes.c.code)
+                         .outerjoin(history, history.c.id == daily.c.day_max_id))
+            .where(codes.c.code.is_not(None), codes.c.code.not_in(("", "MARKET")))
+        )
 
+        rows: List[Tuple[AnalysisHistory, int]] = []
+        global_latest: Dict[str, int] = {}
         with self.get_session() as session:
-            aggregated = session.execute(snapshot_query).all()
-            day_rows, missing_codes = _resolve_day_rows(session, aggregated)
-
-            # 代表行被并发删除时不得跳过整只股票（OR-COR-afa444c6）：当天可能仍有
-            # 更早的报告，应退回为该 raw code 的当日次新一份。别名归组（
-            # 002460/002460.SZ 合并为一行）是服务层口径，存储层无从只重查「受影响
-            # 的别名组」；且同一删除窗口可能同时命中一个别名的代表行与另一别名的
-            # 更早报告——仅重查 missing_codes 会保留未缺失别名的过期 day_count，
-            # 合并后 analysis_count ≠ 实际剩余份数。故任一代表行缺失即对全量重新
-            # 聚合，一次性拿到删除后视图的代表行、当日份数与全局最新 id（与事后
-            # 重查一致）；有界重试，避免删除持续发生时无限循环。
-            rereads = 0
-            while missing_codes and rereads < _DAILY_SNAPSHOT_REREAD_ATTEMPTS:
-                rereads += 1
-                aggregated = session.execute(snapshot_query).all()
-                day_rows, missing_codes = _resolve_day_rows(session, aggregated)
-
-            daily: List[Tuple[AnalysisHistory, int]] = []
-            global_latest: Dict[str, int] = {}
-            for row in aggregated:
-                if not row.code:
-                    continue
-                global_latest[str(row.code)] = int(row.global_max_id)
-                if row.day_max_id is None:
-                    continue
-                record = day_rows.get(int(row.day_max_id))
+            for record, code, last_id, count in session.execute(snapshot):
+                if last_id is not None:
+                    global_latest[code] = last_id
                 if record is not None:
-                    daily.append((record, int(row.day_count or 0)))
+                    rows.append((record, count))
 
-            daily.sort(
-                key=lambda item: (
-                    getattr(item[0], "created_at", None) or datetime.min,
-                    int(getattr(item[0], "id", 0) or 0),
-                ),
-                reverse=True,
+        rows.sort(key=lambda item: (item[0].created_at, item[0].id), reverse=True)
+        return rows, global_latest
+
+    def get_daily_history_all_snapshot(
+        self,
+        offset: int = 0,
+        limit: int = 20,
+    ) -> Tuple[List[AnalysisHistory], int, Dict[str, int]]:
+        """Read one page plus the latest ID for every raw code in one statement.
+
+        The service normalizes aliases such as 002460 and 002460.SZ. A code
+        absent from this page may own the newest report for an alias on it.
+        Keep the per-code aggregate narrow and load full reports only for page IDs.
+        """
+        history = AnalysisHistory.__table__
+        eligible = and_(
+            or_(history.c.report_type.is_(None), history.c.report_type != "market_review"),
+            history.c.code.not_in(("", "MARKET")),
+        )
+        stats = (
+            select(
+                history.c.code, func.max(history.c.id).label("last_id"),
+                func.count().label("code_count"),
             )
-            return daily, global_latest
+            .where(eligible)
+            .group_by(history.c.code)
+            .cte("history_by_code")
+        )
+        page = (
+            select(history.c.id, history.c.code)
+            .where(eligible)
+            .order_by(history.c.created_at.desc(), history.c.id.desc())
+            .offset(offset)
+            .limit(limit)
+            .cte("history_page")
+        )
+        snapshot = (
+            select(AnalysisHistory, stats.c.code, stats.c.last_id, stats.c.code_count)
+            .select_from(stats.outerjoin(page, stats.c.code == page.c.code)
+                         .outerjoin(history, history.c.id == page.c.id))
+        )
+        records: List[AnalysisHistory] = []
+        global_latest: Dict[str, int] = {}
+        total = 0
+        with self.get_session() as session:
+            for record, code, last_id, count in session.execute(snapshot):
+                if code not in global_latest:
+                    global_latest[code] = last_id
+                    total += count
+                if record is not None:
+                    records.append(record)
+        # Only the page needs ordering. Avoid sorting the global alias map and report payloads in SQLite.
+        records.sort(key=lambda record: (record.created_at or datetime.min, record.id), reverse=True)
+        return records, total, global_latest
 
     def get_latest_analysis_by_query_id(
         self,
@@ -8936,7 +8946,10 @@ class DatabaseManager(metaclass=_DatabaseManagerMeta):
 
         now = datetime.now()
         records_by_date: Dict[date, Dict[str, Any]] = {}
+        from src.core.candlestick_patterns import _is_explicitly_unclosed_row
         for row in df.to_dict(orient='records'):
+            if _is_explicitly_unclosed_row(row, df.columns):
+                continue
             row_date = self._normalize_daily_date(row.get('date'))
             records_by_date[row_date] = {
                 'code': code,
@@ -10665,7 +10678,12 @@ class DatabaseManager(metaclass=_DatabaseManagerMeta):
         安全序列化为 JSON 字符串
         """
         try:
-            return json.dumps(data, ensure_ascii=False, default=str)
+            return json.dumps(
+                normalize_non_finite_json_values(data),
+                ensure_ascii=False,
+                default=str,
+                allow_nan=False,
+            )
         except Exception:
             return json.dumps(str(data), ensure_ascii=False)
 
@@ -11008,7 +11026,7 @@ class DatabaseManager(metaclass=_DatabaseManagerMeta):
         with self.session_scope() as session:
             stmt = select(ConversationMessage).filter(
                 ConversationMessage.session_id == session_id
-            ).order_by(ConversationMessage.created_at.desc()).limit(limit)
+            ).order_by(ConversationMessage.created_at.desc(), ConversationMessage.id.desc()).limit(limit)
             messages = session.execute(stmt).scalars().all()
 
             # 倒序返回，保证时间顺序
@@ -11349,7 +11367,7 @@ class DatabaseManager(metaclass=_DatabaseManagerMeta):
                             ConversationMessage.role == "user",
                         )
                     )
-                    .order_by(ConversationMessage.created_at)
+                    .order_by(ConversationMessage.created_at, ConversationMessage.id)
                     .limit(1)
                 ).scalar()
                 title = (first_user_msg or "新对话")[:60]
@@ -11371,7 +11389,7 @@ class DatabaseManager(metaclass=_DatabaseManagerMeta):
             stmt = (
                 select(ConversationMessage)
                 .where(ConversationMessage.session_id == session_id)
-                .order_by(ConversationMessage.created_at)
+                .order_by(ConversationMessage.created_at, ConversationMessage.id)
                 .limit(limit)
             )
             messages = session.execute(stmt).scalars().all()

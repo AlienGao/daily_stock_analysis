@@ -8,6 +8,7 @@ import { ReportDetails } from './ReportDetails';
 import { ReportDiagnostics } from './ReportDiagnostics';
 import { AnalysisContextSummary } from './AnalysisContextSummary';
 import { MarketReviewReportView } from './MarketReviewReportView';
+import { StrategyConsensusStrip } from './StrategyConsensusStrip';
 import { getReportText, normalizeReportLanguage } from '../../utils/reportLanguage';
 
 interface ReportSummaryProps {
@@ -69,19 +70,8 @@ export const ReportSummary: React.FC<ReportSummaryProps> = ({
         watchlist={watchlist}
       />
 
-      {/* 运行诊断摘要 */}
-      <ReportDiagnostics
-        recordId={recordId}
-        summary={diagnosticSummary}
-        language={reportLanguage}
-        onOpenRunFlow={onOpenRunFlow}
-      />
-
-      {/* 输入数据块低敏摘要 */}
-      <AnalysisContextSummary
-        overview={details?.analysisContextPackOverview}
-        language={reportLanguage}
-      />
+      {/* 多策略共识摘要条（issue #2071，仅多策略模式有数据时渲染） */}
+      <StrategyConsensusStrip consensus={details?.strategyConsensus} language={reportLanguage} />
 
       {/* 策略点位区 */}
       <ReportStrategy
@@ -99,6 +89,20 @@ export const ReportSummary: React.FC<ReportSummaryProps> = ({
 
       {/* 资讯区 */}
       <ReportNews recordId={recordId} limit={8} language={reportLanguage} />
+
+      {/* 输入数据块低敏摘要 */}
+      <AnalysisContextSummary
+        overview={details?.analysisContextPackOverview}
+        language={reportLanguage}
+      />
+
+      {/* 运行诊断摘要 */}
+      <ReportDiagnostics
+        recordId={recordId}
+        summary={diagnosticSummary}
+        language={reportLanguage}
+        onOpenRunFlow={onOpenRunFlow}
+      />
 
       {/* 透明度与追溯区 */}
       <ReportDetails details={details} recordId={recordId} language={reportLanguage} />

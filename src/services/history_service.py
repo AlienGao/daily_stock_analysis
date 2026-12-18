@@ -69,6 +69,12 @@ from src.utils.data_processing import (
     signal_attribution_has_content,
     signal_attribution_weight_items,
 )
+from src.services.report_renderer import (
+    build_checklist_markdown_lines,
+    clean_position_value,
+    clean_sniper_value,
+    format_attribution_weights_line,
+)
 
 if TYPE_CHECKING:
     from src.analyzer import AnalysisResult
@@ -503,12 +509,16 @@ class HistoryService:
 
     def get_daily_history(
         self,
-        query_date: date,
+        query_date: Optional[date],
         language: str = "zh",
         page: int = 1,
         limit: int = 20,
     ) -> Dict[str, Any]:
         """按北京时间分析生成日期获取每股当日最新分析（issue #1661）。
+
+        query_date 缺省时（issue #2789）返回全部历史记录按分析时间倒序的分页
+        结果（不做按日归组，每条记录一行，analysis_count=1），供首页历史区
+        「默认全量」视图使用；is_latest 仍按全局 per-code 最新 id 标注。
 
         存储层单次快照（``get_daily_history_snapshot``）按上海时区边界取当日
         per-raw-code 最新全集 + 当日份数 + 全局 per-code 最新 id → 按
@@ -519,37 +529,46 @@ class HistoryService:
         page = max(int(page or 1), 1)
         limit = max(int(limit or 20), 1)
 
-        day_start, day_end = self.shanghai_day_bounds_local(query_date)
-        records, global_latest_by_raw_code = self.db.get_daily_history_snapshot(
-            day_start=day_start, day_end=day_end,
-        )
+        if query_date is None:
+            # issue #2789：无日期 = 全量视图，存储层直接按分析时间倒序切页
+            records, total, global_latest_by_raw_code = self.db.get_daily_history_all_snapshot(
+                offset=(page - 1) * limit, limit=limit,
+            )
+            page_entries: List[Dict[str, Any]] = [
+                {"record": record, "day_count": 1} for record in records
+            ]
+        else:
+            day_start, day_end = self.shanghai_day_bounds_local(query_date)
+            records, global_latest_by_raw_code = self.db.get_daily_history_snapshot(
+                day_start=day_start, day_end=day_end,
+            )
 
-        # 规范化合并：同一 group key 只保留 id 最大的一条，当日份数求和
-        merged: Dict[str, Any] = {}
-        for record, day_count in records:
-            raw_code = str(getattr(record, "code", "") or "")
-            display_code = self._display_stock_code(raw_code)
-            group_key = self._daily_group_key(raw_code, display_code)
-            current = merged.get(group_key)
-            if current is None:
-                merged[group_key] = {"record": record, "day_count": day_count}
-            else:
-                current["day_count"] += day_count
-                if int(getattr(record, "id", 0) or 0) > int(getattr(current["record"], "id", 0) or 0):
-                    current["record"] = record
+            # 规范化合并：同一 group key 只保留 id 最大的一条，当日份数求和
+            merged: Dict[str, Any] = {}
+            for record, day_count in records:
+                raw_code = str(getattr(record, "code", "") or "")
+                display_code = self._display_stock_code(raw_code)
+                group_key = self._daily_group_key(raw_code, display_code)
+                current = merged.get(group_key)
+                if current is None:
+                    merged[group_key] = {"record": record, "day_count": day_count}
+                else:
+                    current["day_count"] += day_count
+                    if int(getattr(record, "id", 0) or 0) > int(getattr(current["record"], "id", 0) or 0):
+                        current["record"] = record
 
-        ordered = sorted(
-            merged.values(),
-            key=lambda entry: (
-                getattr(entry["record"], "created_at", None) or datetime.min,
-                int(getattr(entry["record"], "id", 0) or 0),
-            ),
-            reverse=True,
-        )
+            ordered = sorted(
+                merged.values(),
+                key=lambda entry: (
+                    getattr(entry["record"], "created_at", None) or datetime.min,
+                    int(getattr(entry["record"], "id", 0) or 0),
+                ),
+                reverse=True,
+            )
 
-        total = len(ordered)
-        start = (page - 1) * limit
-        page_entries = ordered[start:start + limit]
+            total = len(ordered)
+            start = (page - 1) * limit
+            page_entries = ordered[start:start + limit]
 
         # is_latest：与当日列表同一次读取快照的全局聚合（OR-COR-afa444c6），
         # 按规范化 code 归组取全局最大 id
@@ -989,6 +1008,9 @@ class HistoryService:
         source = re.sub(r"!\[([^\]]*)\]\([^)]*\)", r"\1", source)
         source = re.sub(r"\[([^\]]+)\]\([^)]*\)", r"\1", source)
         source = re.sub(r"<[^>]+>", " ", source)
+        # Strip table pipes before markdown_to_plain_text so prose excerpts stay flat
+        # without injecting bullet markers from notification table flattening.
+        source = re.sub(r"[`~|]", " ", source)
         text = markdown_to_plain_text(source)
         text = re.sub(r"[`~|]", " ", text)
         text = re.sub(r"^\s*:?-{3,}:?(?:\s+:?-{3,}:?)+\s*$", " ", text, flags=re.MULTILINE)
@@ -1336,6 +1358,7 @@ class HistoryService:
         """
         try:
             from src.analyzer import AnalysisResult
+            from src.services.candlestick_evidence import extract_candlestick_patterns
             # Extract dashboard data if available
             dashboard = raw_result.get("dashboard", {})
             context_snapshot = parse_json_field(getattr(record, "context_snapshot", None))
@@ -1343,6 +1366,7 @@ class HistoryService:
                 raw_result,
                 context_snapshot,
             )
+            candlestick_patterns = extract_candlestick_patterns(raw_result, context_snapshot)
 
             # Build AnalysisResult with available data
             result = AnalysisResult(
@@ -1387,6 +1411,7 @@ class HistoryService:
                 current_price=raw_result.get("current_price"),
                 change_pct=raw_result.get("change_pct"),
                 model_used=raw_result.get("model_used"),
+                candlestick_patterns=candlestick_patterns,
             )
             guardrail_reason = extract_decision_guardrail_reason(raw_result)
             if guardrail_reason:
@@ -1523,6 +1548,19 @@ class HistoryService:
         # ========== 行情快照 ==========
         self._append_market_snapshot_to_report(report_lines, result, labels)
 
+        # ========== 近期已确认 K 线形态 ==========
+        from src.services.candlestick_evidence import format_candlestick_evidence
+
+        candlestick_text = format_candlestick_evidence(
+            getattr(result, "candlestick_patterns", None),
+            report_language,
+        )
+        if candlestick_text:
+            report_lines.extend([
+                f"**{labels['candlestick_patterns_label']}**: {candlestick_text}",
+                "",
+            ])
+
         # ========== 数据透视 ==========
         data_persp = dashboard.get('data_perspective') if isinstance(dashboard, dict) else None
         data_persp = data_persp if isinstance(data_persp, dict) else {}
@@ -1559,7 +1597,7 @@ class HistoryService:
                 bias_status = localize_bias_status(raw_bias_status, report_language)
                 bias_emoji = get_bias_status_emoji(raw_bias_status)
                 report_lines.extend([
-                    f"| {labels['price_metrics_label']} | {labels['current_price_label']} |",
+                    f"| {labels['price_metrics_label']} | {labels['metric_value_label']} |",
                     "|---------|------|",
                     f"| {labels['current_price_label']} | {price_data.get('current_price', 'N/A')} |",
                     f"| {labels['ma5_label']} | {price_data.get('ma5', 'N/A')} |",
@@ -1623,12 +1661,12 @@ class HistoryService:
                 report_lines.extend([
                     f"**📍 {labels['action_points_heading']}**",
                     "",
-                    f"| {labels['action_points_heading']} | {labels['current_price_label']} |",
+                    f"| {labels['level_label']} | {labels['level_price_label']} |",
                     "|---------|------|",
-                    f"| 🎯 {labels['ideal_buy_label']} | {self._clean_sniper_value(sniper.get('ideal_buy', 'N/A'))} |",
-                    f"| 🔵 {labels['secondary_buy_label']} | {self._clean_sniper_value(sniper.get('secondary_buy', 'N/A'))} |",
-                    f"| 🛑 {labels['stop_loss_label']} | {self._clean_sniper_value(sniper.get('stop_loss', 'N/A'))} |",
-                    f"| 🎊 {labels['take_profit_label']} | {self._clean_sniper_value(sniper.get('take_profit', 'N/A'))} |",
+                    f"| {labels['ideal_buy_label']} | {self._clean_sniper_value(sniper.get('ideal_buy', 'N/A'))} |",
+                    f"| {labels['secondary_buy_label']} | {self._clean_sniper_value(sniper.get('secondary_buy', 'N/A'))} |",
+                    f"| {labels['stop_loss_label']} | {self._clean_sniper_value(sniper.get('stop_loss', 'N/A'))} |",
+                    f"| {labels['take_profit_label']} | {self._clean_sniper_value(sniper.get('take_profit', 'N/A'))} |",
                     "",
                 ])
             # 仓位策略
@@ -1636,42 +1674,31 @@ class HistoryService:
             position = position if isinstance(position, dict) else {}
             if position:
                 report_lines.extend([
-                    f"**💰 {labels['suggested_position_label']}**: {position.get('suggested_position', 'N/A')}",
+                    f"**💰 {labels['suggested_position_label']}**: {clean_position_value(position.get('suggested_position'))}",
                     f"- {labels['entry_plan_label']}: {position.get('entry_plan', 'N/A')}",
                     f"- {labels['risk_control_label']}: {position.get('risk_control', 'N/A')}",
                     "",
                 ])
-            # 检查清单
+            # 检查清单（风险 / 缺失 / 通过 分组，风险置顶）
             checklist = battle.get('action_checklist') if battle else None
             if isinstance(checklist, list) and checklist:
-                report_lines.extend([
-                    f"**✅ {labels['checklist_heading']}**",
-                    "",
-                ])
-                for item in checklist:
-                    report_lines.append(f"- {item}")
-                report_lines.append("")
+                report_lines.extend(build_checklist_markdown_lines(checklist, labels))
 
         # ========== 信号归因分析 ==========
         signal_attr = dashboard.get('signal_attribution', {}) if dashboard else {}
         if signal_attribution_has_content(signal_attr):
             report_lines.extend([
-                f"### 🎯 {labels.get('signal_attribution_heading', '信号归因分析')}",
+                f"### 🧭 {labels.get('signal_attribution_heading', '信号归因分析')}",
                 "",
             ])
-            weight_items = signal_attribution_weight_items(signal_attr)
-            if weight_items:
-                report_lines.append(f"**{labels.get('attribution_weights_label', '归因权重')}**:")
-                weight_labels = {
-                    "technical_indicators": ("📈", labels.get('technical_indicators_label', '技术指标')),
-                    "news_sentiment": ("📰", labels.get('news_sentiment_label', '新闻舆情')),
-                    "fundamentals": ("📊", labels.get('fundamentals_label', '基本面')),
-                    "market_conditions": ("🌐", labels.get('market_conditions_label', '市场环境')),
-                }
-                for key, value in weight_items:
-                    icon, label = weight_labels[key]
-                    report_lines.append(f"- {icon} {label}: {value}%")
-                report_lines.append("")
+            weights_line = format_attribution_weights_line(
+                signal_attribution_weight_items(signal_attr), labels
+            )
+            if weights_line:
+                report_lines.extend([
+                    f"**{labels.get('attribution_weights_label', '归因权重')}**: {weights_line}",
+                    "",
+                ])
             bullish = signal_attr.get('strongest_bullish_signal')
             bearish = signal_attr.get('strongest_bearish_signal')
             if bullish:
@@ -1796,13 +1823,8 @@ class HistoryService:
 
     @staticmethod
     def _clean_sniper_value(value: Any) -> str:
-        """Clean sniper point value for display."""
-        if value is None:
-            return "N/A"
-        text = str(value).strip()
-        if not text or text in ("-", "—", "N/A", "None"):
-            return "N/A"
-        return text
+        """Clean sniper point value for display (shared with notification/template paths)."""
+        return clean_sniper_value(value)
 
     def _get_display_operation_advice(
         self,
@@ -1882,7 +1904,7 @@ class HistoryService:
         lines.extend([
             f"### 📈 {labels['market_snapshot_heading']}",
             "",
-            f"| {labels['price_metrics_label']} | {labels['current_price_label']} |",
+            f"| {labels['price_metrics_label']} | {labels['metric_value_label']} |",
             "|------|------|",
         ])
 

@@ -22,6 +22,11 @@ from typing import Any, Iterable, Mapping, Optional
 
 import markdown2
 
+from data_provider.board_rankings import (
+    BOARD_MOVERS_SAMPLE_SOURCE,
+    filter_concept_rankings,
+    strip_invalid_saved_ranking_tables,
+)
 
 PROJECT_URL = "https://github.com/ZhuLinsen/daily_stock_analysis"
 PROJECT_REPOSITORY = "ZhuLinsen/daily_stock_analysis"
@@ -112,6 +117,7 @@ _POSTER_LABELS = {
         "量比": "Volume Ratio", "换手率": "Turnover", "换手": "Turnover", "理想买入": "Ideal Entry",
         "确认买入": "Confirmed Entry", "止损": "Stop Loss", "目标": "Target", "均线": "MA Alignment",
         "量能": "Volume", "趋势分": "Trend Score", "MA5乖离": "MA5 Bias", "支撑": "Support", "压力": "Resistance",
+        "K线形态": "Candlestick Patterns",
         "行动窗口": "Action Window", "下次检查": "Next Check", "上涨": "Advancers", "下跌": "Decliners",
         "涨停": "Limit-up", "跌停": "Limit-down", "成交额": "Turnover", "赚钱效应": "Breadth Score",
         "指数强度": "Index Strength", "涨停结构": "Limit Structure",
@@ -121,6 +127,7 @@ _POSTER_LABELS = {
         "量比": "거래량 비율", "换手率": "회전율", "换手": "회전율", "理想买入": "이상적 진입",
         "确认买入": "확인 진입", "止损": "손절", "目标": "목표", "均线": "이동평균",
         "量能": "거래량", "趋势分": "추세 점수", "MA5乖离": "MA5 이격", "支撑": "지지", "压力": "저항",
+        "K线形态": "캔들 패턴",
         "行动窗口": "행동 구간", "下次检查": "다음 점검", "上涨": "상승", "下跌": "하락",
         "涨停": "상한가", "跌停": "하한가", "成交额": "거래대금", "赚钱效应": "시장 폭 점수",
         "指数强度": "지수 강도", "涨停结构": "상한가 구조",
@@ -216,6 +223,7 @@ class StockPoster:
     snapshot: list[tuple[str, str, str]] = field(default_factory=list)
     sniper: list[tuple[str, str, str]] = field(default_factory=list)
     technical: list[tuple[str, str, str]] = field(default_factory=list)
+    patterns: list[tuple[str, str, str, str]] = field(default_factory=list)
     catalysts: list[str] = field(default_factory=list)
     risks: list[str] = field(default_factory=list)
     watch_items: list[tuple[str, str, str]] = field(default_factory=list)
@@ -243,6 +251,7 @@ class MarketPoster:
     dimensions: list[tuple[str, str, str]] = field(default_factory=list)
     sectors: list[tuple[str, str, str]] = field(default_factory=list)
     laggards: list[tuple[str, str, str]] = field(default_factory=list)
+    sector_source: str = ""
     funds: list[tuple[str, str, str]] = field(default_factory=list)
     focus: list[str] = field(default_factory=list)
     avoid: list[str] = field(default_factory=list)
@@ -294,7 +303,8 @@ def _plain(value: object) -> str:
     text = re.sub(r"!\[([^]]*)\]\([^)]+\)", r"\1", text)
     text = re.sub(r"\[([^]]+)\]\([^)]+\)", r"\1", text)
     text = re.sub(r"<[^>]+>", " ", text)
-    text = re.sub(r"[*_`~]", "", text)
+    # Preserve numeric ranges such as 261%~298% while stripping Markdown strike markers.
+    text = re.sub(r"[*_`]|~{2,}", "", text)
     text = re.sub(r"^[^\w\u4e00-\u9fff+\-]+", "", text)
     return re.sub(r"\s+", " ", text).strip()
 
@@ -530,7 +540,7 @@ def _merge_sector_rankings(
     }
     for offset, item in enumerate(overlay):
         name = _clean_value(item.get("name"), limit=18)
-        change = _signed_percent(item.get("change_pct"))
+        change = _signed_percent(item.get("change_pct", item.get("changePct")))
         if not name:
             continue
         key = _normalize_ranking_name(name)
@@ -758,15 +768,6 @@ def _positive_color_from_change(raw_change: str, change: str) -> str:
         return ""
     normalized_change = re.sub(r"[🟢🔴⚪\s]", "", change or "")
     return _opposite_color(marker_color) if normalized_change.startswith("-") else marker_color
-
-
-def _ranking_change_tone(change: str, *, positive_tone: str, negative_tone: str, default_tone: str) -> str:
-    normalized_change = (change or "").strip()
-    if normalized_change.startswith("+"):
-        return positive_tone
-    if normalized_change.startswith("-"):
-        return negative_tone
-    return default_tone
 
 
 def _has_meaningful_section(markdown_text: str, *terms: str) -> bool:
@@ -1210,6 +1211,15 @@ def _stock_data_from_payload(
     resistance = _number_text(price.get("resistance_level"))
     trend_score = _number_text(trend.get("trend_score"), suffix="/100")
     bias_ma5 = _signed_percent(price.get("bias_ma5"))
+    from src.services.candlestick_evidence import (
+        extract_candlestick_patterns,
+        candlestick_display_rows,
+    )
+
+    poster.patterns = candlestick_display_rows(
+        extract_candlestick_patterns(payload),
+        poster.language,
+    )
     payload_technical = [
         item for item in (
             ("均线", ma_summary, "positive" if "多头" in ma_summary else "negative" if "空头" in ma_summary else "neutral"),
@@ -1411,7 +1421,7 @@ def _market_fund_metrics(markdown_text: str) -> list[tuple[str, str, str]]:
     return metrics[:3]
 
 
-def _market_data(markdown_text: str, generated_on: date) -> MarketPoster:
+def _market_data(markdown_text: str, generated_on: date, *, include_theme_tables: bool = True) -> MarketPoster:
     overview = _section(markdown_text, "盘面总览", "market summary", "breadth & liquidity", "시장 요약")
     score_match = re.search(
         r"(?:盘面信号|市场信号|market signal|시장 신호)\*{0,2}\s*[:：]\s*(\d{1,3})/100(?:\s*[（(]([^，,)]+)[，,]\s*([^）)]+)[）)])?",
@@ -1512,49 +1522,37 @@ def _market_data(markdown_text: str, generated_on: date) -> MarketPoster:
                 tone = "primary"
             poster.breadth.append((label, value, tone))
 
-    sector_section = _section(markdown_text, "板块主线", "sector highlights", "섹터 하이라이트", "주도 섹터")
-    sector_table = (
-        _find_table(sector_section, "板块", "涨跌幅")
-        or _find_table(sector_section, "sector", "change")
-        or _find_table(sector_section, "섹터", "등락률")
-    )
-    if sector_table:
-        for row in sector_table.rows[:3]:
-            if len(row) >= 3:
-                change = _clean_value(row[-1], limit=12)
-                poster.sectors.append(
-                    (
-                        _clean_value(row[-2], limit=20),
-                        change,
-                        _ranking_change_tone(
-                            change,
-                            positive_tone=positive_color,
-                            negative_tone=_opposite_color(positive_color),
-                            default_tone=positive_color,
-                        ),
-                    )
-                )
-    sector_tables = [
-        table
-        for table in _parse_tables(sector_section)
-        if any(term in " ".join(table.headers).lower() for term in ("板块", "sector", "섹터"))
-    ]
-    if len(sector_tables) > 1:
-        for row in sector_tables[1].rows[:3]:
-            if len(row) >= 3:
-                change = _clean_value(row[-1], limit=12)
-                poster.laggards.append(
-                    (
-                        _clean_value(row[-2], limit=20),
-                        change,
-                        _ranking_change_tone(
-                            change,
-                            positive_tone=positive_color,
-                            negative_tone=_opposite_color(positive_color),
-                            default_tone=_opposite_color(positive_color),
-                        ),
-                    )
-                )
+    sector_section = _section(markdown_text, "板块主线", "sector highlights", "sector / theme highlights",
+                              "섹터 하이라이트", "주도 섹터")
+    if include_theme_tables:
+        poster.sector_source = next(
+            (line for line in sector_section.splitlines()
+             if line.startswith(("口径：东方财富板块异动样本", "Source: Eastmoney board-movers sample"))),
+            "",
+        )
+    theme_tables = []
+    industry_tables = []
+    for table in _parse_tables(sector_section):
+        headers = " ".join(table.headers).lower()
+        if any(term in headers for term in ("概念", "题材", "concept", "theme", "테마")):
+            theme_tables.append(table)
+        elif any(term in headers for term in ("板块", "sector", "섹터")):
+            industry_tables.append(table)
+
+    ranking_tables = theme_tables if include_theme_tables and theme_tables else industry_tables
+    for table in ranking_tables:
+        for row in table.rows:
+            if len(row) < 3:
+                continue
+            change = _clean_value(row[-1], limit=12)
+            try:
+                change_value = float(change.removesuffix("%"))
+            except ValueError:
+                continue
+            if change_value > 0 and len(poster.sectors) < 3:
+                poster.sectors.append((_clean_value(row[-2], limit=20), change, positive_color))
+            elif change_value < 0 and len(poster.laggards) < 3:
+                poster.laggards.append((_clean_value(row[-2], limit=20), change, _opposite_color(positive_color)))
 
     catalyst_section = _section(markdown_text, "消息催化", "news catalysts", "뉴스 촉매")
     poster.catalysts = [
@@ -1603,7 +1601,9 @@ def _market_data_from_payload(
 ) -> MarketPoster:
     """Overlay exact market metrics from the persisted market-review payload."""
 
-    poster = _market_data(markdown_text, generated_on)
+    concepts = payload.get("concepts")
+    has_saved_concepts = isinstance(concepts, Mapping) and bool(concepts.get("top") or concepts.get("bottom"))
+    poster = _market_data(markdown_text, generated_on, include_theme_tables=not has_saved_concepts)
     poster.language = _poster_language(markdown_text, payload)
     payload_title = _clean_value(payload.get("title"), limit=36)
     if payload_title and not _DATE_RE.match(payload_title):
@@ -1685,7 +1685,18 @@ def _market_data_from_payload(
         if exact_breadth:
             poster.breadth = _merge_metrics(poster.breadth, exact_breadth)
 
-    sectors = payload.get("sectors")
+    concept_top, concept_bottom = filter_concept_rankings(concepts)
+    if concept_top or concept_bottom:
+        poster.sectors = []
+        poster.laggards = []
+        sectors = {"top": concept_top, "bottom": concept_bottom}
+        if any(item.get("source") == BOARD_MOVERS_SAMPLE_SOURCE for item in concept_top + concept_bottom):
+            poster.sector_source = {
+                "en": "Eastmoney board-movers sample, ranked by price change.",
+                "ko": "이스트머니 업종·테마 변동 표본을 등락률순으로 정렬했습니다.",
+            }.get(poster.language, "东方财富板块异动样本，按涨跌幅排序。")
+    else:
+        sectors = payload.get("sectors")
     top_sectors = sectors.get("top") if isinstance(sectors, Mapping) else None
     if isinstance(top_sectors, list):
         structured_top = [item for item in top_sectors[:3] if isinstance(item, Mapping)]
@@ -1722,8 +1733,9 @@ def _should_keep_market_fallback(markdown_text: str, data: MarketPoster) -> bool
             bool(data.indices),
         ),
         (
-            _has_meaningful_section(markdown_text, "板块主线", "sector highlights", "섹터 하이라이트", "주도 섹터"),
-            bool(data.sectors),
+            _has_meaningful_section(markdown_text, "板块主线", "sector highlights", "sector / theme highlights",
+                                    "섹터 하이라이트", "주도 섹터"),
+            bool(data.sectors or data.laggards),
         ),
         (
             _has_meaningful_section(markdown_text, "消息催化", "news catalysts", "뉴스 촉매"),
@@ -1840,7 +1852,21 @@ def _stock_body(data: StockPoster, fallback_html: str) -> str:
     conclusion = _section_html(_poster_text(language, "core"), "◎", f'<div class="conclusion">{_escape(data.conclusion)}</div>') if data.conclusion else ""
     snapshot = _section_html(_poster_text(language, "snapshot"), "▥", f'<div class="metric-grid snapshot-grid">{_metric_cards(data.snapshot, language=language)}</div>') if data.snapshot else ""
     sniper = _section_html(_poster_text(language, "execution"), "◎", f'<div class="metric-grid sniper-grid sniper-table">{_metric_cards(data.sniper, "sniper", language=language)}</div>') if data.sniper else ""
-    technical = _section_html(_poster_text(language, "technical"), "⌁", f'<div class="metric-grid technical-grid">{_metric_cards(data.technical, language=language)}</div>') if data.technical else ""
+    technical = ""
+    if data.technical:
+        technical = f'<div class="metric-grid technical-grid">{_metric_cards(data.technical, language=language)}</div>'
+    if data.patterns:
+        from src.report_language import get_report_labels
+
+        title = get_report_labels(language)["candlestick_patterns_label"]
+        rows = "".join(
+            f'<div class="pattern-row"><b>{_escape(name)}</b><span>{_escape(day)}</span>'
+            f'<strong class="{_escape(direction)}">{_escape(label)}</strong></div>'
+            for name, day, label, direction in data.patterns
+        )
+        technical += f'<div class="pattern-panel"><div>{_escape(title)}</div>{rows}</div>'
+    if technical:
+        technical = _section_html(_poster_text(language, "technical"), "⌁", technical)
     watch = _section_html(
         _poster_text(language, "next_watch"),
         "✓",
@@ -1873,7 +1899,7 @@ def _stock_body(data: StockPoster, fallback_html: str) -> str:
     return f"{signal_row}{conclusion}{snapshot}{sniper}{technical}{watch}{insights}{positions}{fallback}"
 
 
-def _market_body(data: MarketPoster, fallback_html: str, markdown_text: str) -> str:
+def _market_body(data: MarketPoster, markdown_text: str) -> str:
     language = data.language
     signal = ""
     if data.score:
@@ -1924,6 +1950,8 @@ def _market_body(data: MarketPoster, fallback_html: str, markdown_text: str) -> 
         f'<div class="market-right">{laggards}</div></div>'
         if sectors or laggards else ""
     )
+    if sector_dual and data.sector_source:
+        sector_dual += f'<p>{_escape(data.sector_source)}</p>'
     focus_rows = "".join(
         f'<div class="focus-row"><b>{_escape(_poster_text(language, "focus_tag"))}</b><span>{_escape(value)}</span></div>'
         for value in data.focus
@@ -1950,8 +1978,11 @@ def _market_body(data: MarketPoster, fallback_html: str, markdown_text: str) -> 
     plan = _section_html(_poster_text(language, "strategy"), "✓", _list_html(data.plan), "strategy-strip") if data.plan else ""
     risks = _section_html(_poster_text(language, "risks"), "!", _list_html(data.risks), "risk-strip") if data.risks else ""
     structured = any((signal, indices, breadth, dimensions, sector_dual, detail_dual, catalysts, plan, risks))
-    keep_fallback = not structured or _should_keep_market_fallback(markdown_text, data)
-    fallback = f'<section class="report-fallback"><article class="report-content">{fallback_html}</article></section>' if keep_fallback else ""
+    fallback = ""
+    if not structured or _should_keep_market_fallback(markdown_text, data):
+        body_markdown = _HEADING_RE.sub("", markdown_text, count=1).strip()
+        fallback_html = _render_markdown_fragment(body_markdown)
+        fallback = f'<section class="report-fallback"><article class="report-content">{fallback_html}</article></section>'
     return f"{signal}{indices}{breadth}{dimensions}{sector_dual}{detail_dual}{catalysts}{plan}{risks}{fallback}"
 
 
@@ -1985,8 +2016,6 @@ def _multi_market_body(
         if isinstance(market_payloads.get(region), Mapping)
     ]
     for segment in segments:
-        body_markdown = _HEADING_RE.sub("", segment.markdown, count=1).strip()
-        fallback_html = _render_markdown_fragment(body_markdown)
         region = _market_region_for_segment(segment)
         payload = market_payloads.get(region) if region else None
         if not isinstance(payload, Mapping) and unused_regions:
@@ -1994,15 +2023,16 @@ def _multi_market_body(
             region = unused_regions[0]
         if region in unused_regions:
             unused_regions.remove(region)
-        data = (
-            _market_data_from_payload(payload, segment.markdown, generated_on)
-            if isinstance(payload, Mapping)
-            else _market_data(segment.markdown, generated_on)
-        )
+        markdown = segment.markdown
+        if isinstance(payload, Mapping):
+            markdown = strip_invalid_saved_ranking_tables(markdown, payload.get("concepts"))
+            data = _market_data_from_payload(payload, markdown, generated_on)
+        else:
+            data = _market_data(markdown, generated_on)
         title = data.title or segment.title
         blocks.append(
             f'<section class="poster-section market-region-title"><h2><b>◎</b>{_escape(title)}</h2></section>'
-            f"{_market_body(data, fallback_html, segment.markdown)}"
+            f"{_market_body(data, markdown)}"
         )
     return "".join(blocks)
 
@@ -2085,8 +2115,9 @@ def build_share_image_html(
     is_single_stock = len(stock_headings) == 1
     report_kind = "market" if is_market else "stock" if is_single_stock else "dashboard"
 
-    body_markdown = _HEADING_RE.sub("", markdown_text, count=1).strip()
-    fallback_html = _render_markdown_fragment(body_markdown)
+    if not is_market:
+        body_markdown = _HEADING_RE.sub("", markdown_text, count=1).strip()
+        fallback_html = _render_markdown_fragment(body_markdown)
     stamp = _extract_date(markdown_text, generated)
     source_line = ""
     if report_kind == "market":
@@ -2099,15 +2130,15 @@ def build_share_image_html(
                 structured_payload=structured_payload,
             )
         else:
-            data = (
-                _market_data_from_payload(structured_payload, markdown_text, generated)
-                if isinstance(structured_payload, Mapping)
-                else _market_data(markdown_text, generated)
-            )
+            if isinstance(structured_payload, Mapping):
+                markdown_text = strip_invalid_saved_ranking_tables(markdown_text, structured_payload.get("concepts"))
+                data = _market_data_from_payload(structured_payload, markdown_text, generated)
+            else:
+                data = _market_data(markdown_text, generated)
             title = data.title
             language = data.language
             subtitle = data.summary or _poster_text(language, "market_subtitle")
-            content = _market_body(data, fallback_html, markdown_text)
+            content = _market_body(data, markdown_text)
     elif report_kind == "stock":
         data = (
             _stock_data_from_payload(structured_payload, markdown_text, generated)
@@ -2153,6 +2184,14 @@ def build_share_image_html(
     .signal-row {{ display:table; width:100%; margin:0 0 26px; border-spacing:14px 0; table-layout:fixed; }} .signal-row>div {{ display:table-cell; height:88px; padding:14px 20px; border:1px solid #cad8ec; border-radius:16px; vertical-align:middle; background:rgba(255,255,255,.92); }} .signal-row .action-chip {{ width:24%; color:#fff; text-align:center; font-size:38px; font-weight:850; background:#1974ed; box-shadow:0 10px 24px rgba(25,116,237,.22); }} .signal-row .action-chip.positive{{background:linear-gradient(135deg,#118a55,#19b66f)}} .signal-row .action-chip.negative{{background:linear-gradient(135deg,#e63b45,#ff5a52)}} .signal-score span,.signal-trend span{{margin-right:14px;font-weight:750}} .signal-score strong{{color:#0da15d;font-size:41px}} .signal-score.warning strong{{color:#f59e0b}} .signal-score.negative strong{{color:#ed343d}} .signal-score small{{color:#53627b;font-size:20px}} .signal-trend strong{{color:#1768e8;font-size:30px}} .signal-trend>small{{display:block;margin-top:3px;color:#64748b;font-size:15px}} .signal-trend.positive strong{{color:#0a9c58}} .signal-trend.negative strong{{color:#ed343d}}
     .poster-section {{ margin:0 10px 25px; }} .poster-section h2 {{ margin:0 0 12px; font-size:29px; line-height:1.3; }} .poster-section h2 b {{ display:inline-block; width:34px; color:#176ff2; font-family:Arial,sans-serif; }}
     .conclusion {{ padding:16px 24px; border:1.5px solid #72a8ff; border-radius:14px; color:#13294e; background:linear-gradient(90deg,#f9fcff,#eff6ff); font-size:25px; font-weight:600; }}
+    .pattern-panel {{ margin:15px 12px 0; padding:16px 24px 8px; background:#f4f8ff; border-radius:16px; color:#536987; font-size:20px; font-weight:600; }}
+    .pattern-row {{ display:table; width:100%; padding:12px 0; }}
+    .pattern-row + .pattern-row {{ border-top:1px solid #dae4f1; }}
+    .pattern-row b,.pattern-row span,.pattern-row strong {{ display:table-cell; vertical-align:middle; }}
+    .pattern-row b {{ color:#10254b; font-size:25px; }}
+    .pattern-row span {{ text-align:right; white-space:nowrap; padding:0 24px; font-variant-numeric:tabular-nums; }}
+    .pattern-row strong {{ width:120px; text-align:center; white-space:nowrap; padding:5px 10px; border-radius:12px; background:#fce6e8; color:#b42732; }}
+    .pattern-row .bullish {{ background:#d9f4e9; color:#09754d; }}
     .metric-grid {{ display:table; width:100%; border-spacing:12px 0; table-layout:fixed; }} .metric {{ display:table-cell; height:112px; padding:14px 12px; border:1px solid #d0dced; border-radius:16px; text-align:center; vertical-align:middle; background:rgba(255,255,255,.92); }} .metric span {{ display:block; margin-bottom:5px; color:#233653; font-weight:700; }} .metric strong {{ display:block; color:#10254b; font-size:31px; line-height:1.25; overflow-wrap:break-word; word-break:normal; }} .metric.primary strong{{color:#1768e8}} .metric.up strong,.metric.positive strong,.metric.buy strong,.metric.green strong{{color:#0a9c58}} .metric.down strong,.metric.negative strong,.metric.stop strong,.metric.red strong{{color:#ed343d}} .metric.hot strong{{color:#ff4a36}} .metric.secondary strong{{color:#1768e8}} .metric.target strong{{color:#ff8a00}} .sniper-grid .metric{{height:112px}} .sniper-grid .metric strong{{font-size:29px}} .technical-grid .metric strong{{font-size:26px}}
     .watch-grid{{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px 12px}} .watch-card{{min-height:78px;padding:12px 16px;border:1px solid #d2deef;border-left:4px solid #1768e8;border-radius:13px;background:linear-gradient(145deg,#f7faff,#fff)}} .watch-card.warning{{border-left-color:#f59e0b}} .watch-card.secondary{{border-left-color:#6d5dfc}} .watch-card span{{display:block;color:#52647f;font-size:16px;font-weight:750}} .watch-card p{{margin:4px 0 0;color:#152a4d;font-size:18px;font-weight:650;line-height:1.35}} .two-column {{ display:table; width:100%; border-spacing:12px 0; table-layout:fixed; }} .insight {{ display:table-cell; width:50%; padding:15px 20px; border:1px solid #d5e1f0; border-radius:15px; background:#fff; vertical-align:top; }} .insight.positive{{background:linear-gradient(145deg,#f1fff7,#fff)}} .insight.negative{{background:linear-gradient(145deg,#fff4f4,#fff)}} .insight h3{{margin:0 0 6px;color:#0a9c58;font-size:23px}} .insight.negative h3{{color:#ed343d}} .insight ul{{font-size:19px}} ul{{margin:4px 0;padding-left:25px}} li{{margin:5px 0}}
     .position-box {{ overflow:hidden; border:1px solid #d5e1f0; border-radius:15px; background:#fff; }} .position-row {{ display:table; width:100%; padding:10px 18px; border-bottom:1px solid #e5ecf5; }} .position-row:last-child{{border:0}} .position-row .pill,.position-row p{{display:table-cell;vertical-align:middle}} .position-row .pill{{width:92px;padding:5px 10px;border-radius:8px;color:#fff;text-align:center;font-size:18px;font-weight:750;background:#357dea}} .position-row .pill.warning{{background:#f2a20c}} .position-row .pill.positive{{background:#13a365}} .position-row .pill.negative{{background:#eb3e47}} .position-row p{{margin:0;padding-left:16px}}

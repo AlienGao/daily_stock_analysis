@@ -3800,6 +3800,17 @@ const STYLE_PANELS: StylePanelConfig[] = [
     lineColor: '#22d3ee',
   },
   {
+    key: '931239.CSI|DXY.ECB',
+    title: '港股通汽车 / 美元指数',
+    nameA: '港股通汽车',
+    nameB: '美元指数',
+    note: '比值升 = 车企上涨 + 美元走弱，降反之',
+    codeA: '931239.CSI',
+    codeB: 'DXY.ECB',
+    quantileLevels: [0.1, 0.9] as [number, number],
+    lineColor: '#facc15',
+  },
+  {
     key: 'H30533.CSI|DXY.ECB',
     title: '中概互联 / 美元指数',
     nameA: '中概互联',

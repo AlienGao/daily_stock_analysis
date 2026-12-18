@@ -412,6 +412,40 @@ export interface AnalysisContextPackOverview {
   metadata: AnalysisContextPackOverviewMetadata;
 }
 
+/** Lightweight multi-strategy consensus strip (issue #2071) */
+export type StrategyConsensusLevel = 'high' | 'medium' | 'low' | 'insufficient' | 'unknown';
+export type StrategyConflictSeverity = 'none' | 'low' | 'medium' | 'high' | 'unknown';
+
+export interface StrategyConsensusSummary {
+  bullCount: number;
+  bearCount: number;
+  neutralCount: number;
+  totalCount: number;
+  consensusLevel: StrategyConsensusLevel;
+  conflictCount: number;
+  conflictSeverity: StrategyConflictSeverity;
+}
+
+export type CandlestickPatternId =
+  | 'morning_star'
+  | 'evening_star'
+  | 'bullish_engulfing'
+  | 'bearish_engulfing'
+  | 'three_white_soldiers'
+  | 'three_black_crows'
+  | 'hammer'
+  | 'hanging_man'
+  | 'inverted_hammer'
+  | 'shooting_star'
+  | 'double_bottom';
+
+export interface CandlestickPatternEvidence {
+  patternId: CandlestickPatternId;
+  direction: 'bullish' | 'bearish';
+  strength: 'medium' | 'strong';
+  confirmedDate: string;
+}
+
 /** Details section */
 export interface ReportDetails {
   newsContent?: string;
@@ -425,6 +459,8 @@ export interface ReportDetails {
   sectorRankings?: SectorRankings;
   conceptRankings?: SectorRankings;
   marketStructure?: MarketStructureContext | null;
+  strategyConsensus?: StrategyConsensusSummary | null;
+  candlestickPatterns?: CandlestickPatternEvidence[] | null;
 }
 
 /** Full analysis report */
@@ -528,6 +564,7 @@ export interface TaskStatus {
   traceId?: string;
   status: 'pending' | 'processing' | 'completed' | 'failed' | 'cancel_requested' | 'cancelled';
   progress?: number;
+  message?: string;
   result?: AnalysisResult;
   marketReviewReport?: string;
   marketReviewPayload?: MarketReviewPayload;

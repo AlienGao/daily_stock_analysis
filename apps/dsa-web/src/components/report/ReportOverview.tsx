@@ -4,10 +4,14 @@ import type {
   ReportMeta,
   ReportSummary as ReportSummaryType,
 } from '../../types/analysis';
-import { Badge, Card } from '../common';
+import { Badge, Button, Card, ScoreGauge } from '../common';
 import { formatDateTime } from '../../utils/format';
 import { getMarketPhaseSummaryLabel, getPartialBarLabel } from '../../utils/marketPhase';
-import { getReportText, normalizeReportLanguage } from '../../utils/reportLanguage';
+import {
+  getCandlestickRows,
+  getReportText,
+  normalizeReportLanguage,
+} from '../../utils/reportLanguage';
 import { useUiLanguage } from '../../contexts/UiLanguageContext';
 import { ShareImageButton } from './ShareImageButton';
 
@@ -166,9 +170,15 @@ export const ReportOverview: React.FC<ReportOverviewProps> = ({
   meta,
   summary,
   details,
+  watchlist,
 }) => {
+  const { t } = useUiLanguage();
   const reportLanguage = normalizeReportLanguage(meta.reportLanguage);
   const text = getReportText(reportLanguage);
+  const patternRows = getCandlestickRows(
+    details?.candlestickPatterns,
+    reportLanguage,
+  );
   const marketPhaseLabel = getMarketPhaseSummaryLabel(meta.marketPhaseSummary, reportLanguage);
   const partialBarLabel = meta.marketPhaseSummary?.isPartialBar === true
     ? getPartialBarLabel(reportLanguage)
@@ -244,7 +254,7 @@ export const ReportOverview: React.FC<ReportOverviewProps> = ({
   return (
     <div className="space-y-5">
       {/* 主信息区 - 两列布局 */}
-      <div className="grid grid-cols-1 lg:grid-cols-3 gap-5">
+      <div className="grid grid-cols-1 lg:grid-cols-3 gap-5 items-start">
         {/* 左侧：股票信息与结论 */}
         <div className="lg:col-span-2 space-y-5">
           {/* 股票头部 */}
@@ -302,6 +312,26 @@ export const ReportOverview: React.FC<ReportOverviewProps> = ({
               <p className="mt-2 max-w-[62ch] whitespace-pre-wrap text-left text-[15px] leading-7 text-foreground">
                 {summary.analysisSummary || text.noAnalysisSummary}
               </p>
+              {patternRows.length > 0 ? (
+                <div className="mt-4 border-t border-border/60 pt-3 text-left">
+                  <span className="label-uppercase">{text.candlestickPatterns}</span>
+                  <ul className="mt-1 divide-y divide-border/50">
+                    {patternRows.map(({ patternId, name, confirmedDate, direction, label }) => (
+                      <li key={patternId} className="flex items-center gap-3 py-2 text-sm">
+                        <span className="min-w-0 flex-1 font-medium text-foreground">{name}</span>
+                        <time dateTime={confirmedDate} className="shrink-0 text-xs tabular-nums text-muted-text">
+                          {confirmedDate}
+                        </time>
+                        <span className={`shrink-0 whitespace-nowrap rounded-md px-2 py-1 text-xs font-medium ${
+                          direction === 'bullish' ? 'bg-success/10 text-success' : 'bg-danger/10 text-danger'
+                        }`}>
+                          {label}
+                        </span>
+                      </li>
+                    ))}
+                  </ul>
+                </div>
+              ) : null}
               {details?.emptyNewsDisclosure ? (
                 <p
                   role="note"
@@ -312,13 +342,16 @@ export const ReportOverview: React.FC<ReportOverviewProps> = ({
               ) : null}
             </div>
           </Card>
-        </div>
 
-
-        {/* 操作建议 / 趋势预测 / 板块联动 — 跨列全宽 */}
-        <div className="lg:col-span-3">
-          <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
-            <div className="rounded-xl border border-border bg-card p-4">
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-4 items-start">
+            {/* 操作建议 */}
+            <Card
+              variant="bordered"
+              padding="sm"
+              hoverable
+              className="home-panel-card home-insight-card"
+              style={{ ['--home-insight-tone' as string]: 'var(--home-strategy-buy)' }}
+            >
               <div className="flex items-start gap-3">
                 <div className="home-insight-icon w-8 h-8 rounded-lg bg-success/10 flex items-center justify-center flex-shrink-0">
                   <svg className="w-4 h-4 text-success" fill="none" stroke="currentColor" viewBox="0 0 24 24">
@@ -332,8 +365,16 @@ export const ReportOverview: React.FC<ReportOverviewProps> = ({
                   </p>
                 </div>
               </div>
-            </div>
-            <div className="rounded-xl border border-border bg-card p-4">
+            </Card>
+
+            {/* 趋势预测 */}
+            <Card
+              variant="bordered"
+              padding="sm"
+              hoverable
+              className="home-panel-card home-insight-card"
+              style={{ ['--home-insight-tone' as string]: 'var(--home-strategy-take)' }}
+            >
               <div className="flex items-start gap-3">
                 <div className="home-insight-icon w-8 h-8 rounded-lg bg-warning/10 flex items-center justify-center flex-shrink-0">
                   <svg className="w-4 h-4 text-warning" fill="none" stroke="currentColor" viewBox="0 0 24 24">
@@ -347,22 +388,53 @@ export const ReportOverview: React.FC<ReportOverviewProps> = ({
                   </p>
                 </div>
               </div>
-
-            </div>
-            {preparedRelatedBoards.length > 0 && (
-              <div className="rounded-xl border border-border bg-card p-4">
-                <section aria-label={text.relatedBoards}>
-                  <div className="mb-3 flex items-baseline gap-2">
-                    <span className="label-uppercase">{text.boardLinkage}</span>
-                    <h3 className="mt-0.5 text-base font-semibold text-foreground">{text.relatedBoards}</h3>
-                  </div>
-                  <div className="home-related-board-list flex w-full min-w-0 max-w-full flex-nowrap items-center gap-2 overflow-x-auto touch-pan-x">
-                    {preparedRelatedBoards.map(renderBoardChip)}
-                  </div>
-                </section>
-              </div>
-            )}
+            </Card>
           </div>
+
+          {preparedRelatedBoards.length > 0 && (
+            <Card variant="bordered" padding="sm" className="home-panel-card min-w-0 max-w-full text-left">
+              <section aria-label={text.relatedBoards} className="min-w-0 max-w-full">
+                <div className="mb-3 flex min-w-0 items-baseline gap-2">
+                  <span className="label-uppercase">{text.boardLinkage}</span>
+                  <h3 className="mt-0.5 text-base font-semibold text-foreground">{text.relatedBoards}</h3>
+                </div>
+
+                <div className="home-related-board-list flex min-h-6 w-full min-w-0 max-w-full flex-nowrap items-center gap-2 overflow-x-auto overscroll-x-contain touch-pan-x pb-1">
+                  {preparedRelatedBoards.map(renderBoardChip)}
+                </div>
+              </section>
+            </Card>
+          )}
+        </div>
+
+        {/* 右侧：情绪指标 / 自选操作 */}
+        <div className="flex flex-col space-y-4">
+          {watchlist && meta.reportType !== 'market_review' && meta.assetType !== 'index' && (
+            <Card variant="bordered" padding="sm" className="home-panel-card">
+              <div className="text-center space-y-3">
+                <span className="label-uppercase">{t('report.watchlist')}</span>
+                <div className="text-xs text-muted-text font-mono">{meta.stockCode}</div>
+                <Button
+                  variant={watchlist.isInWatchlist(meta.stockCode) ? 'danger-subtle' : 'secondary'}
+                  size="sm"
+                  isLoading={watchlist.isActioning}
+                  onClick={() => watchlist.onToggle(meta.stockCode)}
+                  className="w-full text-xs"
+                >
+                  {watchlist.isInWatchlist(meta.stockCode) ? t('report.removeFromWatchlist') : t('report.addToWatchlist')}
+                </Button>
+                {watchlist.actionMessage && (
+                  <p className="text-[11px] text-secondary-text animate-in fade-in">{watchlist.actionMessage}</p>
+                )}
+              </div>
+            </Card>
+          )}
+          <Card variant="bordered" padding="md" className="home-panel-card home-rail-card !overflow-visible">
+            <div className="text-center">
+              <h3 className="mb-5 text-sm font-medium tracking-wide text-foreground">{text.marketSentiment}</h3>
+              <ScoreGauge score={summary.sentimentScore} size="lg" language={reportLanguage} />
+            </div>
+          </Card>
         </div>
       </div>
     </div>

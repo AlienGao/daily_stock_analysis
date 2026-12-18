@@ -17,11 +17,12 @@ import logging
 import math
 import re
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Optional, Dict, Any, Iterator, List, Tuple, Callable, Union
 
 from json_repair import repair_json
 
+from data_provider.base import _is_etf_code
 from src.llm.transport import (
     NativeConfigError,
     create_router,
@@ -117,6 +118,7 @@ from src.schemas.decision_action import build_action_fields, normalize_decision_
 from src.schemas.decision_scale import (
     CANONICAL_DECISION_SCALE_PROMPT_EN,
     CANONICAL_DECISION_SCALE_PROMPT_ZH,
+    extract_decision_guardrail_reason,
     score_band_metadata,
 )
 from src.schemas.report_schema import AnalysisReportSchema
@@ -671,17 +673,22 @@ _STRUCTURAL_RISK_PHRASE_HINTS = (
 )
 
 _CAPITAL_FLOW_UNAVAILABLE_STATUS = {
-    "not_supported",
-    "not supported",
-    "unsupported",
+    "failed",
     "unavailable",
-    "not_available",
     "not available",
     "none",
     "na",
     "n/a",
     "null",
     "missing",
+}
+
+_UNCOVERED_CAPITAL_FLOW_MARKETS = {
+    "us",
+    "jp",
+    "kr",
+    "tw",
+    "au",
 }
 
 
@@ -1521,7 +1528,13 @@ def stabilize_decision_with_structure(
         flow_bias, flow_reason = _capital_flow_bias_with_status(fundamental_context)
         if flow_bias == "unavailable":
             if isinstance(fundamental_context, dict) and "capital_flow" in fundamental_context:
-                if decision_type == "buy" or advice_decision_type == "buy":
+                # Only markets/assets without any capital-flow provider skip this guard.
+                flow_not_covered = flow_reason == "not_supported" and (
+                    fundamental_context.get("market") in _UNCOVERED_CAPITAL_FLOW_MARKETS
+                    or detect_market(result.code) in _UNCOVERED_CAPITAL_FLOW_MARKETS
+                    or _is_etf_code(result.code or "")
+                )
+                if not flow_not_covered and (decision_type == "buy" or advice_decision_type == "buy"):
                     _downgrade_buy_without_capital_flow(
                         result,
                         language,
@@ -1538,6 +1551,8 @@ def stabilize_decision_with_structure(
                         support=support,
                         resistance=resistance,
                         flow_status=flow_reason,
+                        record_reason=not flow_not_covered,
+                        instrument_unsupported=flow_not_covered,
                     )
             return
 
@@ -1757,8 +1772,10 @@ def _capital_flow_bias_with_status(
         return "unavailable", "capital_flow_block_missing"
     status = str(block.get("status") or "").strip().lower()
     normalized_status = status.replace("-", " ").replace("_", " ").strip()
-    if normalized_status in _CAPITAL_FLOW_UNAVAILABLE_STATUS or "not supported" in normalized_status:
-        return "unavailable", status or "not_supported"
+    if normalized_status == "unsupported" or "not supported" in normalized_status:
+        return "unavailable", "not_supported"
+    if normalized_status in _CAPITAL_FLOW_UNAVAILABLE_STATUS:
+        return "unavailable", status
     data = block.get("data") if isinstance(block.get("data"), dict) else block
     stock_flow = data.get("stock_flow") if isinstance(data, dict) else None
     if not isinstance(stock_flow, dict) or not stock_flow:
@@ -1789,10 +1806,19 @@ def _capital_flow_bias_with_status(
     return "neutral", "neutral"
 
 
-def _capital_flow_status_for_stability(reason: str, language: str) -> str:
+def _capital_flow_status_for_stability(
+    reason: str,
+    language: str,
+    *,
+    instrument_unsupported: bool = False,
+) -> str:
     normalized = str(reason or "").strip().lower()
-    if "not_supported" in normalized or "unsupported" in normalized or "not available" in normalized:
-        return "市场资金流服务暂不支持" if language == "zh" else "Capital flow source unsupported"
+    if normalized == "not_supported":
+        if instrument_unsupported:
+            return "当前标的暂不支持资金流" if language == "zh" else "Capital flow unsupported for this instrument"
+        return "市场或当前源暂不支持资金流" if language == "zh" else "Capital flow source unsupported"
+    if normalized == "failed":
+        return "资金流取数失败" if language == "zh" else "Capital flow fetch failed"
     if "empty_stock_flow" in normalized or "missing" in normalized:
         return "资金流数据缺失" if language == "zh" else "capital flow data unavailable"
     return "资金流数据不可用" if language == "zh" else "capital flow unavailable"
@@ -1806,18 +1832,30 @@ def _set_decision_stability_unavailable(
     support: Optional[float],
     resistance: Optional[float],
     flow_status: str,
+    record_reason: bool = True,
+    instrument_unsupported: bool = False,
 ) -> None:
     dashboard = result.dashboard if isinstance(result.dashboard, dict) else {}
     result.dashboard = dashboard
-    dashboard["decision_stability"] = {
+    stability = {
         "applied": False,
-        "reason": "资金流不可用，未使用资金流校准" if language == "zh" else "Capital flow unavailable; stability calibration not applied",
-        "capital_flow_status": _capital_flow_status_for_stability(flow_status, language),
+        "capital_flow_status": _capital_flow_status_for_stability(
+            flow_status,
+            language,
+            instrument_unsupported=instrument_unsupported,
+        ),
         "current_price": current_price,
         "support": support,
         "resistance": resistance,
         "capital_flow_bias": "unavailable",
     }
+    if record_reason:
+        stability["reason"] = (
+            "资金流不可用，未使用资金流校准"
+            if language == "zh"
+            else "Capital flow unavailable; stability calibration not applied"
+        )
+    dashboard["decision_stability"] = stability
     _sync_stability_dashboard_fields(result)
 
 
@@ -2270,10 +2308,22 @@ class AnalysisResult:
     # ========== 基本面上下文（仅运行时，用于通知拼装；不持久化到 to_dict）==========
     fundamental_context: Optional[Dict[str, Any]] = None
     market_structure_context: Optional[Dict[str, Any]] = None
+    # ========== 近期已确认 K 线形态证据（确定性引擎产出，不从模型输出反填）==========
+    candlestick_patterns: List[Dict[str, str]] = field(default_factory=list)
 
     def to_dict(self) -> Dict[str, Any]:
         """转换为字典"""
-        return {
+        from src.services.candlestick_evidence import (
+            normalize_candlestick_patterns,
+            sanitize_candlestick_payload,
+        )
+
+        safe_dashboard = self.dashboard
+        if isinstance(self.dashboard, dict):
+            cleaned_dash = sanitize_candlestick_payload({"dashboard": self.dashboard})
+            safe_dashboard = cleaned_dash.get("dashboard", self.dashboard)
+
+        payload = {
             'code': self.code,
             'name': self.name,
             'sentiment_score': self.sentiment_score,
@@ -2284,7 +2334,7 @@ class AnalysisResult:
             'report_language': self.report_language,
             'action': self.action,
             'action_label': self.action_label,
-            'dashboard': self.dashboard,  # 决策仪表盘数据
+            'dashboard': safe_dashboard,  # 决策仪表盘数据
             'matched_skills': self.matched_skills,  # 本次分析命中的技能
             'trend_analysis': self.trend_analysis,
             'short_term_outlook': self.short_term_outlook,
@@ -2315,6 +2365,10 @@ class AnalysisResult:
             'model_used': self.model_used,
             'market_structure_context': self.market_structure_context,
         }
+        normalized_patterns = normalize_candlestick_patterns(self.candlestick_patterns)
+        if normalized_patterns:
+            payload['candlestick_patterns'] = normalized_patterns
+        return payload
 
     def get_core_conclusion(self) -> str:
         """获取核心结论（一句话）"""
@@ -2413,7 +2467,15 @@ def populate_decision_action_fields(
         report_type=report_type,
         report_language=getattr(result, "report_language", "zh"),
         sentiment_score=getattr(result, "sentiment_score", None),
-        guardrail_reason=getattr(result, "guardrail_reason", None),
+        guardrail_reason=extract_decision_guardrail_reason(
+            {
+                "guardrail_reason": getattr(result, "guardrail_reason", None),
+                "downgrade_reason": getattr(result, "downgrade_reason", None),
+                "decision_score_guardrail_reason": getattr(result, "decision_score_guardrail_reason", None),
+                "dashboard": getattr(result, "dashboard", None),
+                "metadata": getattr(result, "metadata", None),
+            }
+        ),
         align_with_score=align_with_score,
     )
     result.action = fields["action"]
@@ -2886,6 +2948,16 @@ Output strictly in the following JSON format. This is a complete Decision Dashbo
     "action": "buy/add/hold/reduce/sell/watch/avoid/alert",
     "guardrail_reason": "Reason for the downgrade/upgrade when the score band and the final action differ; otherwise leave empty",
     "confidence_level": "High/Medium/Low",
+
+    "matched_skills": [
+        {
+            "id": "Must exactly match an id from the Active Trading Skills section above (e.g. bull_trend, ma_golden_cross); output an empty array [] when no skills are active",
+            "name": "Skill display name (e.g. Bull Trend, MA Golden Cross)",
+            "confidence": "High/Medium/Low",
+            "reason": "One-sentence trigger evidence (within 30 words, citing concrete data such as MA5>MA10>MA20 and bias 3.2% in the safe zone)",
+            "matched_conditions": ["Specific condition met 1", "Specific condition met 2"]
+        }
+    ],
 
     "dashboard": {
         "core_conclusion": {
@@ -5775,6 +5847,14 @@ Output strictly in the following JSON format. This is a complete Decision Dashbo
             )
             if quant_section:
                 prompt += quant_section
+            from src.services.candlestick_evidence import format_candlestick_prompt_section
+
+            pattern_section = format_candlestick_prompt_section(
+                trend.get('candlestick_patterns'),
+                report_language=report_language,
+            )
+            if pattern_section:
+                prompt += pattern_section
 
         # Discovery engine factor signals (including R&D loop generated factors)
         discovery_signals = context.get('discovery_signals')
@@ -5962,18 +6042,6 @@ Generate the Decision Dashboard for **{stock_name}({code})**, output strictly in
 > - `risk_alerts` 中不得出现基金管理人相关的公司经营风险
 
 """
-        if english:
-            prompt += f"""
-### ⚠️ Important: output the correct stock name format
-The correct stock name format is "Stock name (stock code)", e.g. "Apple (AAPL)".
-If the stock name shown above is "Stock {code}" or incorrect, **state the correct company name explicitly** at the beginning of the analysis.
-"""
-        else:
-            prompt += f"""
-### ⚠️ 重要：输出正确的股票名称格式
-正确的股票名称格式为“股票名称（股票代码）”，例如“贵州茅台（600519）”。
-如果上方显示的股票名称为"股票{code}"或不正确，请在分析开头**明确输出该股票的正确中文全称**。
-"""
         if english and use_legacy_default_prompt:
             prompt += """
 
@@ -6018,7 +6086,7 @@ If the stock name shown above is "Stock {code}" or incorrect, **state the correc
             prompt += f"""
 
 ### Decision Dashboard requirements:
-- **Stock name**: must output the correct company name (e.g. "Apple" rather than "Stock AAPL")
+- **Stock name**: set `stock_name` inside the JSON object to the correct company name (e.g. "Apple" rather than "Stock AAPL"); do not output prose before or after the JSON
 - **Core conclusion**: say clearly in one sentence whether to buy, sell or wait
 - **Position-specific advice**: what to do without a position vs. what to do as a holder
 - **Concrete sniper levels**: buy price, stop-loss price, target price (to two decimals)
@@ -6031,7 +6099,7 @@ Output the complete Decision Dashboard in JSON format."""
             prompt += f"""
 
 ### 决策仪表盘要求：
-- **股票名称**：必须输出正确的中文全称（如"贵州茅台"而非"股票600519"）
+- **股票名称**：在 JSON 对象的 `stock_name` 字段中输出正确的中文全称（如"贵州茅台"而非"股票600519"），切勿在 JSON 之外输出额外说明文字
 - **核心结论**：一句话说清该买/该卖/该等
 - **持仓分类建议**：空仓者怎么做 vs 持仓者怎么做
 - **具体狙击点位**：买入价、止损价、目标价（精确到分）
@@ -6293,12 +6361,17 @@ Output the complete Decision Dashboard in JSON format."""
             raise ValueError("ambiguous_json")
         if len(fenced_matches) == 1:
             match = fenced_matches[0]
-            outside = (text[:match.start()] + text[match.end():]).strip()
-            if outside:
-                raise ValueError("ambiguous_json")
             fence_lang = (match.group("lang") or "").strip().lower()
             if fence_lang not in {"", "json"}:
                 raise ValueError("ambiguous_json")
+            outside = (text[:match.start()] + text[match.end():]).strip()
+            if outside:
+                if (
+                    fence_lang != "json"
+                    or "```" in outside
+                    or any(ch in outside for ch in ("{", "[", "}", "]"))
+                ):
+                    raise ValueError("ambiguous_json")
             json_str = match.group("body").strip()
             data = self._load_analysis_json_candidate(json_str)
             return json_str, data

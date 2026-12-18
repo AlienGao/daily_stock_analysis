@@ -6,10 +6,10 @@
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime, timedelta, timezone
+import contextvars
+from datetime import date, datetime, timedelta, timezone
 import hashlib
 import json
-import os
 from pathlib import Path
 import threading
 import time
@@ -25,6 +25,7 @@ from data_provider.baostock_fetcher import (
     check_baostock_pagination_complete,
 )
 from src.core.stock_execution_context import raise_if_stock_cancelled
+from src.services.screening.config import get_screening_env_value
 from src.services.screening.source_guard import (
     SourceCallTimeout,
     call_with_timeout,
@@ -90,6 +91,7 @@ def enrich_daily_features(
     cache_ttl_seconds: float | None = None,
     max_workers: int | None = None,
     history_fetcher: Callable[..., pd.DataFrame] | None = None,
+    max_bar_date: date | None = None,
 ) -> pd.DataFrame:
     """Attach daily technical features to the first ``max_rows`` candidates.
 
@@ -129,6 +131,8 @@ def enrich_daily_features(
                 cache_dir=cache_dir,
                 cache_ttl_seconds=cache_ttl_seconds,
             )
+            if max_bar_date is not None:
+                hist = _truncate_daily_history_to_date(hist, max_bar_date=max_bar_date)
             if daily_history_is_stale(hist, code=code):
                 hist = hist.copy()
                 hist.attrs["daily_stale"] = True
@@ -152,7 +156,11 @@ def enrich_daily_features(
     else:
         worker_limit = min(_normalize_max_workers(max_workers), len(fetch_requests))
         with ThreadPoolExecutor(max_workers=worker_limit) as executor:
-            fetched_rows = list(executor.map(fetch_one, fetch_requests))
+            futures = [
+                executor.submit(contextvars.copy_context().run, fetch_one, request)
+                for request in fetch_requests
+            ]
+            fetched_rows = [future.result() for future in futures]
 
     for idx, features, error, metadata in fetched_rows:
         for flag in str(metadata.get("daily_quality_flags") or "").split(";"):
@@ -361,16 +369,32 @@ def fetch_daily_history(
     raise error
 
 
+def _truncate_daily_history_to_date(
+    hist: pd.DataFrame,
+    *,
+    max_bar_date: date,
+) -> pd.DataFrame:
+    """Return a copy of ``hist`` keeping only bars on or before ``max_bar_date``."""
+    if hist is None or hist.empty:
+        return hist
+    date_col = "date" if "date" in hist.columns else ("日期" if "日期" in hist.columns else None)
+    if date_col is not None:
+        raw_dates = pd.to_datetime(hist[date_col], errors="coerce")
+        keep = raw_dates.notna() & (raw_dates.dt.date <= max_bar_date)
+        trimmed = hist.loc[keep].copy()
+    elif isinstance(hist.index, pd.DatetimeIndex):
+        keep = hist.index.notna() & (hist.index.date <= max_bar_date)
+        trimmed = hist.loc[keep].copy()
+    else:
+        return hist
+    trimmed.attrs = dict(hist.attrs)
+    return trimmed
+
+
 def _normalize_daily_code(value: object) -> str:
-    text = "" if value is None else str(value).strip()
-    if not text or text.lower() in {"nan", "none", "<na>"}:
-        return ""
-    if text.endswith(".0") and text[:-2].isdigit():
-        text = text[:-2]
-    if text.isdigit():
-        return text.zfill(6)[-6:]
-    digits = "".join(ch for ch in text if ch.isdigit())
-    return digits.zfill(6)[-6:] if digits else text
+    from src.services.screening.normalize import normalize_code
+
+    return normalize_code(value, allow_ticker=True)
 
 
 def _normalize_daily_source(source: str | None) -> str:
@@ -402,8 +426,8 @@ def _daily_call_timeout_seconds() -> float | None:
 
 def _current_tushare_scope() -> tuple[str, str] | None:
     http_url = (
-        os.getenv("TUSHARE_API_URL", "").strip()
-        or os.getenv("TUSHARE_HTTP_URL", "").strip()
+        get_screening_env_value("TUSHARE_API_URL").strip()
+        or get_screening_env_value("TUSHARE_HTTP_URL").strip()
         or _DEFAULT_TUSHARE_HTTP_URL
     )
     return _build_tushare_token_scope(_tushare_token(), http_url)
@@ -846,7 +870,7 @@ def _fetch_daily_tushare(code: str, *, lookback_days: int) -> pd.DataFrame:
 
     start_date = (datetime.now() - timedelta(days=max(lookback_days * 2, 90))).strftime("%Y%m%d")
     end_date = datetime.now().strftime("%Y%m%d")
-    adj = _normalize_tushare_adj(os.getenv("TUSHARE_DAILY_ADJ", "qfq"))
+    adj = _normalize_tushare_adj(get_screening_env_value("TUSHARE_DAILY_ADJ", "qfq"))
     ts_code = _to_tushare_code(code)
     df = pro.daily(
         ts_code=ts_code,
@@ -872,8 +896,8 @@ def _fetch_daily_tushare(code: str, *, lookback_days: int) -> pd.DataFrame:
 
 def _tushare_token() -> str:
     return (
-        os.getenv("TUSHARE_TOKEN", "").strip()
-        or os.getenv("TUSHARE_API_TOKEN", "").strip()
+        get_screening_env_value("TUSHARE_TOKEN").strip()
+        or get_screening_env_value("TUSHARE_API_TOKEN").strip()
     )
 
 
@@ -888,8 +912,8 @@ def _configure_tushare_client(pro: object, *, token: str) -> None:
         pass
 
     http_url = (
-        os.getenv("TUSHARE_API_URL", "").strip()
-        or os.getenv("TUSHARE_HTTP_URL", "").strip()
+        get_screening_env_value("TUSHARE_API_URL").strip()
+        or get_screening_env_value("TUSHARE_HTTP_URL").strip()
         or _DEFAULT_TUSHARE_HTTP_URL
     )
     try:

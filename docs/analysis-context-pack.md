@@ -8,11 +8,13 @@
 
 | 术语 | 当前含义 | 当前主要消费方 | P0 边界 |
 | --- | --- | --- | --- |
-| `storage.get_analysis_context()` | `src/storage.py` 中从数据库最近两天 OHLCV 生成的技术面简上下文，包含 `today`、`yesterday`、`volume_change_ratio`、`price_change_ratio`、`ma_status` 等。当前实现接收 `target_date`，但实际仍取最新两天数据。 | 普通分析主链路、Agent 工具 `get_analysis_context` | 记录为历史技术面输入来源，不把它直接等同于未来 pack。 |
+| `storage.get_analysis_context()` | `src/storage.py` 中从数据库最近两天 OHLCV 生成的技术面简上下文，包含 `today`、`yesterday`、`volume_change_ratio`、`price_change_ratio`、`ma_status` 等。日线 `volume_ratio` 的前期均量非正时返回 `null`；历史记录中已有的无穷值在读取上下文时也返回 `null`。`get_daily_history` 与 SQLite 日线缓存重建使用同一个空值，不把不可计算的量比导出成 NaN。当前实现接收 `target_date`，但实际仍取最新两天数据。 | 普通分析主链路、Agent 工具 `get_analysis_context` | 记录为历史技术面输入来源，不把它直接等同于未来 pack。 |
 | `enhanced_context` | 普通分析中由 `src/core/pipeline.py` 基于 DB 简上下文、实时行情、筹码、趋势、基本面和语言信息增强后的 prompt 上下文。 | `src/analyzer.py` prompt 渲染、`_build_context_snapshot()` | 记录当前 prompt 输入面；P0 不改变字段名或结构。 |
 | `analysis_history.context_snapshot` | 分析完成后写入历史表的持久化快照。普通分析通常包含 `enhanced_context`、`news_content`、`realtime_quote_raw`、`chip_distribution_raw`；Agent 路径保存 `initial_context`。 | 历史详情、同步 analysis/status 响应、回测、部分基本面 fallback 展示 | 记录为持久化消费面；必须保留 `context_snapshot.enhanced_context.date` 兼容。 |
 | Agent executor message context | `AgentExecutor._build_user_message()` 注入首轮用户消息的上下文，适用于 `AGENT_ARCH=single` 路径，目前包含股票代码、报告类型、输出语言、`realtime_quote`、`chip_distribution`、`news_context`。 | 单 Agent 首轮 LLM 消息 | 记录当前首轮可见字段；P0 不补 runtime 注入。 |
 | Agent orchestrator `AgentContext` | `AgentOrchestrator._build_context()` 写入多 Agent 共享上下文，适用于 `AGENT_ARCH=multi` 路径，可预注入 `realtime_quote`、`daily_history`、`chip_distribution`、`trend_result`、`news_context`。 | Technical / Intel / Risk / Decision 多 Agent 链路 | 记录为 orchestrator 内部共享数据面；不预注入 `fundamental_context`，`trend_result` 是否存在取决于 caller 是否传入。 |
+
+普通分析用腾讯实时行情覆盖当日数据时，`enhanced_context.volume_change_ratio` 比较实时累计成交量与上一交易日全天成交量。计算昨量比前会核对腾讯报价所属交易日。计算昨量比和盘中趋势量能指标时，管线将来源标记为 `EfinanceFetcher` 的 A 股日线成交量从手换为股。兼容历史 AkShare 东方财富和新浪记录时，用成交额与日内价格区间确认单位。无法确认的成交量不参与实时昨量比或盘中量能因子。行情提供商返回的量比单独记录在 `realtime.volume_ratio`。
 
 ## P0 范围与非目标
 
@@ -105,7 +107,7 @@ P3 当时不持久化完整 pack，不新增 API/Web/Bot/Desktop 字段，不改
 
 ## #1381 Daily Market Context
 
-#1381 在 AnalysisContextPack 之外新增一个小型每日大盘环境摘要通道，避免把 `market_review` / `market_light` 直接 pack 化。`DAILY_MARKET_CONTEXT_ENABLED` 默认开启；当 `MARKET_REVIEW_ENABLED=true` 且 `DAILY_MARKET_CONTEXT_ENABLED=true` 时，`StockAnalysisPipeline` 会按个股市场（`cn` / `hk` / `us`）加载当日大盘上下文：优先复用 `analysis_history(code=MARKET, report_type=market_review)` 中同日同市场记录；没有同日记录时才调用 `run_market_review(..., return_structured=True, send_notification=False)` 生成本次上下文，且通过进程内 cache 避免同一 Pipeline 重复生成，并在 CLI/定时任务并发路径上通过 market review lock 串行化生成。`DAILY_MARKET_CONTEXT_ENABLED=false` 只关闭个股分析的低敏摘要注入与保守护栏，不关闭大盘复盘本身。
+#1381 在 AnalysisContextPack 之外新增一个小型每日大盘环境摘要通道，避免把 `market_review` / `market_light` 直接 pack 化。`DAILY_MARKET_CONTEXT_ENABLED` 默认开启；当 `MARKET_REVIEW_ENABLED=true` 且 `DAILY_MARKET_CONTEXT_ENABLED=true` 时，`StockAnalysisPipeline` 会按个股市场（`cn` / `hk` / `us`）加载当日大盘上下文：优先复用 `analysis_history(code=MARKET, report_type=market_review)` 中同日同市场记录；没有同日记录时才调用 `run_market_review(..., return_structured=True, send_notification=False)` 生成本次上下文，且通过进程内 cache 避免同一 Pipeline 重复生成，并在 CLI/定时任务并发路径上通过 market review lock 串行化生成。`DAILY_MARKET_CONTEXT_ENABLED=false` 只关闭个股分析的低敏摘要注入与保守护栏，不关闭大盘复盘本身。当保守护栏在弱市/高风险环境下软化激进买入时，除将顶层与 `dashboard.sentiment_score` 封顶至共享上限 `<= 52`（同时保留已更低的校准分，例如封顶后报告可显示 `52` 分而 `DecisionSignal` 仍保留 `45` 分）外，还会同步将既有 `dashboard.decision_score_calibration.adjusted_score`（与 `decision_stability.adjusted_score`）限制在 `<= 52` 并将 `final_action` 设为 `watch`，确保报告展示与 `DecisionSignal` 动作口径及共享分数上限一致。
 
 **Background：**`#1381` 聚焦单股分析的当日大盘上下文复用与回退控制，不改变现有日内阶段、日报或状态建模架构。该段与 `docs/CHANGELOG.md` [Unreleased] 的 #1381 条目保持一致，可作为本轮变更说明的收敛边界。
 **Scope（本轮实现范围）：**`#1381` 仅覆盖后端 runtime 的大盘上下文注入、当日/目标交易日复用控制与保守护栏；不包含独立 API、Web 阶段结果独立展示、四阶段日报结构化持久化或新增日报状态表。涉及主要入口为 `main.py`（调度与 `--no-market-review`）、`src/core/pipeline.py`、`src/core/market_review.py`、`src/services/daily_market_context.py`、`src/analyzer.py`、`src/analysis_context_pack_overview.py`、`src/agent/executor.py`、`src/agent/orchestrator.py`、`src/agent/agents/base_agent.py`、`src/daily_market_context_guardrail.py`；Web 侧仅同步 `DAILY_MARKET_CONTEXT_ENABLED` 设置项文案/帮助，不新增阶段结果展示。
@@ -124,13 +126,13 @@ P3 当时不持久化完整 pack，不新增 API/Web/Bot/Desktop 字段，不改
 
 **契约（cross-asset-v1）：**`src/schemas/cross_asset_context.py` 定义 `CrossAssetContext`（pydantic v2）：`schema_version="cross-asset-v1"`、`market`（cn/hk/us/jp/kr/tw/au）、`trade_date`、`risk_appetite`（`risk_on|neutral|risk_off|unknown`）、六资产组 `indices/fx/rates/commodities/crypto/volatility`、`sector_links`、`impact_summary`、`risk_tags`、`data_quality`。每个资产项强制携带 `source/as_of/stale/error` 质量四元组，缺失/失败数据不得静默伪装成有效数据。`to_safe_dict()` 是唯一允许进入 prompt/快照的形态（白名单低敏：仅 value/change_pct + 四元组 + data_quality，不含 name 与原始 payload）。
 
-**一期范围（单 provider）：**数据读取器 `data_provider/cross_asset_fetcher.py` 仅走 yfinance——hk=`^HSI`/`HSTECH.HK`/`^HSCE`、us=`^GSPC`/`^IXIC`/`^DJI`、jp/kr/tw 各一指数、cn=富时A50（`CHA50CFD`，尽力而为，探测失败记 `not_supported`），全市场共享 `^VIX`（volatility）与美债10Y `^TNX`（rates，Yahoo Close 即百分数口径，不再缩放）。读取器独立于 `DataFetcherManager` 路由链，不污染既有熔断语义。`src/services/cross_asset_context_service.py` 按 (market, trade_date) 进程内缓存，`risk_appetite` 由确定性投票规则生成（有效票 <3 → unknown，净票 ≤-2 → risk_off，≥+2 → risk_on；阈值常量固化于单测），无 LLM 参与。**后续 PR 路线**：akshare A股指数批量、FX（组合 FX 缓存复用）、商品、加密资产 provider；sector_links（“这只股票为什么要看这些外部资产”含行业联动）；risk-off 置信度校准 guardrail；Agent/chat 链注入与切换清理；API meta 透传与 DecisionSignal 键位；Web 展示。
+**一期范围（单 provider）：**数据读取器 `data_provider/cross_asset_fetcher.py` 仅走 yfinance——为全部 7 个市场（`cn/hk/us/jp/kr/tw/au`）配置不少于 3 个本地+区域/全球股指基准代理（如 hk=`^HSI`/`HSTECH.HK`/`^HSCE`、us=`^GSPC`/`^IXIC`/`^DJI`、cn=`CHA50CFD`（尽力而为）+`^HSI`/`HSTECH.HK`/`^GSPC`、kr/tw 含费城半导体 `^SOX` 等）与对应 Yahoo 外汇货币对（`CNY=X`/`USDCNH=X`/`HKD=X`/`DX-Y.NYB`/`EURUSD=X`/`JPY=X`/`KRW=X`/`TWD=X`/`AUDUSD=X`），全市场共享 `^VIX`（volatility）与美债10Y `^TNX`（rates，Yahoo Close 即百分数口径，不再缩放）。抓数顺序固定为 `indices → volatility → rates → fx`，单次 `Ticker.history` 传入受剩余预算与单项上限双重约束的 `timeout`，确保单个慢速/缺数外汇代码不会耗尽默认 8s 预算而饿死股指投票。读取器独立于 `DataFetcherManager` 路由链，不污染既有熔断语义。`src/services/cross_asset_context_service.py` 按 (market, trade_date) 进程内缓存，`risk_appetite` 由确定性投票规则生成（有效票 <3 → unknown，净票 ≤-2 → risk_off，≥+2 → risk_on；`AUDUSD`/`EURUSD` 等反向报价按美元强弱归一化；VIX 低波回落/急跌可投 +1；美债 10Y 收益率急升 ≥+1.5% 投 -1，急跌 ≤-1.5% 仅在**观测到 VIX 且处于非压力区 `<20`** 时投 +1，VIX 缺失或 ≥20 时不计 risk-on 票；摘要最多保留 4 项以防 VIX 与两条股指挤掉决定性外汇/利率信号；阈值常量固化于单测），无 LLM 参与。**后续 PR 路线**：akshare A股指数批量、组合 FX 缓存复用、商品、加密资产 provider；sector_links（“这只股票为什么要看这些外部资产”含行业联动）；risk-off 置信度校准 guardrail；Agent/chat 链注入与切换清理；API meta 透传与 DecisionSignal 键位；Web 展示。
 
 **注入链路（一期=普通分析路径，与 daily_market_context 同构）：**`StockAnalysisPipeline` 在普通路径写 `enhanced_context` 的 `cross_asset_context`（safe dict）与 `cross_asset_context_summary`（渲染后 prompt 段落，仅当非空）；analyzer prompt 在大盘摘要段后拼接 `## 外围环境与跨资产`（en/ko 为 `## Cross-Asset Context`）。渲染器 `src/cross_asset_context_prompt.py` 对 UNTRUSTED 块内全部动态文本做哨兵转义，客户端可透传任意 dict 经 `resolve_stock_scope` 进入 chat context，因此渲染函数对任意输入安全：`value/change_pct` 非数值（含 bool、401 位大整数、inf/nan）跳过该项不抛错（溢出守卫），`risk_appetite/market/trade_date` 先白名单/日期校验再进前导行，控制字符折叠防伪造行结构，块内无有效内容整段返回空，限行预算只裁块体、END 哨兵恒存。开关门控只在 pipeline 写键侧——渲染侧必须对任意输入安全（chat 透传不经过开关）。
 
 **四级降级语义（全部 fail-open）：**1) 开关关 → 不抓数不注入；2) service 异常/超时 → `risk_appetite="unknown"` 最小上下文，渲染降级文案；3) 单组资产失败 → 该组 `data_quality.error` + `limitations` 登记，其余组照常；4) 单 ticker 失败 → 该项 `status="not_supported"`，不阻塞同组其他项。
 
-**限制：**risk_off 判定基于收盘/延迟数据（以 `as_of`/`stale` 显式标注）；免费源 A50 为尽力而为；一期单 provider 下 `cn`/`jp`/`kr`/`tw` 最多产出 2 票（单指数 + VIX），按 3 票阈值 `risk_appetite` 保持 `unknown`；`yfinance` 固定拉取近 5 日窗口，早于窗口的历史目标日期会降级为无数据；`CROSS_ASSET_CONTEXT_TIMEOUT_SECONDS` 是条目/组之间的协作式软上限（单次 yfinance 请求无硬超时），`timeout`/`stale` 调整在缓存未命中时生效；一期不含 risk-off 后验置信度校准（prompt 内约束行先行）、不含 Agent 链注入与 Web/API 展示。回滚方式为关闭 `CROSS_ASSET_CONTEXT_ENABLED`（全链路短路）或撤销本节相关提交。
+**限制：**risk_off 判定基于收盘/延迟数据（以 `as_of`/`stale` 显式标注）；免费源 A50 为尽力而为；`yfinance` 固定拉取近 5 日窗口，早于窗口的历史目标日期会降级为无数据；`CROSS_ASSET_CONTEXT_TIMEOUT_SECONDS` 控制整体预算与单次 yfinance `history(timeout=...)` 上限，`timeout`/`stale` 调整在缓存未命中时生效；一期不含 risk-off 后验置信度校准（prompt 内约束行先行）、不含 Agent 链注入与 Web/API 展示。回滚方式为关闭 `CROSS_ASSET_CONTEXT_ENABLED`（全链路短路）或撤销本节相关提交。
 
 ## P4 历史记录、任务状态与 Web 可见性
 
@@ -168,6 +170,10 @@ P5 在不升级 `PACK_VERSION`、不新增 fetcher、不新增配置项、不做
 评分只计算固定六块，不随辅助块缺失重归一化，未来新增 block 不自动影响总分。权重固定为 `quote=25`、`daily_bars=25`、`technical=25`、`news=10`、`fundamentals=10`、`chip=5`；状态分固定为 `available=100`、`partial=75`、`estimated=75`、`not_supported=70`、`fallback=65`、`stale=50`、`missing=35`、`fetch_failed=25`。总分公式为 `round(sum(block_score * weight) / 100)`。
 
 `limitations` 优先列出核心块 `quote` / `daily_bars` / `technical` 的 `stale`、`fallback`、`missing`、`fetch_failed`、`partial`、`estimated`；其次列出辅助块 `news` / `fundamentals` / `chip` 的 `fetch_failed`、`fallback`、`stale`。辅助块单纯缺失不进入限制列表，避免把新闻缺失、未配置搜索或不支持能力解释成利好/利空。
+
+行情同时过期且来自备用源时，`quote` 仍以 `stale` 计分一次，`limitations` 同时保留 `quote: stale` 和 `quote: fallback`。实际返回行情的提供商可在 `details.analysis_context_pack_overview.blocks` 的 `quote.source` 查看。
+
+Agent 执行后的新闻检索结果写入报告已有的 `dashboard.phase_decision.data_limitations`，不回写首轮输入评分。没有可用新闻证据时，工具超时记为 `news: timeout`，检索失败（含部分维度失败且其余零命中）记为 `news: fetch_failed`，只有实际检索成功且零命中才记为 `news: empty`。渠道未配置、未调用检索、参数校验失败或已有其他新闻证据时，移除模型自行填写的这三类标签。单一检索维度仍以服务最终返回结果为准，前一个供应商失败后备用供应商成功返回零条，按零命中处理。五条限制的预算优先保留检索结果和输入质量限制。离线样例见 `tests/fixtures/agent_data_quality.json`。
 
 Prompt 数据限制只在 `format_analysis_context_pack_prompt_section()` 内渲染，紧跟 pack summary，因此普通分析、single Agent 和 multi-agent 复用同一消费路径。中文输出 `数据限制`，英文输出 `Data Limitations`；只有真实 score 存在时才输出评分行。若 `quote`、`daily_bars` 或 `technical` 为 degraded 状态，Prompt 明确要求最终 JSON 的 `confidence_level` 不得为 `高` / `High`。Prompt 继续只使用 status/source/warnings/missing_reason/低敏评分，不输出 raw payload、新闻正文、趋势原始值、secret、token 或 webhook。
 

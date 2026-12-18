@@ -75,6 +75,10 @@ ALLOWED_SHARED_FIELDS = {
 )
 def test_decision_signal_fields_do_not_leak_into_primary_contracts(schema_model: type[BaseModel]) -> None:
     fields = set(schema_model.model_fields)
+    if schema_model is BacktestResultItem:
+        # Local fork exposes the existing backtest_results.trigger_source column
+        # for auto/manual filtering; it is not a DecisionSignal contract field.
+        fields.discard("trigger_source")
 
     assert not fields & FORBIDDEN_PRIMARY_CONTRACT_SIGNAL_FIELDS
 

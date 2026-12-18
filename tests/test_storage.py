@@ -1,12 +1,14 @@
 # -*- coding: utf-8 -*-
 import unittest
+import json
 import sys
 import os
 import shutil
 import sqlite3
 import tempfile
 import threading
-from datetime import date
+from contextlib import closing
+from datetime import date, datetime
 from unittest.mock import patch
 
 import pandas as pd
@@ -32,10 +34,28 @@ from src.storage import (
 from src.services import stock_list_parser as stock_list_parser_module
 
 class TestStorage(unittest.TestCase):
+    def test_safe_json_dumps_preserves_payload_with_non_finite_values(self) -> None:
+        payload = {
+            "行情": {"ratio": float("nan"), "change": 0.0},
+            "history": (float("inf"), {"change": float("-inf")}, 1.25),
+            "literal": "NaN",
+            "day": date(2026, 12, 1),
+        }
+
+        self.assertEqual(
+            json.loads(DatabaseManager._safe_json_dumps(payload)),
+            {
+                "行情": {"ratio": None, "change": 0.0},
+                "history": [None, {"change": None}, 1.25],
+                "literal": "NaN",
+                "day": "2026-12-01",
+            },
+        )
+
 
     @staticmethod
     def _list_sqlite_indexes(db_path: str, table_name: str) -> dict[str, list[str]]:
-        with sqlite3.connect(db_path) as conn:
+        with closing(sqlite3.connect(db_path)) as conn, conn:
             indexes = {}
             for row in conn.execute(f"PRAGMA index_list({table_name})").fetchall():
                 index_name = row[1]
@@ -65,7 +85,7 @@ class TestStorage(unittest.TestCase):
 
     @staticmethod
     def _list_sqlite_unique_indexes(db_path: str, table_name: str) -> dict[str, list[str]]:
-        with sqlite3.connect(db_path) as conn:
+        with closing(sqlite3.connect(db_path)) as conn, conn:
             rows = conn.execute(f"PRAGMA index_list({table_name})").fetchall()
             unique_indexes = {}
             for row in rows:
@@ -79,6 +99,9 @@ class TestStorage(unittest.TestCase):
                         index_columns.append(column_name)
                 unique_indexes[index_name] = index_columns
             return unique_indexes
+
+    def test_legacy_infinite_volume_ratio_is_missing_in_daily_dict(self):
+        self.assertIsNone(StockDaily(volume_ratio=float("inf")).to_dict()["volume_ratio"])
 
     def test_singleton_rebinds_when_different_db_url_requested(self) -> None:
         """Regression (issue #2436): requesting a different db_url must rebind
@@ -396,7 +419,7 @@ class TestStorage(unittest.TestCase):
         db_path = os.path.join(temp_dir.name, "legacy_intel.sqlite")
 
         try:
-            with sqlite3.connect(db_path) as conn:
+            with closing(sqlite3.connect(db_path)) as conn, conn:
                 conn.execute(
                     """CREATE TABLE intelligence_sources (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -476,7 +499,7 @@ class TestStorage(unittest.TestCase):
                 unique_indexes_after["uix_intel_item_scope"],
                 ["source_id", "url", "scope_type", "scope_value", "market"],
             )
-            with sqlite3.connect(db_path) as conn:
+            with closing(sqlite3.connect(db_path)) as conn, conn:
                 table_count = conn.execute("SELECT COUNT(*) FROM intelligence_items").fetchone()[0]
                 temp_tables = conn.execute(
                     "SELECT name FROM sqlite_master WHERE type='table' AND name LIKE 'intelligence_items_recreate_tmp_%'"
@@ -659,7 +682,7 @@ class TestStorage(unittest.TestCase):
         deeply_nested_json = "[" * 10_000 + "]" * 10_000
 
         try:
-            with sqlite3.connect(db_path) as conn:
+            with closing(sqlite3.connect(db_path)) as conn, conn:
                 conn.execute(
                     """CREATE TABLE decision_signals (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -721,7 +744,7 @@ class TestStorage(unittest.TestCase):
             with self.assertLogs("src.storage", level="INFO") as logs:
                 DatabaseManager(db_url=f"sqlite:///{db_path}")
 
-            with sqlite3.connect(db_path) as conn:
+            with closing(sqlite3.connect(db_path)) as conn, conn:
                 columns = {row[1] for row in conn.execute("PRAGMA table_info(decision_signals)").fetchall()}
                 rows = conn.execute(
                     "SELECT id, decision_profile FROM decision_signals ORDER BY id"
@@ -798,7 +821,7 @@ class TestStorage(unittest.TestCase):
         db_path = os.path.join(temp_dir.name, "existing_decision_profile.db")
 
         try:
-            with sqlite3.connect(db_path) as conn:
+            with closing(sqlite3.connect(db_path)) as conn, conn:
                 conn.execute(
                     """CREATE TABLE decision_signals (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -828,7 +851,7 @@ class TestStorage(unittest.TestCase):
             with self.assertLogs("src.storage", level="INFO") as logs:
                 DatabaseManager(db_url=f"sqlite:///{db_path}")
 
-            with sqlite3.connect(db_path) as conn:
+            with closing(sqlite3.connect(db_path)) as conn, conn:
                 profiles = conn.execute(
                     "SELECT decision_profile FROM decision_signals ORDER BY id"
                 ).fetchall()
@@ -1180,6 +1203,25 @@ class TestStorage(unittest.TestCase):
         self.assertEqual(rows[0]["estimated_tokens"], 42)
 
         DatabaseManager.reset_instance()
+
+    def test_conversation_history_breaks_equal_timestamps_by_message_id(self):
+        from src.storage import ConversationMessage
+
+        DatabaseManager.reset_instance()
+        self.addCleanup(DatabaseManager.reset_instance)
+        db = DatabaseManager(db_url="sqlite:///:memory:")
+        session_id = "equal-timestamps"
+        timestamp = datetime(2026, 1, 1, 12, 0, 0)
+        with db.session_scope() as session:
+            for role, content in [("user", "q1"), ("assistant", "a1"), ("user", "q2")]:
+                session.add(ConversationMessage(
+                    session_id=session_id, role=role, content=content, created_at=timestamp,
+                ))
+
+        history = db.get_conversation_history(session_id, limit=2)
+        self.assertEqual([m["content"] for m in history], ["a1", "q2"])
+        messages = db.get_conversation_messages(session_id, limit=2)
+        self.assertEqual([m["content"] for m in messages], ["q1", "a1"])
 
     def test_provider_turns_do_not_appear_in_visible_or_web_messages_and_delete_with_session(self):
         DatabaseManager.reset_instance()
@@ -1589,8 +1631,8 @@ class TestStorage(unittest.TestCase):
 
             self.assertEqual(total, 1)
         finally:
-            temp_dir.cleanup()
             DatabaseManager.reset_instance()
+            temp_dir.cleanup()
 
     # ------------------------------------------------------------------
     # Story 1.2 — canonical_id column + dual-write (issue #2207 PR2)
