@@ -31,6 +31,7 @@ import {
   fetchPortfolioTop,
   fetchStockKdjScore,
   fetchStockKdjScoresLatest,
+  fetchStockKdjRecommend,
   fetchStyleRatio,
   type PublicFundEtfMarginTrendResponse,
   type PublicFundIndustryItem,
@@ -43,6 +44,8 @@ import {
   type IndustryKdjAllResponse,
   type StockKdjResponse,
   type StockKdjLatestResponse,
+  type StockKdjRecommendItem,
+  type StockKdjRecommendResponse,
   type PublicFundEtfMarginItem,
   type PublicFundEtfMarginResponse,
   type PublicFundNavItem,
@@ -5007,6 +5010,14 @@ const PublicFundPage: React.FC = () => {
   const industryKdjAllFetchedRef = useRef(false);
   const [stockKdjLatest, setStockKdjLatest] = useState<StockKdjLatestResponse | null>(null);
   const stockKdjLatestFetchedRef = useRef(false);
+  // 行业仓位「今日个股推荐」（评分≥70 且风险值环比↑、机会值环比↓）
+  const [stockKdjRecommend, setStockKdjRecommend] = useState<StockKdjRecommendResponse | null>(null);
+  const stockKdjRecommendFetchedRef = useRef(false);
+  // 推荐个股定位：受控行业展开 + 高亮个股行
+  const [expandedIndustries, setExpandedIndustries] = useState<readonly React.Key[]>([]);
+  const [highlightSymbol, setHighlightSymbol] = useState<string | null>(null);
+  const [locateHint, setLocateHint] = useState<string | null>(null);
+  const locateHintTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   // 行业展开行是否展示仓位占比变化曲线（默认关闭）
   const [showIndustryTrend, setShowIndustryTrend] = useState(false);
   const [navData, setNavData] = useState<PublicFundNavResponse | null>(null);
@@ -5158,7 +5169,36 @@ const PublicFundPage: React.FC = () => {
       .catch(() => {
         stockKdjLatestFetchedRef.current = false;
       });
+    // 当日个股推荐（评分≥70 且风险值环比↑、机会值环比↓）
+    stockKdjRecommendFetchedRef.current = true;
+    fetchStockKdjRecommend()
+      .then(setStockKdjRecommend)
+      .catch(() => {
+        stockKdjRecommendFetchedRef.current = false;
+      });
   }, [view]);
+
+  // 点击推荐个股：展开所属行业并滚动高亮到内部个股行
+  const locateRecommendStock = useCallback((item: StockKdjRecommendItem) => {
+    if (!item.industry) {
+      setLocateHint(`${item.name ?? item.code} 暂无行业分类，无法定位`);
+      return;
+    }
+    setExpandedIndustries([item.industry]);
+    setHighlightSymbol(item.code);
+    if (locateHintTimerRef.current) clearTimeout(locateHintTimerRef.current);
+    setLocateHint(null);
+    // 等展开行渲染完成后再滚动（内部表 scroll.y 容器由 scrollIntoView 处理）
+    setTimeout(() => {
+      const el = document.querySelector('.stock-rec-target');
+      if (el) {
+        el.scrollIntoView({ behavior: 'smooth', block: 'center' });
+      } else {
+        setLocateHint(`${item.name ?? item.code} 不在「${item.industry}」基金持仓列表中`);
+      }
+      locateHintTimerRef.current = setTimeout(() => setLocateHint(null), 5000);
+    }, 900);
+  }, []);
 
   // 行业 → KDJ 评分数据映射；列表加「评分/评级」两列（批量数据就绪前显示 --）
   const industryKdjMap = useMemo(() => {
@@ -5195,7 +5235,8 @@ const PublicFundPage: React.FC = () => {
       render: (_v, record) => {
         const it = industryKdjMap.get(record.industry);
         if (!it) return <span className="text-tertiary-text">--</span>;
-        return <span className="text-xs" style={{ color: '#eab308' }}>{it.rating}</span>;
+        const c = it.rating === '积极参与' ? '#22c55e' : it.rating === '逢低布局' ? '#eab308' : it.rating === '观望' ? '#f97316' : '#ef4444';
+        return <span className="text-xs font-medium" style={{ color: c }}>{it.rating}</span>;
       },
     };
     // 插在「行业」列之后、仓位占比之前
@@ -5399,10 +5440,10 @@ const PublicFundPage: React.FC = () => {
                 { label: '机会风险', value: 'oprisk' },
                 { label: '担保比例', value: 'mratio' },
                 { label: 'ETF两融', value: 'etf' },
-                { label: '基金全量', value: 'funds' },
                 { label: '行业两融', value: 'margin' },
                 { label: '行业仓位', value: 'industry' },
                 { label: '个股全量', value: 'stocks' },
+                { label: '基金全量', value: 'funds' },
               ]}
             />
             <div className="w-44 shrink-0">
@@ -5585,6 +5626,75 @@ const PublicFundPage: React.FC = () => {
             />
           ) : (
             <>
+              {/* 今日个股推荐：评分≥70 且风险值环比↑、机会值环比↓；点击定位所属行业 */}
+              {stockKdjRecommend && (
+                <div className="rounded-md border border-white/10 bg-black/20 p-2.5">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="text-sm font-medium text-foreground">
+                      今日个股推荐
+                      <span className="ml-2 text-[11px] font-normal text-tertiary-text">
+                        评级积极参与（评分≥70）· 风险值较上一交易日上升 · 机会值较上一交易日下降 · {stockKdjRecommend.latest_date}
+                      </span>
+                    </div>
+                    {locateHint && <div className="text-[11px]" style={{ color: '#f97316' }}>{locateHint}</div>}
+                  </div>
+                  {stockKdjRecommend.items.length === 0 ? (
+                    <div className="mt-1.5 text-xs text-tertiary-text">今日无满足条件的个股（市场暂无「超卖修复 + 右侧进场」信号）</div>
+                  ) : (
+                    <div className="mt-2 grid grid-cols-1 gap-2 md:grid-cols-2 xl:grid-cols-5">
+                      {Object.entries(
+                        stockKdjRecommend.items.reduce<Record<string, StockKdjRecommendItem[]>>((acc, it) => {
+                          const g = it.industry ?? '未分类';
+                          (acc[g] ??= []).push(it);
+                          return acc;
+                        }, {}),
+                      )
+                        .sort((a, b) => {
+                          // 组间按个股数降序（多只排前），同数量按最高评分降序；「未分类」排最后
+                          if (a[0] === '未分类') return 1;
+                          if (b[0] === '未分类') return -1;
+                          if (b[1].length !== a[1].length) return b[1].length - a[1].length;
+                          return Math.max(...b[1].map((x) => x.score)) - Math.max(...a[1].map((x) => x.score));
+                        })
+                        .map(([industry, stocks]) => (
+                          <div key={industry} className="rounded-md border border-white/10 bg-black/30 p-2">
+                            <div className="flex items-center justify-between border-b border-white/10 pb-1.5">
+                              <span className="text-xs font-semibold text-foreground">{industry}</span>
+                              <span className="text-[10px] text-tertiary-text">{stocks.length} 只</span>
+                            </div>
+                            <div className="mt-1.5 space-y-1">
+                              {stocks
+                                .slice()
+                                .sort((a, b) => b.score - a.score)
+                                .map((it) => {
+                                  const c = it.score >= 70 ? '#22c55e' : it.score >= 50 ? '#eab308' : it.score >= 30 ? '#f97316' : '#ef4444';
+                                  return (
+                                    <button
+                                      key={it.code}
+                                      type="button"
+                                      onClick={() => locateRecommendStock(it)}
+                                      className="flex w-full items-center justify-between rounded px-1.5 py-0.5 text-xs transition-colors hover:bg-white/10"
+                                      title={`${it.name ?? it.code}（${it.code}）· 评分 ${it.score} ${it.rating} · 风险值 ${it.risk_pct}（↑${it.risk_chg}）· 机会值 ${it.opp_pct}（↓${it.opp_chg}）`}
+                                    >
+                                      <span className="flex items-center gap-1.5">
+                                        <span className="whitespace-nowrap font-medium text-foreground">{it.name ?? it.code}</span>
+                                        <span className="text-[10px] text-tertiary-text">{it.code}</span>
+                                      </span>
+                                      <span className="flex shrink-0 items-center gap-1.5 whitespace-nowrap text-[10px] text-tertiary-text">
+                                        <span style={{ color: '#ef4444' }}>↑{it.risk_chg}</span>
+                                        <span style={{ color: '#22c55e' }}>↓{it.opp_chg}</span>
+                                        <span className="font-mono text-[11px] font-semibold" style={{ color: c }}>{it.score}</span>
+                                      </span>
+                                    </button>
+                                  );
+                                })}
+                            </div>
+                          </div>
+                        ))}
+                    </div>
+                  )}
+                </div>
+              )}
               <div className="text-xs text-secondary-text">
                 公募持仓总市值 {fmtYi(industryData.total_mkv)} 亿元 ·{' '}
                 {keyword ? (
@@ -5624,6 +5734,8 @@ const PublicFundPage: React.FC = () => {
                 scroll={{ y: 'calc(100vh - 260px)' }}
                 expandable={{
                   defaultExpandAllRows: false,
+                  expandedRowKeys: expandedIndustries,
+                  onExpandedRowsChange: (keys) => setExpandedIndustries(keys),
                   expandedRowRender: (record) => (
                     <div className="space-y-3">
                       <IndustryKdjScoreCard industry={record.industry} preloaded={industryKdjMap.get(record.industry)} />
@@ -5635,12 +5747,19 @@ const PublicFundPage: React.FC = () => {
                         size="small"
                         pagination={false}
                         scroll={{ y: 360 }}
+                        rowClassName={(r) =>
+                          highlightSymbol != null && String(r.symbol).split('.')[0] === highlightSymbol
+                            ? 'stock-rec-target'
+                            : ''
+                        }
                       />
                     </div>
                   ),
                   rowExpandable: (record) => record.top_stocks.length > 0,
                 }}
               />
+              {/* 推荐个股定位高亮样式 */}
+              <style>{'.stock-rec-target > td { background: rgba(234,179,8,0.16) !important; }'}</style>
             </>
           )
         ) : view === 'margin' ? (

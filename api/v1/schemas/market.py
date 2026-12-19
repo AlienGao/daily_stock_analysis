@@ -761,3 +761,21 @@ class StockKdjLatestResponse(BaseModel):
     latest_date: str
     total: int  # 参与评分个股数
     items: List[StockKdjLatestItem]
+
+
+class StockKdjRecommendItem(BaseModel):
+    code: str  # 6 位裸代码
+    name: Optional[str] = None
+    industry: Optional[str] = None  # 同花顺行业（未映射为 None）
+    score: int
+    rating: str
+    risk_pct: float  # 当日风险值（近一年分位均值）
+    opp_pct: float  # 当日机会值
+    risk_chg: float  # 风险值环比（当日 - 上一交易日）
+    opp_chg: float  # 机会值环比
+
+
+class StockKdjRecommendResponse(BaseModel):
+    latest_date: str
+    total: int  # 满足条件的推荐个股数
+    items: List[StockKdjRecommendItem]

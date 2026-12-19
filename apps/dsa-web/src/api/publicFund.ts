@@ -678,3 +678,29 @@ export async function fetchStockKdjScoresLatest(): Promise<StockKdjLatestRespons
   });
   return resp.data;
 }
+
+// ── 当日个股推荐（行业仓位顶部）：评分≥70 且风险值环比↑、机会值环比↓ ──
+export type StockKdjRecommendItem = {
+  code: string; // 6 位裸代码
+  name: string | null;
+  industry: string | null; // 同花顺行业（未映射为 null）
+  score: number;
+  rating: string;
+  risk_pct: number;
+  opp_pct: number;
+  risk_chg: number;
+  opp_chg: number;
+};
+
+export type StockKdjRecommendResponse = {
+  latest_date: string;
+  total: number;
+  items: StockKdjRecommendItem[];
+};
+
+export async function fetchStockKdjRecommend(): Promise<StockKdjRecommendResponse> {
+  const resp = await apiClient.get<StockKdjRecommendResponse>('/api/v1/market/stock-kdj-recommend', {
+    timeout: 120_000,
+  });
+  return resp.data;
+}

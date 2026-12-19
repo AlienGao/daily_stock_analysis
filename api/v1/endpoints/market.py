@@ -57,6 +57,8 @@ from api.v1.schemas.market import (
     StockKdjResponse,
     StockKdjLatestItem,
     StockKdjLatestResponse,
+    StockKdjRecommendItem,
+    StockKdjRecommendResponse,
     RiskBreadthResponse,
     IndexPeBasicItem,
     IndexPeBasicResponse,
@@ -2056,4 +2058,123 @@ def get_stock_kdj_scores_latest() -> StockKdjLatestResponse:
     resp = StockKdjLatestResponse(latest_date=latest_str, total=len(items), items=items)
     _STOCK_KDJ_LATEST_CACHE.clear()
     _STOCK_KDJ_LATEST_CACHE[latest_str] = (_time.time(), resp)
+    return resp
+
+
+_STOCK_KDJ_RECOMMEND_CACHE: dict = {}  # key: latest → (时间戳, StockKdjRecommendResponse)
+
+
+@router.get(
+    "/stock-kdj-recommend",
+    response_model=StockKdjRecommendResponse,
+    responses={500: {"model": ErrorResponse}},
+    summary="当日个股推荐：评级积极参与 + 风险值环比上升 + 机会值环比下降",
+)
+def get_stock_kdj_recommend(limit: int = Query(50, ge=1, le=200)) -> StockKdjRecommendResponse:
+    """行业仓位「个股推荐」：多信号评分 ≥70（积极参与），且风险值较上一交易日上升、
+    机会值较上一交易日下降（超卖修复 + 右侧资金进场特征）。按评分降序，缓存 30 分钟。
+    """
+    import time as _time
+
+    import pandas as _pd
+
+    from src.stock_kdj import rating_of
+    from src.storage import DatabaseManager
+
+    db = DatabaseManager()
+    latest_str = _stock_kdj_incremental(db)
+
+    cached = _STOCK_KDJ_RECOMMEND_CACHE.get(latest_str)
+    if cached is not None and _time.time() - cached[0] < _STOCK_KDJ_CACHE_TTL:
+        return cached[1]
+
+    from datetime import timedelta as _timedelta
+
+    cutoff = (date.fromisoformat(latest_str) - _timedelta(days=430)).isoformat()
+
+    with db.get_session() as session:
+        conn = session.connection()
+        df = _pd.read_sql(
+            text("""
+                SELECT code, date, k, bias20, dist_high60, dist_low60, up_streak, down_streak
+                FROM stock_kdj_daily WHERE date >= :ws ORDER BY code, date
+            """),
+            conn,
+            params={"ws": cutoff},
+        )
+        ind_df = _pd.read_sql(
+            text("SELECT stock_code, industry_name FROM ths_industry_map"),
+            conn,
+        )
+        session.commit()
+    if df.empty:
+        raise HTTPException(status_code=500, detail={"error": "internal_error", "message": "stock_kdj_daily 无数据"})
+
+    ind_map: dict[str, str] = {}
+    for r in ind_df.itertuples(index=False):
+        ind_map.setdefault(str(r.stock_code), str(r.industry_name))
+
+    df = df.sort_values(["code", "date"])
+    tail = df.groupby("code", sort=False).tail(_STOCK_KDJ_PCT_WINDOW)
+    for col in ("k", "bias20", "dist_high60", "up_streak", "dist_low60", "down_streak"):
+        tail[f"_p_{col}"] = tail.groupby("code", sort=False)[col].rank(pct=True) * 100
+
+    def _risk_opp(row) -> tuple[float, float] | None:
+        def _ok(v) -> bool:
+            return v is not None and v == v
+
+        kp = row["_p_k"]
+        if not _ok(kp):
+            return None
+        vals_r = [p for p in (kp, row["_p_bias20"], row["_p_dist_high60"], row["_p_up_streak"]) if _ok(p)]
+        lp = row["_p_dist_low60"]
+        vals_o = [p for p in ((100 - kp), (100 - lp) if _ok(lp) else None, row["_p_down_streak"]) if _ok(p)]
+        if not vals_r or not vals_o:
+            return None
+        return round(sum(vals_r) / len(vals_r), 1), round(sum(vals_o) / len(vals_o), 1)
+
+    # 每股最后两行分位 → 昨日/当日 (risk, opp) 序列
+    last2 = tail.groupby("code", sort=False).tail(2)
+    seq_map: dict[str, list[tuple[float, float]]] = {}
+    for code, grp in last2.groupby("code", sort=False):
+        seq: list[tuple[float, float]] = []
+        for _, row in grp.iterrows():
+            ro = _risk_opp(row)
+            if ro is not None:
+                seq.append(ro)
+        if seq:
+            seq_map[str(code)] = seq
+
+    from api.v1.endpoints.public_fund import _resolve_stock_name
+
+    items: list[StockKdjRecommendItem] = []
+    for code, seq in seq_map.items():
+        if len(seq) < 2:
+            continue
+        risk_t, opp_t = seq[-1]
+        risk_p, opp_p = seq[-2]
+        score = int(max(0, min(100, round(50 + (opp_t - risk_t) / 2))))
+        if score < 70 or not (risk_t > risk_p and opp_t < opp_p):
+            continue
+        # 排除 ST（风险警示）个股：按名称判断，解析失败（None）时保留
+        name = _resolve_stock_name(code)
+        if name and 'ST' in name.upper():
+            continue
+        items.append(StockKdjRecommendItem(
+            code=code,
+            name=name,
+            industry=ind_map.get(code),
+            score=score,
+            rating=rating_of(score),
+            risk_pct=risk_t,
+            opp_pct=opp_t,
+            risk_chg=round(risk_t - risk_p, 1),
+            opp_chg=round(opp_t - opp_p, 1),
+        ))
+    items.sort(key=lambda x: x.score, reverse=True)
+    items = items[:limit]
+
+    resp = StockKdjRecommendResponse(latest_date=latest_str, total=len(items), items=items)
+    _STOCK_KDJ_RECOMMEND_CACHE.clear()
+    _STOCK_KDJ_RECOMMEND_CACHE[latest_str] = (_time.time(), resp)
     return resp
