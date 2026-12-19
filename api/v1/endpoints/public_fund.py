@@ -13,7 +13,7 @@ from typing import Dict, List, Optional
 
 from fastapi import APIRouter, HTTPException, Query
 from pydantic import BaseModel
-from sqlalchemy import bindparam, case, func, or_
+from sqlalchemy import bindparam, case, func, or_, text
 
 from src.data.stock_index_loader import get_index_stock_name
 from src.storage import (
@@ -113,6 +113,8 @@ class PublicFundPortfolioTopItem(BaseModel):
     fund_count_change: Optional[int] = None  # 持仓基金数环比变化（个）
     rzye: Optional[float] = None  # 融资余额（元，最新交易日）
     rzye_change_pct: Optional[float] = None  # 较上一交易日涨跌（%）
+    kdj_score: Optional[int] = None  # 个股 KDJ 多信号评分（stock_kdj_daily 最新日）
+    kdj_rating: Optional[str] = None  # 操作评级（积极参与/逢低布局/观望/谨慎防御）
     report_date: str
 
 
@@ -263,6 +265,19 @@ def _build_portfolio_top_meta(db: DatabaseManager, report_day: date) -> dict:
             for code, name in session.query(ThsIndustryMap.stock_code, ThsIndustryMap.industry_name).all()
         }
 
+        # 个股 KDJ 评分：复用 market 批量评分端点（30 分钟缓存；失败静默跳过）
+        kdj_map: dict[str, tuple[int, str]] = {}
+        try:
+            from api.v1.endpoints.market import get_stock_kdj_scores_latest
+            from src.stock_kdj import rating_of as _rating_of
+            kdj_resp = get_stock_kdj_scores_latest()
+            kdj_map = {
+                item.code: (item.score, _rating_of(item.score))
+                for item in kdj_resp.items if item.score is not None
+            }
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("个股 KDJ 评分读取失败（不影响持仓列表）: %s", exc)
+
         margin_date, cur_margin, prev_margin = _latest_margin_maps(session)
 
     report_date_str = report_day.strftime("%Y-%m-%d") if hasattr(report_day, "strftime") else str(report_day)
@@ -290,6 +305,7 @@ def _build_portfolio_top_meta(db: DatabaseManager, report_day: date) -> dict:
         bare_code = symbol.split(".")[0].strip()
         rzye_val = cur_margin.get(bare_code)
         prev_rzye_val = prev_margin.get(bare_code)
+        kdj = kdj_map.get(bare_code)
         records.append({
             "symbol": symbol,
             "name": name,
@@ -318,6 +334,8 @@ def _build_portfolio_top_meta(db: DatabaseManager, report_day: date) -> dict:
                 if rzye_val is not None and prev_rzye_val is not None and prev_rzye_val > 0
                 else None
             ),
+            "kdj_score": kdj[0] if kdj else None,
+            "kdj_rating": kdj[1] if kdj else None,
         })
 
     return {
@@ -348,6 +366,7 @@ def get_portfolio_top(
         "share_change_pp",
         "rzye",
         "rzye_change_pct",
+        "kdj_score",
     }
     if sort_by is not None and sort_by not in _SORT_FIELDS:
         raise HTTPException(status_code=400, detail=f"非法排序字段: {sort_by}，可选 {sorted(_SORT_FIELDS)}")

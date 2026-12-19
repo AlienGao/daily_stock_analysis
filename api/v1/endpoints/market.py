@@ -50,6 +50,13 @@ from api.v1.schemas.market import (
     RiskBreadthPoint,
     KdjBreadthPoint,
     KdjBreadthResponse,
+    IndustryKdjPoint,
+    IndustryKdjResponse,
+    IndustryKdjAllResponse,
+    StockKdjPoint,
+    StockKdjResponse,
+    StockKdjLatestItem,
+    StockKdjLatestResponse,
     RiskBreadthResponse,
     IndexPeBasicItem,
     IndexPeBasicResponse,
@@ -1290,14 +1297,20 @@ _KDJ_NOTE = "KDJ(9,3,3)；风险值=K>75且D>75超买占比，机会值=K<15且D
     "/kdj-breadth",
     response_model=KdjBreadthResponse,
     responses={500: {"model": ErrorResponse}},
-    summary="机会与风险分析：KDJ 全市场超买/超卖占比 + 上证指数",
+    summary="机会与风险分析：KDJ 超买/超卖占比 + 板块指数（all=全市场 cyb=创业板 star=科创板）",
 )
-def get_kdj_breadth() -> KdjBreadthResponse:
-    """KDJ 全市场超买/超卖占比（结果持久化 market_kdj_daily，scripts/backfill_kdj_breadth.py 全量回填）。
+def get_kdj_breadth(
+    board: str = Query("all", pattern="^(all|cyb|star)$", description="统计范围：all=全市场 cyb=创业板 star=科创板"),
+) -> KdjBreadthResponse:
+    """KDJ 超买/超卖占比（全市场结果持久化 market_kdj_daily，scripts/backfill_kdj_breadth.py 全量回填）。
 
+    board=cyb/star 为板块成分股实时计算（结果缓存 30 分钟）；
     端点只对缺失日期做增量计算（窗口含 ewm 收敛预热），随后读表返回。
     附近一年分位、日环比、市场状态/评级/综合评分。
     """
+    if board != "all":
+        return _board_kdj_breadth(board)
+
     import bisect as _bisect
     import time as _time
     from datetime import timedelta as _timedelta
@@ -1427,4 +1440,620 @@ def get_kdj_breadth() -> KdjBreadthResponse:
     )
     _KDJ_CACHE.clear()
     _KDJ_CACHE[latest_str] = (_time.time(), resp)
+    return resp
+
+
+# ---------- 行业级 KDJ 评分（行业仓位 tab 展开行用，口径与全市场机会风险一致） ----------
+
+_INDUSTRY_KDJ_CACHE: dict = {}  # key: (industry, days, 最新交易日) → (时间戳, IndustryKdjResponse)
+_INDUSTRY_KDJ_CACHE_TTL = 1800
+_INDUSTRY_KDJ_WINDOW_DAYS = 130  # KDJ ewm 收敛预热
+_INDUSTRY_KDJ_NOTE = "行业成分股 KDJ(9,3,3)；风险值=K>75且D>75超买占比，机会值=K<15且D<15超卖占比；评分=50+(超卖分位−超买分位)/2"
+
+
+# ---------- 板块级机会风险（创业板/科创板实时计算） ----------
+
+_KDJ_BOARD_NOTE = "{label}成分股 KDJ(9,3,3)；风险值=K>75且D>75超买占比，机会值=K<15且D<15超卖占比；评分=50+(超卖分位−超买分位)/2；叠画{index_name}"
+_BOARD_KDJ_META = {
+    "cyb": {"label": "创业板", "index_name": "创业板指", "index_code": "399006.SZ", "like": ("30%",)},
+    "star": {"label": "科创板", "index_name": "科创50", "index_code": "000688.SH", "like": ("688%", "689%")},
+}
+_BOARD_KDJ_CACHE: dict = {}  # key: (board, latest_str) → (时间戳, KdjBreadthResponse)
+_KDJ_BOARD_WINDOW_DAYS = 130  # KDJ ewm 收敛预热
+
+
+def _board_kdj_breadth(board: str) -> KdjBreadthResponse:
+    """创业板/科创板成分股 KDJ 超买/超卖占比（实时计算，缓存 30 分钟）。
+
+    序列起点与 market_kdj_daily 对齐（约 2023-01，win_start 前推预热窗口）；
+    叠画对应板块指数（创业板指 / 科创50），sh_close/sh_pct 字段承载该指数。
+    """
+    import bisect as _bisect
+    import time as _time
+    from datetime import timedelta as _timedelta
+
+    from data_provider.tushare_fetcher import TushareFetcher
+    from src.market_kdj import compute_kdj_breadth
+    from src.storage import DatabaseManager
+
+    meta = _BOARD_KDJ_META[board]
+    db = DatabaseManager()
+    with db.get_session() as session:
+        conn = session.connection()
+        latest_str = conn.execute(text(
+            "SELECT MAX(date) FROM stock_daily WHERE code NOT LIKE 'HK%' AND code NOT LIKE '%.%'"
+        )).scalar()
+        like_clause = " OR ".join(f"code LIKE '{p}'" for p in meta["like"])
+        codes = {r[0] for r in conn.execute(text(
+            f"SELECT DISTINCT code FROM stock_daily WHERE ({like_clause}) AND code NOT LIKE 'HK%' AND code NOT LIKE '%.%'"
+        )).fetchall()}
+        session.commit()
+    if not latest_str:
+        raise HTTPException(status_code=500, detail={"error": "internal_error", "message": "stock_daily 无数据"})
+    if not codes:
+        raise HTTPException(status_code=404, detail={"error": "not_found", "message": f"{meta['label']}无成分股行情"})
+
+    cached = _BOARD_KDJ_CACHE.get((board, latest_str))
+    if cached is not None and _time.time() - cached[0] < _KDJ_CACHE_TTL:
+        return cached[1]
+
+    # 板块指数日行情（叠画 + 当日涨跌）
+    api = TushareFetcher.get_instance()._api
+    if api is None:
+        raise HTTPException(status_code=500, detail={"error": "internal_error", "message": "Tushare API 未初始化"})
+    idx = api.index_daily(ts_code=meta["index_code"], start_date="20221001", end_date="20261231",
+                          fields="trade_date,close")
+    idx_close = {str(r.trade_date): float(r.close) for r in idx.itertuples() if r.close is not None}
+    idx_dates = sorted(idx_close)
+    idx_ret = {d: (idx_close[d] / idx_close[pv] - 1) * 100 for pv, d in zip(idx_dates, idx_dates[1:])}
+
+    # 序列起点对齐 market_kdj_daily（2023-01 起），前置预热窗口供 KDJ ewm 收敛
+    win_start = "2022-11-01"
+    with db.get_session() as session:
+        conn = session.connection()
+        agg = compute_kdj_breadth(conn, win_start, latest_str, codes=codes)
+        session.commit()
+    if agg.empty:
+        raise HTTPException(status_code=404, detail={"error": "not_found", "message": f"{meta['label']}窗口内无行情数据"})
+
+    # 裁掉预热期，序列起点与 market_kdj_daily（2023-01-03）对齐
+    agg = agg[agg.index >= "2023-01-03"]
+    date_list: list[str] = [d.strftime("%Y-%m-%d") if hasattr(d, "strftime") else str(d) for d in agg.index]
+    over_by = {d: (float(v) if v == v else None) for d, v in zip(date_list, agg["over_pct"])}
+    under_by = {d: (float(v) if v == v else None) for d, v in zip(date_list, agg["under_pct"])}
+
+    def _pctile_1y(seq_by_date: dict, d: str) -> float | None:
+        v = seq_by_date.get(d)
+        if v is None:
+            return None
+        i = date_list.index(d)
+        win = [seq_by_date.get(x) for x in date_list[max(0, i - 249):i + 1]]
+        win = sorted(x for x in win if x is not None)
+        if len(win) < 30:
+            return None
+        lo = _bisect.bisect_left(win, v)
+        hi = _bisect.bisect_right(win, v)
+        return round(((lo + hi) / 2) / len(win) * 100, 1)
+
+    points: list[KdjBreadthPoint] = []
+    for i, d in enumerate(date_list):
+        d_compact = d.replace("-", "")
+        points.append(KdjBreadthPoint(
+            date=d,
+            over_pct=round(over_by[d], 2) if over_by[d] is not None else None,
+            under_pct=round(under_by[d], 2) if under_by[d] is not None else None,
+            over_pctile_1y=_pctile_1y(over_by, d),
+            under_pctile_1y=_pctile_1y(under_by, d),
+            over_n=int(agg["over_n"].iloc[i] or 0),
+            under_n=int(agg["under_n"].iloc[i] or 0),
+            stock_n=int(agg["stock_n"].iloc[i] or 0),
+            sh_close=idx_close.get(d_compact),
+            sh_pct=idx_ret.get(d_compact),
+            cyb_close=None,
+        ))
+
+    last = points[-1]
+    score = round(50 + ((last.under_pctile_1y or 50) - (last.over_pctile_1y or 50)) / 2)
+    score = max(0, min(100, score))
+    op = last.over_pctile_1y or 50
+    market_state = "偏热" if op >= 80 else "偏冷" if op <= 20 else "中性"
+    if score >= 70:
+        rating = "积极参与"
+    elif score >= 50:
+        rating = "逢低布局"
+    elif score >= 30:
+        rating = "观望"
+    else:
+        rating = "谨慎防御"
+
+    resp = KdjBreadthResponse(
+        latest_date=latest_str,
+        stock_n=int(last.stock_n or 0),
+        market_state=market_state,
+        rating=rating,
+        score=score,
+        note=_KDJ_BOARD_NOTE.format(label=meta["label"], index_name=meta["index_name"]),
+        points=points,
+    )
+    _BOARD_KDJ_CACHE[(board, latest_str)] = (_time.time(), resp)
+    return resp
+
+
+@router.get(
+    "/industry-kdj-breadth",
+    response_model=IndustryKdjResponse,
+    responses={500: {"model": ErrorResponse}},
+    summary="行业 KDJ 超买/超卖占比评分（同花顺行业成分股）",
+)
+def get_industry_kdj_breadth(
+    industry: str = Query(..., min_length=1, description="同花顺行业名，如 半导体"),
+    days: int = Query(250, ge=60, le=750, description="返回序列长度（交易日）"),
+) -> IndustryKdjResponse:
+    """对行业成分股集合按全市场同口径计算 KDJ 超买/超卖占比与综合评分。
+
+    实时计算（行业个股数百只，秒级），结果缓存 30 分钟。
+    """
+    import bisect as _bisect
+    import time as _time
+    from datetime import timedelta as _timedelta
+
+    from src.market_kdj import compute_kdj_breadth, load_industry_index_daily
+    from src.storage import DatabaseManager, ThsIndustryMap
+
+    db = DatabaseManager()
+    with db.get_session() as session:
+        conn = session.connection()
+        latest_str = conn.execute(text(
+            "SELECT MAX(date) FROM stock_daily WHERE code NOT LIKE 'HK%' AND code NOT LIKE '%.HK'"
+        )).scalar()
+        if not latest_str:
+            raise HTTPException(status_code=500, detail={"error": "internal_error", "message": "stock_daily 无数据"})
+        codes = [str(r.stock_code) for r in session.query(ThsIndustryMap.stock_code)
+                 .filter(ThsIndustryMap.industry_name == industry).all()]
+        session.commit()
+    if not codes:
+        raise HTTPException(status_code=404, detail={"error": "not_found",
+            "message": f"行业「{industry}」无成分股映射（ths_industry_map）"})
+
+    cached = _INDUSTRY_KDJ_CACHE.get((industry, days, latest_str))
+    if cached is not None and _time.time() - cached[0] < _INDUSTRY_KDJ_CACHE_TTL:
+        return cached[1]
+
+    # 窗口：目标交易日序列 + KDJ 预热缓冲
+    win_start = (date.fromisoformat(latest_str) - _timedelta(days=int(days * 1.7) + _INDUSTRY_KDJ_WINDOW_DAYS)).isoformat()
+    with db.get_session() as session:
+        conn = session.connection()
+        agg = compute_kdj_breadth(conn, win_start, latest_str, codes=set(codes))
+        session.commit()
+    if agg.empty:
+        raise HTTPException(status_code=404, detail={"error": "not_found", "message": "窗口内无行情数据"})
+
+    dates_iso = [d.strftime("%Y-%m-%d") if hasattr(d, "strftime") else str(d) for d in agg.index]
+    over_seq = [float(v) if v == v and v is not None else None for v in agg["over_pct"]]
+    under_seq = [float(v) if v == v and v is not None else None for v in agg["under_pct"]]
+    stock_seq = [int(v) for v in agg["stock_n"]]
+    # 只保留尾部 days 个交易日
+    keep = days if len(dates_iso) > days else len(dates_iso)
+    dates_iso = dates_iso[-keep:]
+    over_seq = over_seq[-keep:]
+    under_seq = under_seq[-keep:]
+    stock_seq = stock_seq[-keep:]
+    full_dates = dates_iso  # 分位窗口与序列一致（近 N 交易日）
+
+    def _pctile(seq_by_date: dict, d: str) -> float | None:
+        v = seq_by_date.get(d)
+        if v is None:
+            return None
+        i = full_dates.index(d)
+        win = sorted(x for x in (seq_by_date.get(x) for x in full_dates[max(0, i - days + 1):i + 1]) if x is not None)
+        if len(win) < 30:
+            return None
+        lo = _bisect.bisect_left(win, v)
+        hi = _bisect.bisect_right(win, v)
+        return round(((lo + hi) / 2) / len(win) * 100, 1)
+
+    over_by = dict(zip(dates_iso, over_seq))
+    under_by = dict(zip(dates_iso, under_seq))
+
+    # 同花顺行业指数（881xxx），收盘前向填充、涨跌幅缺失日为 None
+    with db.get_session() as session:
+        idx_map = load_industry_index_daily(session.connection(), win_start, latest_str)
+        session.commit()
+    idx_ind = idx_map.get(industry, {})
+    idx_close_seq: list[float | None] = []
+    idx_pct_seq: list[float | None] = []
+    _last_close: float | None = None
+    for d in dates_iso:
+        v = idx_ind.get(d)
+        if v is not None:
+            _last_close = v[0]
+            idx_pct_seq.append(v[1])
+        else:
+            idx_pct_seq.append(None)
+        idx_close_seq.append(_last_close)
+
+    points: list[IndustryKdjPoint] = []
+    for i, d in enumerate(dates_iso):
+        o, u = over_seq[i], under_seq[i]
+        op = _pctile(over_by, d)
+        up = _pctile(under_by, d)
+        s = None
+        if op is not None and up is not None:
+            s = max(0, min(100, round(50 + (up - op) / 2)))
+        points.append(IndustryKdjPoint(
+            date=d, over_pct=round(o, 2) if o is not None else None,
+            under_pct=round(u, 2) if u is not None else None,
+            over_pctile_1y=op, under_pctile_1y=up, score=s,
+            stock_n=int(stock_seq[i]),
+            index_close=idx_close_seq[i],
+            index_pct_chg=idx_pct_seq[i],
+        ))
+
+    last = points[-1]
+    op = last.over_pctile_1y or 50
+    up = last.under_pctile_1y or 50
+    score = last.score or 50
+    market_state = "偏热" if op >= 80 else "偏冷" if op <= 20 else "中性"
+    if score >= 70:
+        rating = "积极参与"
+    elif score >= 50:
+        rating = "逢低布局"
+    elif score >= 30:
+        rating = "观望"
+    else:
+        rating = "谨慎防御"
+
+    resp = IndustryKdjResponse(
+        industry=industry,
+        latest_date=last.date,
+        stock_n=len(codes),
+        score=score,
+        market_state=market_state,
+        rating=rating,
+        points=points,
+    )
+    _INDUSTRY_KDJ_CACHE.clear()
+    _INDUSTRY_KDJ_CACHE[(industry, days, latest_str)] = (_time.time(), resp)
+    return resp
+
+
+@router.get(
+    "/industry-kdj-all",
+    response_model=IndustryKdjAllResponse,
+    responses={500: {"model": ErrorResponse}},
+    summary="全部行业 KDJ 超买/超卖占比评分（批量，行业仓位列表用）",
+)
+def get_industry_kdj_all(
+    days: int = Query(250, ge=60, le=750, description="返回序列长度（交易日）"),
+) -> IndustryKdjAllResponse:
+    """一次全市场 KDJ 计算按行业分组，返回所有行业的评分序列（含同花顺行业指数曲线）。
+
+    全市场级计算约 5-10 秒，结果缓存 30 分钟；前端列表评分列与展开行卡片共用本数据。
+    """
+    import time as _time
+    from datetime import timedelta as _timedelta
+
+    from src.market_kdj import compute_industry_kdj_daily, load_industry_index_daily
+    from src.storage import DatabaseManager
+
+    db = DatabaseManager()
+    with db.get_session() as session:
+        conn = session.connection()
+        latest_str = conn.execute(text(
+            "SELECT MAX(date) FROM stock_daily WHERE code NOT LIKE 'HK%' AND code NOT LIKE '%.HK'"
+        )).scalar()
+        if not latest_str:
+            raise HTTPException(status_code=500, detail={"error": "internal_error", "message": "stock_daily 无数据"})
+        session.commit()
+
+    cached = _INDUSTRY_KDJ_CACHE.get(("__all__", days, latest_str))
+    if cached is not None and _time.time() - cached[0] < _INDUSTRY_KDJ_CACHE_TTL:
+        return cached[1]
+
+    win_start = (date.fromisoformat(latest_str) - _timedelta(days=int(days * 1.7) + _INDUSTRY_KDJ_WINDOW_DAYS)).isoformat()
+    with db.get_session() as session:
+        conn = session.connection()
+        agg = compute_industry_kdj_daily(conn, win_start, latest_str)
+        idx_map = load_industry_index_daily(conn, win_start, latest_str)
+        session.commit()
+    if agg.empty:
+        raise HTTPException(status_code=404, detail={"error": "not_found", "message": "窗口内无行情数据"})
+
+    def _build_points(industry: str, sub: "pd.DataFrame") -> IndustryKdjResponse:
+        dates_iso = [d.strftime("%Y-%m-%d") if hasattr(d, "strftime") else str(d) for d in sub.index.get_level_values("date")]
+        over_seq = [float(v) if v == v else None for v in sub["over_pct"]]
+        under_seq = [float(v) if v == v else None for v in sub["under_pct"]]
+        stock_seq = [int(v) for v in sub["stock_n"]]
+        keep = min(days, len(dates_iso))
+        dates_iso, over_seq, under_seq, stock_seq = (
+            dates_iso[-keep:], over_seq[-keep:], under_seq[-keep:], stock_seq[-keep:])
+        over_by, under_by = dict(zip(dates_iso, over_seq)), dict(zip(dates_iso, under_seq))
+        idx_ind = idx_map.get(industry, {})
+        # 缺失交易日指数收盘前向填充（同步日错位），涨跌幅缺失日为 None
+        idx_close_filled: list[float | None] = []
+        idx_pct_seq: list[float | None] = []
+        _last_close: float | None = None
+        for d in dates_iso:
+            v = idx_ind.get(d)
+            if v is not None:
+                _last_close = v[0]
+                idx_pct_seq.append(v[1])
+            else:
+                idx_pct_seq.append(None)
+            idx_close_filled.append(_last_close)
+        points: list[IndustryKdjPoint] = []
+        for i, d in enumerate(dates_iso):
+            o, u = over_seq[i], under_seq[i]
+
+            def _pct(seq_by_date: dict) -> float | None:
+                v = seq_by_date.get(d)
+                if v is None:
+                    return None
+                win = sorted(x for x in (seq_by_date.get(x) for x in dates_iso[max(0, i - days + 1):i + 1]) if x is not None)
+                if len(win) < 30:
+                    return None
+                lo = _bisect.bisect_left(win, v)
+                hi = _bisect.bisect_right(win, v)
+                return round(((lo + hi) / 2) / len(win) * 100, 1)
+
+            op, up = _pct(over_by), _pct(under_by)
+            s = max(0, min(100, round(50 + (up - op) / 2))) if (op is not None and up is not None) else None
+            points.append(IndustryKdjPoint(
+                date=d, over_pct=round(o, 2) if o is not None else None,
+                under_pct=round(u, 2) if u is not None else None,
+                over_pctile_1y=op, under_pctile_1y=up, score=s,
+                stock_n=int(stock_seq[i]),
+                index_close=idx_close_filled[i],
+                index_pct_chg=idx_pct_seq[i],
+            ))
+
+        last = points[-1]
+        op = last.over_pctile_1y or 50
+        score = last.score or 50
+        market_state = "偏热" if op >= 80 else "偏冷" if op <= 20 else "中性"
+        if score >= 70:
+            rating = "积极参与"
+        elif score >= 50:
+            rating = "逢低布局"
+        elif score >= 30:
+            rating = "观望"
+        else:
+            rating = "谨慎防御"
+        return IndustryKdjResponse(
+            industry=industry, latest_date=last.date, stock_n=int(last.stock_n or 0),
+            score=score, market_state=market_state, rating=rating, points=points,
+        )
+
+    import bisect as _bisect
+    import pandas as _pd
+
+    items: list[IndustryKdjResponse] = []
+    for industry, sub in agg.groupby(level="industry"):
+        sub = sub.droplevel("industry")
+        items.append(_build_points(industry, sub))
+    items.sort(key=lambda r: r.industry)
+
+    resp = IndustryKdjAllResponse(latest_date=latest_str, days=days, items=items)
+    _INDUSTRY_KDJ_CACHE.clear()
+    _INDUSTRY_KDJ_CACHE[("__all__", days, latest_str)] = (_time.time(), resp)
+    return resp
+
+
+# ---------- 个股级 KDJ 多信号评分（方案 B，信号持久化于 stock_kdj_daily） ----------
+
+_STOCK_KDJ_CACHE: dict = {}  # key: (code, days, latest) → (时间戳, StockKdjResponse)
+_STOCK_KDJ_LATEST_CACHE: dict = {}  # key: latest → (时间戳, StockKdjLatestResponse)
+_STOCK_KDJ_CACHE_TTL = 1800
+_STOCK_KDJ_PCT_WINDOW = 250  # 分位窗口（交易日，近1年）
+
+
+def _norm_stock_code(code: str) -> str:
+    """'000001.SZ' / 'SZ000001' / '000001' → 6 位裸代码。"""
+    c = str(code).strip().upper()
+    if "." in c:
+        c = c.split(".")[0]
+    return c
+
+
+def _stock_kdj_incremental(db) -> str:
+    """确保 stock_kdj_daily 补到 stock_daily 最新交易日，返回表内最新日期。"""
+    import time as _time
+    from datetime import timedelta as _timedelta
+
+    import pandas as _pd
+
+    from src.stock_kdj import compute_stock_kdj_signals, ensure_stock_kdj_table, write_stock_kdj_rows
+
+    with db.get_session() as session:
+        conn = session.connection()
+        ensure_stock_kdj_table(conn)
+        latest_str = conn.execute(text(
+            "SELECT MAX(date) FROM stock_daily WHERE code NOT LIKE '%.%'"
+        )).scalar()
+        if not latest_str:
+            raise HTTPException(status_code=500, detail={"error": "internal_error", "message": "stock_daily 无数据"})
+        have_str = conn.execute(text("SELECT MAX(date) FROM stock_kdj_daily")).scalar()
+        session.commit()
+    if have_str is not None and str(have_str) >= str(latest_str):
+        return str(latest_str)
+
+    # 缺失区间 + 预热窗口增量补算（表空时兜底算近 2 年）
+    if have_str is None:
+        win_start = (date.fromisoformat(latest_str) - _timedelta(days=760)).isoformat()
+    else:
+        gap_days = (date.fromisoformat(latest_str) - date.fromisoformat(str(have_str))).days
+        win_start = (date.fromisoformat(str(have_str)) - _timedelta(days=gap_days + 130)).isoformat()
+    with db.get_session() as session:
+        conn = session.connection()
+        df = compute_stock_kdj_signals(conn, win_start, latest_str)
+        df = df[df["date"] > str(have_str)] if have_str is not None else df
+        write_stock_kdj_rows(conn, df)
+        session.commit()
+    return str(latest_str)
+
+
+@router.get(
+    "/stock-kdj-score",
+    response_model=StockKdjResponse,
+    responses={404: {"model": ErrorResponse}, 500: {"model": ErrorResponse}},
+    summary="个股 KDJ 多信号评分（自身近1年分位，口径同机会风险面板）",
+)
+def get_stock_kdj_score(
+    code: str = Query(..., min_length=5, max_length=12, description="个股代码，支持 000001 / 000001.SZ"),
+    days: int = Query(250, ge=30, le=750, description="返回序列长度（交易日）"),
+) -> StockKdjResponse:
+    import time as _time
+
+    import pandas as _pd
+
+    from src.stock_kdj import (
+        add_pctiles_and_score,
+        market_state_of,
+        rating_of,
+    )
+    from src.storage import DatabaseManager
+
+    code = _norm_stock_code(code)
+    db = DatabaseManager()
+    latest_str = _stock_kdj_incremental(db)
+
+    cached = _STOCK_KDJ_CACHE.get((code, days, latest_str))
+    if cached is not None and _time.time() - cached[0] < _STOCK_KDJ_CACHE_TTL:
+        return cached[1]
+
+    with db.get_session() as session:
+        conn = session.connection()
+        df = _pd.read_sql(
+            text("SELECT * FROM stock_kdj_daily WHERE code = :c ORDER BY date"),
+            conn,
+            params={"c": code},
+            parse_dates=["date"],
+        )
+        session.commit()
+    if df.empty:
+        raise HTTPException(status_code=404, detail={"error": "not_found",
+            "message": f"个股「{code}」无评分数据（未上市或窗口内无行情）"})
+
+    scored = add_pctiles_and_score(df, window=_STOCK_KDJ_PCT_WINDOW)
+    n = min(days, len(scored))
+    sub = scored.tail(n)
+
+    def _v(v) -> float | None:
+        try:
+            fv = float(v)
+        except (TypeError, ValueError):
+            return None
+        return None if fv != fv else round(fv, 2)
+
+    def _i(v) -> int | None:
+        try:
+            return int(v)
+        except (TypeError, ValueError):
+            return None
+
+    points: list[StockKdjPoint] = []
+    for row in sub.itertuples():
+        sc = _i(row.score) if row.score == row.score else None
+        points.append(StockKdjPoint(
+            date=str(row.date)[:10],
+            close=_v(row.close),
+            score=sc,
+            risk_pct=_v(row.risk_pct),
+            opp_pct=_v(row.opp_pct),
+            k=_v(row.k), d=_v(row.d), j=_v(row.j),
+            bias20=_v(row.bias20),
+            dist_high60=_v(row.dist_high60), dist_low60=_v(row.dist_low60),
+            up_streak=_i(row.up_streak), down_streak=_i(row.down_streak),
+        ))
+
+    last = points[-1]
+    score = last.score or 50
+    resp = StockKdjResponse(
+        code=code,
+        latest_date=last.date,
+        score=score,
+        risk_pct=last.risk_pct,
+        opp_pct=last.opp_pct,
+        market_state=market_state_of(last.risk_pct),
+        rating=rating_of(score),
+        points=points,
+    )
+    _STOCK_KDJ_CACHE.clear()
+    _STOCK_KDJ_CACHE[(code, days, latest_str)] = (_time.time(), resp)
+    return resp
+
+
+@router.get(
+    "/stock-kdj-scores-latest",
+    response_model=StockKdjLatestResponse,
+    responses={500: {"model": ErrorResponse}},
+    summary="全市场个股 KDJ 评分（最新日批量，个股全量列表用）",
+)
+def get_stock_kdj_scores_latest() -> StockKdjLatestResponse:
+    import time as _time
+
+    import pandas as _pd
+
+    from src.stock_kdj import _PCT_MIN, market_state_of, rating_of
+    from src.storage import DatabaseManager
+
+    db = DatabaseManager()
+    latest_str = _stock_kdj_incremental(db)
+
+    cached = _STOCK_KDJ_LATEST_CACHE.get(latest_str)
+    if cached is not None and _time.time() - cached[0] < _STOCK_KDJ_CACHE_TTL:
+        return cached[1]
+
+    # 窗口起点：近 250 交易日（约 400 自然日，多取无害）
+    from datetime import timedelta as _timedelta
+    cutoff = (date.fromisoformat(latest_str) - _timedelta(days=430)).isoformat()
+
+    with db.get_session() as session:
+        conn = session.connection()
+        df = _pd.read_sql(
+            text(f"""
+                SELECT code, date, k, bias20, dist_high60, dist_low60, up_streak, down_streak
+                FROM stock_kdj_daily WHERE date >= :ws ORDER BY code, date
+            """),
+            conn,
+            params={"ws": cutoff},
+        )
+        session.commit()
+    if df.empty:
+        raise HTTPException(status_code=500, detail={"error": "internal_error", "message": "stock_kdj_daily 无数据"})
+
+    df = df.sort_values(["code", "date"])
+    tail = df.groupby("code", sort=False).tail(_STOCK_KDJ_PCT_WINDOW)
+
+    # 窗口内组内分位（rank average / n，与 latest_day_pctiles 中点法一致），
+    # 再取每股最后一行即为最新日分位
+    for col in ("k", "bias20", "dist_high60", "up_streak", "dist_low60", "down_streak"):
+        tail[f"_p_{col}"] = tail.groupby("code", sort=False)[col].rank(pct=True) * 100
+    last = tail.groupby("code", sort=False).tail(1).set_index("code")
+
+    items: list[StockKdjLatestItem] = []
+    for code, row in last.iterrows():
+        kp = row["_p_k"]
+        if kp is None or kp != kp:
+            continue
+        bp, dp, up = row["_p_bias20"], row["_p_dist_high60"], row["_p_up_streak"]
+        lp, dsp = row["_p_dist_low60"], row["_p_down_streak"]
+
+        def _ok(v) -> bool:
+            return v is not None and v == v
+
+        vals_r = [p for p in (kp, bp, dp, up) if _ok(p)]
+        vals_o = [p for p in ((100 - kp), (100 - lp) if _ok(lp) else None, dsp) if _ok(p)]
+        if not vals_r or not vals_o:
+            continue
+        risk = round(sum(vals_r) / len(vals_r), 1)
+        opp = round(sum(vals_o) / len(vals_o), 1)
+        score = int(max(0, min(100, round(50 + (opp - risk) / 2))))
+        items.append(StockKdjLatestItem(
+            code=code, score=score, risk_pct=risk, opp_pct=opp, rating=rating_of(score),
+        ))
+
+    resp = StockKdjLatestResponse(latest_date=latest_str, total=len(items), items=items)
+    _STOCK_KDJ_LATEST_CACHE.clear()
+    _STOCK_KDJ_LATEST_CACHE[latest_str] = (_time.time(), resp)
     return resp

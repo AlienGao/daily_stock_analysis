@@ -19,6 +19,8 @@ import {
   fetchIndustryMarginStocks,
   fetchIndustryMarginTrend,
   fetchIndustryTrend,
+  fetchIndustryKdj,
+  fetchIndustryKdjAll,
   fetchIndexPeBasic,
   fetchIndexPeDj,
   fetchIndexClose,
@@ -27,6 +29,8 @@ import {
   fetchNavDeviationScatter,
   fetchPortfolioIndustry,
   fetchPortfolioTop,
+  fetchStockKdjScore,
+  fetchStockKdjScoresLatest,
   fetchStyleRatio,
   type PublicFundEtfMarginTrendResponse,
   type PublicFundIndustryItem,
@@ -35,6 +39,10 @@ import {
   type PublicFundIndustryResponse,
   type PublicFundIndustryStocksMarginResponse,
   type PublicFundIndustryTrendPoint,
+  type IndustryKdjResponse,
+  type IndustryKdjAllResponse,
+  type StockKdjResponse,
+  type StockKdjLatestResponse,
   type PublicFundEtfMarginItem,
   type PublicFundEtfMarginResponse,
   type PublicFundNavItem,
@@ -118,6 +126,147 @@ const marginDateLabel = (marginDate?: string | null) => {
   return s.length >= 8 ? `${s.slice(4, 6)}-${s.slice(6, 8)}` : '';
 };
 
+// ── 个股 KDJ 多信号评分卡片（方案 B：KDJ+乖离+阶段高低点+连涨跌，自身近1年分位） ──
+
+const stockKdjCache = new Map<string, StockKdjResponse>();
+
+const StockKdjScoreCard: React.FC<{ code: string; name?: string | null }> = ({ code, name }) => {
+  const [data, setData] = useState<StockKdjResponse | null>(stockKdjCache.get(code) ?? null);
+  const [error, setError] = useState<string | null>(null);
+  const [range, setRange] = useState<'1m' | '3m' | '1y' | '3y'>('1y');
+  const rangeN = range === '1m' ? 22 : range === '3m' ? 60 : range === '1y' ? 250 : 750;
+
+  useEffect(() => {
+    if (stockKdjCache.has(code)) return;
+    let alive = true;
+    setError(null);
+    fetchStockKdjScore(code, 750)
+      .then((resp) => {
+        if (!alive) return;
+        stockKdjCache.set(code, resp);
+        setData(resp);
+      })
+      .catch((err) => {
+        if (alive) setError(err instanceof Error ? err.message : '加载失败');
+      });
+    return () => {
+      alive = false;
+    };
+  }, [code]);
+
+  if (error) return <div className="px-1 py-2 text-xs text-secondary-text">个股 KDJ 评分加载失败：{error}</div>;
+  if (!data) {
+    return (
+      <div className="flex items-center px-1 py-2 text-xs text-secondary-text">
+        <Loader2 className="mr-1.5 h-3.5 w-3.5 animate-spin" />
+        个股 KDJ 评分加载中…
+      </div>
+    );
+  }
+
+  const last = data.points[data.points.length - 1];
+  const scoreColor = data.score >= 70 ? '#22c55e' : data.score >= 50 ? '#eab308' : data.score >= 30 ? '#f97316' : '#ef4444';
+  const visible = data.points.slice(-rangeN);
+  const chartData = visible.map((p) => ({
+    date: p.date.slice(2),
+    收盘: p.close,
+    评分: p.score,
+    风险分位: p.risk_pct,
+    机会分位: p.opp_pct,
+    K: p.k,
+    D: p.d,
+    bias20: p.bias20,
+    dist_high60: p.dist_high60,
+    dist_low60: p.dist_low60,
+    up_streak: p.up_streak,
+    down_streak: p.down_streak,
+  }));
+
+  return (
+    <div className="rounded-lg border border-tertiary-text/20 px-3 py-2">
+      <div className="mb-1 flex flex-wrap items-center justify-between gap-2">
+        <span className="text-xs font-medium text-foreground">
+          个股 KDJ 评分{name ? ` · ${name}` : ''}（口径同机会风险面板 · 自身近1年分位）
+        </span>
+        <div className="flex items-center gap-3 text-xs">
+          <span>
+            <span className="text-tertiary-text">市场状态 </span>
+            <span className="font-medium text-foreground">{data.market_state}</span>
+          </span>
+          <span>
+            <span className="text-tertiary-text">操作评级 </span>
+            <span className="font-medium" style={{ color: '#eab308' }}>{data.rating}</span>
+          </span>
+          <div className="flex overflow-hidden rounded-md border border-white/10">
+            {([['1m', '1月'], ['3m', '3月'], ['1y', '1年'], ['3y', '3年']] as const).map(([k, label]) => (
+              <button
+                key={k}
+                onClick={() => setRange(k)}
+                className="px-2 py-0.5 text-[11px]"
+                style={{
+                  color: range === k ? '#e2e8f0' : '#94a3b8',
+                  background: range === k ? 'rgba(255,255,255,0.12)' : 'transparent',
+                }}
+              >
+                {label}
+              </button>
+            ))}
+          </div>
+          <span
+            className="rounded-md px-2 py-0.5 font-mono text-sm font-bold"
+            style={{ color: scoreColor, background: 'rgba(255,255,255,0.06)' }}
+          >
+            {data.score}<span className="text-[10px] font-normal text-tertiary-text"> /100</span>
+          </span>
+        </div>
+      </div>
+      <ResponsiveContainer width="100%" height={150}>
+        <LineChart data={chartData} margin={{ top: 4, right: 8, bottom: 0, left: 0 }}>
+          <XAxis dataKey="date" tick={{ fontSize: 10 }} interval="preserveStartEnd" minTickGap={40} />
+          <YAxis yAxisId="price" width={44} tick={{ fontSize: 10 }} domain={['auto', 'auto']} tickFormatter={(v: number) => (v >= 100 ? v.toFixed(0) : v.toFixed(1))} />
+          <YAxis yAxisId="pct" orientation="right" width={36} tick={{ fontSize: 10 }} domain={[0, 100]} />
+          <Tooltip
+            content={({ active, payload, label }) => {
+              if (!active || !payload?.length) return null;
+              const row = payload[0]?.payload as Record<string, number | undefined>;
+              const num = (v?: number, suffix = '', digits = 2) =>
+                v == null ? '--' : `${v.toFixed(digits)}${suffix}`;
+              return (
+                <div style={{ background: 'rgba(15,20,30,0.95)', border: '1px solid rgba(255,255,255,0.15)', borderRadius: 6, fontSize: 12, padding: '8px 10px', color: '#e2e8f0', minWidth: 210 }}>
+                  <div style={{ fontWeight: 600, marginBottom: 4 }}>{label}</div>
+                  {row['收盘'] != null && (
+                    <div>收盘 <span style={{ color: '#38bdf8', fontWeight: 600 }}>{num(row['收盘'])}</span>
+                      {row['评分'] != null && <span style={{ color: '#94a3b8', fontSize: 11 }}>　评分 <span style={{ color: '#eab308' }}>{row['评分']}</span></span>}
+                    </div>
+                  )}
+                  <div>风险分位 <span style={{ color: '#ef4444', fontWeight: 600 }}>{num(row['风险分位'], '', 1)}%</span>
+                    　机会分位 <span style={{ color: '#22c55e', fontWeight: 600 }}>{num(row['机会分位'], '', 1)}%</span></div>
+                  <div>K/D <span style={{ fontFamily: 'monospace' }}>{num(row.K, '', 1)} / {num(row.D, '', 1)}</span></div>
+                  <div>乖离20 <span style={{ fontFamily: 'monospace' }}>{num(row.bias20, '%')}</span>
+                    　距60日高点 <span style={{ fontFamily: 'monospace' }}>{num(row.dist_high60, '%')}</span></div>
+                  <div>距60日低点 <span style={{ fontFamily: 'monospace' }}>{num(row.dist_low60, '%')}</span>
+                    　连涨/连跌 <span style={{ fontFamily: 'monospace' }}>{row.up_streak ?? 0} / {row.down_streak ?? 0}</span></div>
+                </div>
+              );
+            }}
+          />
+          <Line yAxisId="price" type="monotone" dataKey="收盘" stroke="#38bdf8" strokeWidth={1.4} dot={false} connectNulls />
+          <Line yAxisId="pct" type="monotone" dataKey="风险分位" stroke="#ef4444" strokeOpacity={0.75} strokeWidth={1.1} dot={false} connectNulls />
+          <Line yAxisId="pct" type="monotone" dataKey="机会分位" stroke="#22c55e" strokeOpacity={0.75} strokeWidth={1.1} dot={false} connectNulls />
+          <ReferenceLine yAxisId="pct" y={70} stroke="#22c55e" strokeDasharray="4 3" strokeOpacity={0.4} />
+          <ReferenceLine yAxisId="pct" y={30} stroke="#ef4444" strokeDasharray="4 3" strokeOpacity={0.4} />
+        </LineChart>
+      </ResponsiveContainer>
+      <div className="mt-1 text-[10px] text-tertiary-text">
+        最新（{last?.date}）：评分 {data.score}（{data.rating}）· 风险分位 {last?.risk_pct?.toFixed(1) ?? '--'}% · 机会分位 {last?.opp_pct?.toFixed(1) ?? '--'}% ·
+        {' '}K {last?.k?.toFixed(1) ?? '--'} / D {last?.d?.toFixed(1) ?? '--'} · 乖离20 {last?.bias20?.toFixed(2) ?? '--'}%
+        {last?.down_streak ? ` · 连跌 ${last.down_streak} 天` : last?.up_streak ? ` · 连涨 ${last.up_streak} 天` : ''}
+        {' '}· 评分 = 50 +（机会分位 − 风险分位）÷ 2
+      </div>
+    </div>
+  );
+};
+
 const stockColumns = (marginDate?: string | null): ColumnsType<PublicFundPortfolioTopItem> => [
   {
     title: '#',
@@ -132,7 +281,7 @@ const stockColumns = (marginDate?: string | null): ColumnsType<PublicFundPortfol
     title: '名称 / 代码',
     dataIndex: 'name',
     key: 'name',
-    width: 130,
+    width: 120,
     render: (name: string | null | undefined, row) => (
       <div className="flex flex-col leading-tight">
         <span className="font-medium text-foreground">{name || row.symbol}</span>
@@ -144,7 +293,7 @@ const stockColumns = (marginDate?: string | null): ColumnsType<PublicFundPortfol
     title: '所属行业',
     dataIndex: 'industry',
     key: 'industry',
-    width: 130,
+    width: 80,
     render: (ind: string | null | undefined) =>
       ind ? (
         <span className="text-sm text-secondary-text">{ind}</span>
@@ -153,15 +302,47 @@ const stockColumns = (marginDate?: string | null): ColumnsType<PublicFundPortfol
       ),
   },
   {
-    title: '持仓基金数',
-    dataIndex: 'fund_count',
-    key: 'fund_count',
-    width: 110,
+    title: 'KDJ评分',
+    dataIndex: 'kdj_score',
+    key: 'kdj_score',
+    width: 90,
     align: 'right',
-    sorter: () => 0, // 服务端排序（见 Table onChange），no-op 防止本地重排
+    sorter: () => 0, // 服务端排序（见 Table onChange）
     sortDirections: ['descend', 'ascend'] as ('descend' | 'ascend')[],
-    render: (cnt: number) => <span className="text-sm">{cnt.toLocaleString('zh-CN')}</span>,
+    render: (v?: number | null) => {
+      if (v == null) return <span className="text-xs text-tertiary-text">--</span>;
+      const color = v >= 70 ? '#22c55e' : v >= 50 ? '#eab308' : v >= 30 ? '#f97316' : '#ef4444';
+      return (
+        <span
+          className="rounded px-1.5 py-0.5 font-mono text-sm font-semibold"
+          style={{ color, background: 'rgba(255,255,255,0.06)' }}
+        >
+          {v}
+        </span>
+      );
+    },
   },
+  {
+    title: '评级',
+    dataIndex: 'kdj_rating',
+    key: 'kdj_rating',
+    width: 80,
+    render: (v?: string | null) => {
+      if (!v) return <span className="text-xs text-tertiary-text">--</span>;
+      const color = v === '积极参与' ? '#22c55e' : v === '逢低布局' ? '#eab308' : v === '观望' ? '#f97316' : '#ef4444';
+      return <span className="text-xs font-medium" style={{ color }}>{v}</span>;
+    },
+  },
+  // {
+  //   title: '持仓基金数',
+  //   dataIndex: 'fund_count',
+  //   key: 'fund_count',
+  //   width: 110,
+  //   align: 'right',
+  //   sorter: () => 0, // 服务端排序（见 Table onChange），no-op 防止本地重排
+  //   sortDirections: ['descend', 'ascend'] as ('descend' | 'ascend')[],
+  //   render: (cnt: number) => <span className="text-sm">{cnt.toLocaleString('zh-CN')}</span>,
+  // },
   {
     title: '基金数环比',
     dataIndex: 'fund_count_change',
@@ -244,10 +425,10 @@ const stockColumns = (marginDate?: string | null): ColumnsType<PublicFundPortfol
     render: (v?: number | null) => <ChangeText value={v} />,
   },
   {
-    title: '平均占基金股票市值比',
+    title: '基金市值占比',
     dataIndex: 'avg_stk_mkv_ratio',
     key: 'avg_stk_mkv_ratio',
-    width: 170,
+    width: 100,
     align: 'right',
     render: (v?: number | null) => <span className="text-sm text-secondary-text">{fmtPct(v)}</span>,
   },
@@ -277,7 +458,6 @@ const industryColumns: ColumnsType<PublicFundIndustryItem> = [
     key: 'share_pct',
     width: 220,
     align: 'right',
-    defaultSortOrder: 'descend',
     sorter: (a, b) => a.share_pct - b.share_pct,
     render: (v: number) => (
       <div className="flex items-center justify-end gap-2">
@@ -369,7 +549,6 @@ const industryStockColumns: ColumnsType<PublicFundIndustryItem['top_stocks'][num
     key: 'total_mkv',
     width: 150,
     align: 'right',
-    defaultSortOrder: 'descend',
     sorter: (a, b) => a.total_mkv - b.total_mkv,
     render: (mkv: number) => <span className="font-mono text-sm">{fmtYi(mkv)}</span>,
   },
@@ -779,7 +958,18 @@ const IndustryTrendChart: React.FC<{ industry: string }> = ({ industry }) => {
             tickFormatter={(v: number) => `${v}%`}
             domain={['auto', 'auto']}
           />
-          <Tooltip formatter={(v) => [`${Number(v).toFixed(2)}%`, '仓位占比']} />
+          <Tooltip
+            content={({ active, payload, label }) => {
+              if (!active || !payload?.length) return null;
+              const v = payload[0]?.value;
+              return (
+                <div style={{ background: 'rgba(15,20,30,0.95)', border: '1px solid rgba(255,255,255,0.15)', borderRadius: 6, fontSize: 12, padding: '8px 10px', color: '#e2e8f0' }}>
+                  <div style={{ fontWeight: 600, marginBottom: 4 }}>{label}</div>
+                  <div>仓位占比 <span style={{ color: '#f87171', fontWeight: 600 }}>{Number(v).toFixed(2)}%</span></div>
+                </div>
+              );
+            }}
+          />
           <Line
             type="monotone"
             dataKey="share_pct"
@@ -790,6 +980,207 @@ const IndustryTrendChart: React.FC<{ industry: string }> = ({ industry }) => {
           />
         </LineChart>
       </ResponsiveContainer>
+    </div>
+  );
+};
+
+// ── 行业 KDJ 评分卡片（口径与机会风险面板一致，成分股=同花顺行业映射） ──
+
+const industryKdjCache = new Map<string, IndustryKdjResponse>();
+const industryKdjFullCache = new Map<string, IndustryKdjResponse>(); // days=750（近3年）
+
+// 显示层 3 日居中移动平均（去日线尖刺；悬浮数值仍为当日真实值）
+const smoothKdj3 = (seq: (number | null | undefined)[]): (number | null)[] =>
+  seq.map((v, i) => {
+    if (v == null) return null;
+    const prev = seq[i - 1] ?? v;
+    const next = seq[i + 1] ?? v;
+    const nums = [prev, v, next].filter((x): x is number => x != null);
+    return nums.length ? nums.reduce((a, b) => a + b, 0) / nums.length : null;
+  });
+
+const IndustryKdjScoreCard: React.FC<{ industry: string; preloaded?: IndustryKdjResponse | null }> = ({
+  industry,
+  preloaded,
+}) => {
+  const [fetched, setFetched] = useState<IndustryKdjResponse | null>(null);
+  const [full, setFull] = useState<IndustryKdjResponse | null>(
+    industryKdjFullCache.get(industry) ?? null,
+  );
+  const [error, setError] = useState<string | null>(null);
+  const [range, setRange] = useState<'1m' | '3m' | '1y' | '3y'>('1y');
+  const data = range === '3y' ? full : (preloaded ?? fetched);
+  const rangeN = range === '1m' ? 22 : range === '3m' ? 60 : range === '1y' ? 250 : 750;
+
+  // 基础 250 日数据（列表批量已有 preloaded 时跳过）
+  useEffect(() => {
+    if (preloaded || industryKdjCache.has(industry)) return;
+    let alive = true;
+    setError(null);
+    const cached = industryKdjCache.get(industry);
+    if (cached) {
+      setFetched(cached);
+      return;
+    }
+    fetchIndustryKdj(industry)
+      .then((resp) => {
+        if (!alive) return;
+        industryKdjCache.set(industry, resp);
+        setFetched(resp);
+      })
+      .catch((err) => {
+        if (alive) setError(err instanceof Error ? err.message : '加载失败');
+      });
+    return () => {
+      alive = false;
+    };
+  }, [industry, preloaded]);
+
+  // 近 3 年（750 交易日）数据：切到 3 年区间时按需拉取
+  useEffect(() => {
+    if (range !== '3y' || industryKdjFullCache.has(industry)) return;
+    let alive = true;
+    fetchIndustryKdj(industry, 750)
+      .then((resp) => {
+        if (!alive) return;
+        industryKdjFullCache.set(industry, resp);
+        setFull(resp);
+      })
+      .catch((err) => {
+        if (alive) setError(err instanceof Error ? err.message : '加载失败');
+      });
+    return () => {
+      alive = false;
+    };
+  }, [industry, range]);
+
+  if (error) return <div className="px-1 py-2 text-xs text-secondary-text">行业 KDJ 评分加载失败：{error}</div>;
+  if (!data) {
+    return (
+      <div className="flex items-center px-1 py-2 text-xs text-secondary-text">
+        <Loader2 className="mr-1.5 h-3.5 w-3.5 animate-spin" />
+        行业 KDJ 评分计算中（首次约 2-5 秒）…
+      </div>
+    );
+  }
+
+  const last = data.points[data.points.length - 1];
+  const scoreColor = data.score >= 70 ? '#22c55e' : data.score >= 50 ? '#eab308' : data.score >= 30 ? '#f97316' : '#ef4444';
+  const hasIdx = data.points.some((p) => p.index_close != null);
+  // 3 日移动平均在完整序列上计算（边界用真实前值），再截取所选区间
+  const allOver = smoothKdj3(data.points.map((p) => p.over_pct));
+  const allUnder = smoothKdj3(data.points.map((p) => p.under_pct));
+  const visible = data.points.slice(-rangeN);
+  const startIdx = data.points.length - visible.length;
+  const chartData = visible.map((p, i) => ({
+    date: p.date.slice(2),
+    评分: p.score,
+    风险值: allOver[startIdx + i],
+    机会值: allUnder[startIdx + i],
+    风险分位: p.over_pctile_1y,
+    机会分位: p.under_pctile_1y,
+    ...(hasIdx ? { 行业指数: p.index_close, 指数涨跌: p.index_pct_chg } : {}),
+  }));
+
+  return (
+    <div className="rounded-lg border border-tertiary-text/20 px-3 py-2">
+      <div className="mb-1 flex flex-wrap items-center justify-between gap-2">
+        <span className="text-xs font-medium text-foreground">
+          行业 KDJ 评分（成分股 {data.stock_n} 只 · 口径同机会风险面板）
+        </span>
+        <div className="flex items-center gap-3 text-xs">
+          <span>
+            <span className="text-tertiary-text">市场状态 </span>
+            <span className="font-medium text-foreground">{data.market_state}</span>
+          </span>
+          <span>
+            <span className="text-tertiary-text">操作评级 </span>
+            <span className="font-medium" style={{ color: '#eab308' }}>{data.rating}</span>
+          </span>
+          <div className="flex overflow-hidden rounded-md border border-white/10">
+            {([['1m', '1月'], ['3m', '3月'], ['1y', '1年'], ['3y', '3年']] as const).map(([k, label]) => (
+              <button
+                key={k}
+                onClick={() => setRange(k)}
+                className="px-2 py-0.5 text-[11px]"
+                style={{
+                  color: range === k ? '#e2e8f0' : '#94a3b8',
+                  background: range === k ? 'rgba(255,255,255,0.12)' : 'transparent',
+                }}
+              >
+                {label}
+              </button>
+            ))}
+          </div>
+          <span
+            className="rounded-md px-2 py-0.5 font-mono text-sm font-bold"
+            style={{ color: scoreColor, background: 'rgba(255,255,255,0.06)' }}
+          >
+            {data.score}<span className="text-[10px] font-normal text-tertiary-text"> /100</span>
+          </span>
+        </div>
+      </div>
+      <ResponsiveContainer width="100%" height={150}>
+        <LineChart data={chartData} margin={{ top: 4, right: hasIdx ? 8 : 12, bottom: 0, left: 0 }}>
+          <XAxis dataKey="date" tick={{ fontSize: 10 }} interval="preserveStartEnd" minTickGap={40} />
+          <YAxis yAxisId="pct" width={36} tick={{ fontSize: 10 }} tickFormatter={(v: number) => `${v}%`} domain={[0, 'auto']} />
+          {hasIdx && (
+            <YAxis
+              yAxisId="idx"
+              orientation="right"
+              width={52}
+              tick={{ fontSize: 10 }}
+              tickFormatter={(v: number) => `${Math.round(v)}`}
+              domain={['auto', 'auto']}
+            />
+          )}
+          <Tooltip
+            content={({ active, payload, label }) => {
+              if (!active || !payload?.length) return null;
+              const row = payload[0]?.payload as Record<string, number | undefined>;
+              const pctile = (v?: number) =>
+                v != null ? <span style={{ color: '#94a3b8', fontSize: 11 }}> ({v.toFixed(1)}%)</span> : null;
+              return (
+                <div style={{ background: 'rgba(15,20,30,0.95)', border: '1px solid rgba(255,255,255,0.15)', borderRadius: 6, fontSize: 12, padding: '8px 10px', color: '#e2e8f0' }}>
+                  <div style={{ fontWeight: 600, marginBottom: 4, display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 16 }}>
+                    <span>{label}</span>
+                    {row['评分'] != null && (
+                      <span style={{
+                        color: row['评分'] >= 70 ? '#22c55e' : row['评分'] >= 50 ? '#eab308' : row['评分'] >= 30 ? '#f97316' : '#ef4444',
+                      }}>{row['评分']}</span>
+                    )}
+                  </div>
+                  {row['风险值'] != null && (
+                    <div>风险值 <span style={{ color: '#ef4444', fontWeight: 600 }}>{row['风险值'].toFixed(2)}%</span>{pctile(row['风险分位'])}</div>
+                  )}
+                  {row['机会值'] != null && (
+                    <div>机会值 <span style={{ color: '#22c55e', fontWeight: 600 }}>{row['机会值'].toFixed(2)}%</span>{pctile(row['机会分位'])}</div>
+                  )}
+                  {row['行业指数'] != null && (
+                    <div>
+                      行业指数 <span style={{ color: '#fde68a', fontWeight: 600 }}>{Math.round(row['行业指数']).toLocaleString('zh-CN')}</span>
+                      {row['指数涨跌'] != null && (
+                        <span style={{ marginLeft: 4, fontSize: 11, fontWeight: 600, color: row['指数涨跌'] >= 0 ? '#f87171' : '#4ade80' }}>
+                          （{row['指数涨跌'] >= 0 ? '+' : ''}{row['指数涨跌'].toFixed(2)}%）
+                        </span>
+                      )}
+                    </div>
+                  )}
+                </div>
+              );
+            }}
+          />
+          <Line yAxisId="pct" type="monotone" dataKey="风险值" stroke="#ef4444" strokeWidth={1.4} dot={false} connectNulls />
+          <Line yAxisId="pct" type="monotone" dataKey="机会值" stroke="#22c55e" strokeWidth={1.4} dot={false} connectNulls />
+          {hasIdx && <Line yAxisId="idx" type="monotone" dataKey="行业指数" stroke="#fde68a" strokeOpacity={0.45} strokeWidth={1.1} dot={false} connectNulls />}
+        </LineChart>
+      </ResponsiveContainer>
+      <div className="mt-1 text-[10px] text-tertiary-text">
+        最新（{last?.date}）：超买 {last?.over_pct?.toFixed(2) ?? '--'}%（{range === '3y' ? '近3年' : '近1年'} {last?.over_pctile_1y?.toFixed(1) ?? '--'}% 分位）·
+        {' '}超卖 {last?.under_pct?.toFixed(2) ?? '--'}%（{range === '3y' ? '近3年' : '近1年'} {last?.under_pctile_1y?.toFixed(1) ?? '--'}% 分位）
+        {last?.index_close != null && <> · 行业指数 {Math.round(last.index_close).toLocaleString('zh-CN')}{last?.index_pct_chg != null && <span style={{ color: (last.index_pct_chg ?? 0) >= 0 ? '#f87171' : '#4ade80' }}>（{(last.index_pct_chg ?? 0) >= 0 ? '+' : ''}{last.index_pct_chg!.toFixed(2)}%）</span>}</>}
+        {' '}· 评分 = 50 +（超卖分位 − 超买分位）÷ 2
+      </div>
     </div>
   );
 };
@@ -4611,6 +5002,13 @@ const PublicFundPage: React.FC = () => {
   const [view, setView] = useState<ViewKey>('style');
   const [data, setData] = useState<PublicFundPortfolioTopResponse | null>(null);
   const [industryData, setIndustryData] = useState<PublicFundIndustryResponse | null>(null);
+  // 全行业 KDJ 评分（批量端点一次拉齐，列表评分列 + 展开行卡片共用）
+  const [industryKdjAll, setIndustryKdjAll] = useState<IndustryKdjAllResponse | null>(null);
+  const industryKdjAllFetchedRef = useRef(false);
+  const [stockKdjLatest, setStockKdjLatest] = useState<StockKdjLatestResponse | null>(null);
+  const stockKdjLatestFetchedRef = useRef(false);
+  // 行业展开行是否展示仓位占比变化曲线（默认关闭）
+  const [showIndustryTrend, setShowIndustryTrend] = useState(false);
   const [navData, setNavData] = useState<PublicFundNavResponse | null>(null);
   const [marginData, setMarginData] = useState<PublicFundIndustryMarginResponse | null>(null);
   // 行业信号 chip 点击定位（传给下方网格滚动到对应行）
@@ -4744,6 +5142,123 @@ const PublicFundPage: React.FC = () => {
     if (view === 'funds') void loadNavDevScatter();
   }, [view, loadNavDevScatter]);
 
+  // 全行业 KDJ 评分：切到行业仓位视图时拉取一次（后端缓存 30 分钟，二次进入秒回）
+  useEffect(() => {
+    if (view !== 'industry' || industryKdjAllFetchedRef.current) return;
+    industryKdjAllFetchedRef.current = true;
+    fetchIndustryKdjAll()
+      .then(setIndustryKdjAll)
+      .catch(() => {
+        industryKdjAllFetchedRef.current = false;
+      });
+    // 全市场个股最新评分（展开行个股列表的 KDJ 评分/评级列用，后端全市场批量缓存）
+    stockKdjLatestFetchedRef.current = true;
+    fetchStockKdjScoresLatest()
+      .then(setStockKdjLatest)
+      .catch(() => {
+        stockKdjLatestFetchedRef.current = false;
+      });
+  }, [view]);
+
+  // 行业 → KDJ 评分数据映射；列表加「评分/评级」两列（批量数据就绪前显示 --）
+  const industryKdjMap = useMemo(() => {
+    const m = new Map<string, IndustryKdjResponse>();
+    industryKdjAll?.items.forEach((i) => m.set(i.industry, i));
+    return m;
+  }, [industryKdjAll]);
+
+  const industryColumnsWithKdj = useMemo<ColumnsType<PublicFundIndustryItem>>(() => {
+    const scoreCol: ColumnsType<PublicFundIndustryItem>[number] = {
+      title: 'KDJ评分',
+      dataIndex: 'industry',
+      key: 'kdj_score',
+      width: 90,
+      align: 'right',
+      defaultSortOrder: 'descend' as const,
+      sorter: (a, b) => (industryKdjMap.get(a.industry)?.score ?? -1) - (industryKdjMap.get(b.industry)?.score ?? -1),
+      render: (_v, record) => {
+        const it = industryKdjMap.get(record.industry);
+        if (!it) return <span className="text-tertiary-text">--</span>;
+        const c = it.score >= 70 ? '#22c55e' : it.score >= 50 ? '#eab308' : it.score >= 30 ? '#f97316' : '#ef4444';
+        return (
+          <span className="font-mono text-sm font-bold" style={{ color: c }}>{it.score}</span>
+        );
+      },
+    };
+    const ratingCol: ColumnsType<PublicFundIndustryItem>[number] = {
+      title: '评级',
+      dataIndex: 'industry',
+      key: 'kdj_rating',
+      width: 80,
+      align: 'right',
+      sorter: (a, b) => (industryKdjMap.get(a.industry)?.score ?? -1) - (industryKdjMap.get(b.industry)?.score ?? -1),
+      render: (_v, record) => {
+        const it = industryKdjMap.get(record.industry);
+        if (!it) return <span className="text-tertiary-text">--</span>;
+        return <span className="text-xs" style={{ color: '#eab308' }}>{it.rating}</span>;
+      },
+    };
+    // 插在「行业」列之后、仓位占比之前
+    return [industryColumns[0], industryColumns[1], scoreCol, ratingCol, ...industryColumns.slice(2)];
+  }, [industryKdjMap]);
+
+  // 个股 6 位代码 → 最新评分映射（行业展开个股列表用）
+  const stockKdjLatestMap = useMemo(() => {
+    const m = new Map<string, { score: number | null; rating: string | null }>();
+    stockKdjLatest?.items.forEach((it) => m.set(it.code, { score: it.score, rating: it.rating }));
+    return m;
+  }, [stockKdjLatest]);
+
+  // 展开行个股列表列：在「名称」后插入 KDJ 评分 / 评级（数据来自全市场批量评分端点）
+  const industryStockColumnsWithKdj = useMemo<ColumnsType<PublicFundIndustryItem['top_stocks'][number]>>(() => {
+    const scoreCol: ColumnsType<PublicFundIndustryItem['top_stocks'][number]>[number] = {
+      title: 'KDJ评分',
+      dataIndex: 'symbol',
+      key: 'kdj_score',
+      width: 90,
+      align: 'right',
+      defaultSortOrder: 'descend' as const,
+      sorter: (a, b) => {
+        const sa = stockKdjLatestMap.get(String(a.symbol).split('.')[0])?.score ?? -1;
+        const sb = stockKdjLatestMap.get(String(b.symbol).split('.')[0])?.score ?? -1;
+        return sa - sb;
+      },
+      render: (_v, record) => {
+        const it = stockKdjLatestMap.get(String(record.symbol).split('.')[0]);
+        if (!it || it.score == null) return <span className="text-xs text-tertiary-text">--</span>;
+        const c = it.score >= 70 ? '#22c55e' : it.score >= 50 ? '#eab308' : it.score >= 30 ? '#f97316' : '#ef4444';
+        return (
+          <span
+            className="rounded px-1.5 py-0.5 font-mono text-sm font-semibold"
+            style={{ color: c, background: 'rgba(255,255,255,0.06)' }}
+          >
+            {it.score}
+          </span>
+        );
+      },
+    };
+    const ratingCol: ColumnsType<PublicFundIndustryItem['top_stocks'][number]>[number] = {
+      title: '评级',
+      dataIndex: 'symbol',
+      key: 'kdj_rating',
+      width: 80,
+      align: 'right',
+      sorter: (a, b) => {
+        const sa = stockKdjLatestMap.get(String(a.symbol).split('.')[0])?.score ?? -1;
+        const sb = stockKdjLatestMap.get(String(b.symbol).split('.')[0])?.score ?? -1;
+        return sa - sb;
+      },
+      render: (_v, record) => {
+        const it = stockKdjLatestMap.get(String(record.symbol).split('.')[0]);
+        if (!it || !it.rating) return <span className="text-xs text-tertiary-text">--</span>;
+        const c = it.rating === '积极参与' ? '#22c55e' : it.rating === '逢低布局' ? '#eab308' : it.rating === '观望' ? '#f97316' : '#ef4444';
+        return <span className="text-xs font-medium" style={{ color: c }}>{it.rating}</span>;
+      },
+    };
+    // 插在「名称」之后（# / 代码 / 名称 = 前 3 列）
+    return [...industryStockColumns.slice(0, 3), scoreCol, ratingCol, ...industryStockColumns.slice(3)];
+  }, [stockKdjLatestMap]);
+
   const loadMargin = useCallback(async () => {
     setMarginLoading(true);
     try {
@@ -4832,6 +5347,17 @@ const PublicFundPage: React.FC = () => {
     };
   }, [industryData, keyword]);
 
+  // 行业列表默认按 KDJ 评分降序（无评分行业排尾部；antd defaultSortOrder 在评分数据后到时不重排，故直接预排数据源）
+  const sortedIndustryRows = useMemo(() => {
+    if (!filteredIndustryData) return filteredIndustryData;
+    const arr = [...filteredIndustryData.industries];
+    arr.sort(
+      (a, b) =>
+        (industryKdjMap.get(b.industry)?.score ?? -1) - (industryKdjMap.get(a.industry)?.score ?? -1)
+    );
+    return { ...filteredIndustryData, industries: arr };
+  }, [filteredIndustryData, industryKdjMap]);
+
   // 行业两融：前端模糊过滤行业名称（支持拼音）
   const filteredMarginData = useMemo(() => {
     const kw = keyword.toLowerCase();
@@ -4875,8 +5401,8 @@ const PublicFundPage: React.FC = () => {
                 { label: 'ETF两融', value: 'etf' },
                 { label: '基金全量', value: 'funds' },
                 { label: '行业两融', value: 'margin' },
-                { label: '个股全量', value: 'stocks' },
                 { label: '行业仓位', value: 'industry' },
+                { label: '个股全量', value: 'stocks' },
               ]}
             />
             <div className="w-44 shrink-0">
@@ -5075,11 +5601,22 @@ const PublicFundPage: React.FC = () => {
                 ) : (
                   <> · 暂无上期数据，环比不可用</>
                 )}
+                <button
+                  onClick={() => setShowIndustryTrend((v) => !v)}
+                  className="ml-2 rounded-md border border-white/10 px-2 py-0.5 text-[11px] align-middle"
+                  style={{
+                    color: showIndustryTrend ? '#e2e8f0' : '#94a3b8',
+                    background: showIndustryTrend ? 'rgba(255,255,255,0.12)' : 'transparent',
+                  }}
+                  title="控制行业展开后是否展示仓位占比变化曲线"
+                >
+                  占比变化曲线 {showIndustryTrend ? '开' : '关'}
+                </button>
               </div>
               <Table<PublicFundIndustryItem>
                 rowKey="industry"
-                columns={industryColumns}
-                dataSource={filteredIndustryData.industries}
+                columns={industryColumnsWithKdj}
+                dataSource={sortedIndustryRows.industries}
                 size="small"
                 loading={isLoading}
                 pagination={false}
@@ -5089,10 +5626,11 @@ const PublicFundPage: React.FC = () => {
                   defaultExpandAllRows: false,
                   expandedRowRender: (record) => (
                     <div className="space-y-3">
-                      <IndustryTrendChart industry={record.industry} />
+                      <IndustryKdjScoreCard industry={record.industry} preloaded={industryKdjMap.get(record.industry)} />
+                      {showIndustryTrend && <IndustryTrendChart industry={record.industry} />}
                       <Table<PublicFundIndustryItem['top_stocks'][number]>
                         rowKey="symbol"
-                        columns={industryStockColumns}
+                        columns={industryStockColumnsWithKdj}
                         dataSource={record.top_stocks}
                         size="small"
                         pagination={false}
@@ -5205,6 +5743,12 @@ const PublicFundPage: React.FC = () => {
               size="small"
               loading={isLoading}
               sticky
+              expandable={{
+                expandedRowRender: (record) => (
+                  <StockKdjScoreCard code={record.symbol.split('.')[0]} name={record.name} />
+                ),
+                rowExpandable: () => true,
+              }}
               scroll={{ y: 'calc(100vh - 300px)' }}
               pagination={{
                 current: data.page,

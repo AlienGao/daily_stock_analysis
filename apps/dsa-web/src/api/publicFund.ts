@@ -17,6 +17,8 @@ export type PublicFundPortfolioTopItem = {
   fund_count_change?: number | null; // 基金数环比变化
   rzye?: number | null; // 融资余额（元，最新交易日）
   rzye_change_pct?: number | null; // 融资余额较上一交易日涨跌 %
+  kdj_score?: number | null; // 个股 KDJ 多信号评分（stock_kdj_daily 最新日）
+  kdj_rating?: string | null; // 操作评级
   report_date: string;
 };
 
@@ -565,10 +567,114 @@ export type KdjBreadthResponse = {
   points: KdjBreadthPoint[];
 };
 
-/** 机会与风险分析（KDJ 超买/超卖占比；首查触发增量计算可能较慢） */
-export async function fetchKdjBreadth(): Promise<KdjBreadthResponse> {
+/** 机会与风险分析（KDJ 超买/超卖占比；board=all 全市场 / cyb 创业板 / star 科创板） */
+export type KdjBoard = 'all' | 'cyb' | 'star';
+
+export async function fetchKdjBreadth(board: KdjBoard = 'all'): Promise<KdjBreadthResponse> {
   const resp = await apiClient.get<KdjBreadthResponse>('/api/v1/market/kdj-breadth', {
+    params: { board },
     timeout: 180_000,
+  });
+  return resp.data;
+}
+
+// ── 行业 KDJ 评分（行业仓位 tab 展开行） ──
+export type IndustryKdjPoint = {
+  date: string;
+  over_pct: number | null; // 行业超买占比 %
+  under_pct: number | null; // 行业超卖占比 %
+  over_pctile_1y: number | null;
+  under_pctile_1y: number | null;
+  score: number | null; // 当日综合评分 0-100
+  stock_n: number | null;
+  index_close: number | null; // 同花顺行业指数收盘（881xxx）
+  index_pct_chg: number | null; // 行业指数当日涨跌幅 %
+};
+
+export type IndustryKdjResponse = {
+  industry: string;
+  latest_date: string;
+  stock_n: number;
+  score: number;
+  market_state: string;
+  rating: string;
+  points: IndustryKdjPoint[];
+};
+
+export type IndustryKdjAllResponse = {
+  latest_date: string;
+  days: number;
+  items: IndustryKdjResponse[];
+};
+
+export async function fetchIndustryKdj(industry: string, days = 250): Promise<IndustryKdjResponse> {
+  const resp = await apiClient.get<IndustryKdjResponse>(
+    '/api/v1/market/industry-kdj-breadth',
+    { params: { industry, days }, timeout: 120_000 },
+  );
+  return resp.data;
+}
+
+export async function fetchIndustryKdjAll(days = 250): Promise<IndustryKdjAllResponse> {
+  const resp = await apiClient.get<IndustryKdjAllResponse>(
+    '/api/v1/market/industry-kdj-all',
+    { params: { days }, timeout: 120_000 },
+  );
+  return resp.data;
+}
+
+// ── 个股 KDJ 多信号评分（个股全量 tab 展开行） ──
+export type StockKdjPoint = {
+  date: string;
+  close: number | null; // 当日收盘价（个股走势线用）
+  score: number | null; // 综合评分 0-100
+  risk_pct: number | null; // 风险分位（个股自身近1年）
+  opp_pct: number | null; // 机会分位
+  k: number | null;
+  d: number | null;
+  j: number | null;
+  bias20: number | null;
+  dist_high60: number | null;
+  dist_low60: number | null;
+  up_streak: number | null;
+  down_streak: number | null;
+};
+
+export type StockKdjResponse = {
+  code: string;
+  latest_date: string;
+  score: number;
+  risk_pct: number | null;
+  opp_pct: number | null;
+  market_state: string;
+  rating: string;
+  points: StockKdjPoint[];
+};
+
+export async function fetchStockKdjScore(code: string, days = 750): Promise<StockKdjResponse> {
+  const resp = await apiClient.get<StockKdjResponse>('/api/v1/market/stock-kdj-score', {
+    params: { code, days },
+    timeout: 120_000,
+  });
+  return resp.data;
+}
+
+// ── 个股 KDJ 评分（最新日批量，行业仓位展开个股列表用） ──
+export type StockKdjLatestItem = {
+  code: string; // 6 位裸代码
+  score: number | null;
+  rating: string | null;
+};
+
+export type StockKdjLatestResponse = {
+  latest_date: string;
+  total: number;
+  items: StockKdjLatestItem[];
+};
+
+export async function fetchStockKdjScoresLatest(): Promise<StockKdjLatestResponse> {
+  const resp = await apiClient.get<StockKdjLatestResponse>('/api/v1/market/stock-kdj-scores-latest', {
+    timeout: 120_000,
   });
   return resp.data;
 }

@@ -14,7 +14,7 @@ import {
   MarkAreaComponent,
 } from 'echarts/components';
 import { CanvasRenderer } from 'echarts/renderers';
-import { fetchKdjBreadth, type KdjBreadthPoint, type KdjBreadthResponse } from '../../api/publicFund';
+import { fetchKdjBreadth, type KdjBoard, type KdjBreadthPoint, type KdjBreadthResponse } from '../../api/publicFund';
 
 echarts.use([CanvasRenderer, LineChart, GridComponent, DataZoomComponent, TooltipComponent, LegendComponent, MarkAreaComponent]);
 
@@ -23,11 +23,17 @@ const DOWN = '#22c55e';
 const RISK_COLOR = '#ef4444'; // 风险值（超买占比）红
 const OPP_COLOR = '#22c55e'; // 机会值（超卖占比）绿
 const SH_COLOR = '#6366f1'; // 上证蓝
-const CYB_COLOR = '#fcd34d'; // 创业板指淡黄（弱化显示）
 const GOLD = '#eab308';
 
 type RangeKey = '1m' | '3m' | '1y' | '3y';
 const RANGE_DAYS: Record<RangeKey, number> = { '1m': 31, '3m': 92, '1y': 366, '3y': 1096 };
+
+// 板块切换：全市场 / 创业板 / 科创板（cyb/star 为板块成分股实时计算）
+const BOARD_META: Record<KdjBoard, { label: string; indexName: string; indexColor: string }> = {
+  all: { label: '全市场', indexName: '上证指数', indexColor: SH_COLOR },
+  cyb: { label: '创业板', indexName: '创业板指', indexColor: SH_COLOR },
+  star: { label: '科创板', indexName: '科创50', indexColor: SH_COLOR },
+};
 
 const RangeBadge: React.FC<{ label: string; value: React.ReactNode; color?: string }> = ({ label, value, color }) => (
   <div className="min-w-[72px] rounded-md border border-white/10 bg-black/30 px-2.5 py-1 text-center">
@@ -66,12 +72,22 @@ const OpportunityRiskPanel: React.FC = () => {
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [range, setRange] = useState<RangeKey>('1y');
-  const [legendSelected, setLegendSelected] = useState<Record<string, boolean>>({ 创业板指: false });
+  const [board, setBoard] = useState<KdjBoard>('all');
+  const [legendSelected, setLegendSelected] = useState<Record<string, boolean>>({});
+  // 各板块数据缓存（后端另有 30 分钟缓存，切换秒回）
+  const boardCacheRef = useRef(new Map<KdjBoard, KdjBreadthResponse>());
 
-  const load = async () => {
+  const load = async (b: KdjBoard = board) => {
+    const cached = boardCacheRef.current.get(b);
+    if (cached) {
+      setData(cached);
+      setError(null);
+      return;
+    }
     setLoading(true);
     try {
-      const resp = await fetchKdjBreadth();
+      const resp = await fetchKdjBreadth(b);
+      boardCacheRef.current.set(b, resp);
       setData(resp);
       setError(null);
     } catch (err) {
@@ -82,8 +98,16 @@ const OpportunityRiskPanel: React.FC = () => {
   };
 
   useEffect(() => {
-    void load();
+    void load('all');
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
+
+  const switchBoard = (b: KdjBoard) => {
+    if (b === board) return;
+    setBoard(b);
+    setLegendSelected({}); // 板块切换重置图例（指数系列名不同）
+    void load(b);
+  };
 
   const pts = data?.points ?? [];
 
@@ -94,13 +118,13 @@ const OpportunityRiskPanel: React.FC = () => {
       return win.length ? win.reduce((a, b) => a + b, 0) / win.length : v;
     });
 
+  const meta = BOARD_META[board];
   const option = useMemo(() => {
     if (!data || !pts.length) return null;
     const dates = pts.map((p) => p.date);
     const overSm = smooth3(pts.map((p) => p.over_pct));
     const underSm = smooth3(pts.map((p) => p.under_pct));
     const shSm = smooth3(pts.map((p) => p.sh_close));
-    const cybSm = smooth3(pts.map((p) => p.cyb_close));
     // 区间起点
     const lastDate = new Date(pts[pts.length - 1].date);
     const startFrom = new Date(lastDate.getTime() - RANGE_DAYS[range] * 86400_000).toISOString().slice(0, 10);
@@ -136,8 +160,7 @@ const OpportunityRiskPanel: React.FC = () => {
           return `<div style="font-weight:600;margin-bottom:2px">${p.date}${scoreHtml}</div>`
             + line('风险值（超买占比）', RISK_COLOR, p.over_pct, '%', pctile(p.over_pctile_1y))
             + line('机会值（超卖占比）', OPP_COLOR, p.under_pct, '%', pctile(p.under_pctile_1y))
-            + line('上证收盘', '#93c5fd', p.sh_close, '', shChgHtml)
-            + (legendSelected['创业板指'] !== false ? line('创业板指', CYB_COLOR, p.cyb_close, '') : '');
+            + line(`${meta.indexName}收盘`, '#93c5fd', p.sh_close, '', shChgHtml);
         },
       },
       xAxis: { type: 'category', data: dates, boundaryGap: false, axisLabel: { fontSize: 11 } },
@@ -148,7 +171,7 @@ const OpportunityRiskPanel: React.FC = () => {
           axisLabel: { formatter: (v: number) => `${v}%` }, splitLine: { show: true, lineStyle: { opacity: 0.25 } },
         },
         {
-          type: 'value', scale: true, name: '上证指数', splitLine: { show: false },
+          type: 'value', scale: true, name: meta.indexName, splitLine: { show: false },
           axisLabel: { formatter: (v: number) => v.toFixed(0) },
         },
       ],
@@ -172,25 +195,21 @@ const OpportunityRiskPanel: React.FC = () => {
             data: [[{ yAxis: 3 }, { yAxis: 5 }]], // 常态波动区间 3%-5%
           },
         },
+        // 板块指数线：all=上证指数，cyb=创业板指，star=科创50
         {
-          name: '上证指数', type: 'line', data: shSm, showSymbol: false,
+          name: meta.indexName, type: 'line', data: shSm, showSymbol: false,
           smooth: 0.35, smoothMonotone: 'x',
           lineStyle: { width: 1.1, color: SH_COLOR, opacity: 0.55 }, itemStyle: { color: SH_COLOR, opacity: 0.55 }, yAxisIndex: 1,
         },
-        {
-          name: '创业板指', type: 'line', data: cybSm, showSymbol: false,
-          smooth: 0.35, smoothMonotone: 'x',
-          lineStyle: { width: 1.1, color: CYB_COLOR, opacity: 0.55 }, itemStyle: { color: CYB_COLOR, opacity: 0.55 }, yAxisIndex: 1,
-        },
       ],
     };
-  }, [data, range, legendSelected]);
+  }, [data, range, legendSelected, board]);
 
   useEffect(() => {
     if (!containerRef.current) return;
     const chart = echarts.getInstanceByDom(containerRef.current) || echarts.init(containerRef.current);
     chartRef.current = chart;
-    // 跟踪图例开关：创业板指隐藏时 tooltip 不再显示其数值
+    // 跟踪图例开关状态（tooltip 跟随图例显隐）
     chart.on('legendselectchanged', (p) => setLegendSelected(p.selected as Record<string, boolean>));
     const observer = new ResizeObserver(() => chart.resize());
     observer.observe(containerRef.current);
@@ -235,11 +254,11 @@ const OpportunityRiskPanel: React.FC = () => {
 
   return (
     <Card
-      title={<span>机会与风险分析<span className="ml-2 text-xs font-normal text-tertiary-text">KDJ 全市场超买/超卖占比监控 · 数据截至 {data?.latest_date ?? '--'}</span></span>}
+      title={<span>机会与风险分析<span className="ml-2 text-xs font-normal text-tertiary-text">KDJ {meta.label}超买/超卖占比监控 · 数据截至 {data?.latest_date ?? '--'}</span></span>}
       extra={
         <button
           type="button"
-          onClick={() => void load()}
+          onClick={() => void load(board)}
           className="flex items-center gap-1 text-xs text-secondary-text hover:text-foreground"
         >
           {loading ? <Loader2 className="h-3 w-3 animate-spin" /> : null}
@@ -265,7 +284,7 @@ const OpportunityRiskPanel: React.FC = () => {
           {/* 4 统计卡 */}
           <div className="grid grid-cols-2 gap-2 md:grid-cols-4">
             <StatCard
-              label="全市场个股"
+              label={`${meta.label}个股`}
               value={data.stock_n.toLocaleString('zh-CN')}
               sub={`参与统计个股 · ${data.latest_date}`}
             />
@@ -284,7 +303,7 @@ const OpportunityRiskPanel: React.FC = () => {
               sub={<>{chg(last?.under_pct, prev?.under_pct) ?? '--'} · 近一年分位 {underPctile == null ? '--' : `${underPctile.toFixed(1)}%`}</>}
             />
             <StatCard
-              label="上证指数"
+              label={meta.indexName}
               value={last?.sh_close?.toFixed(2) ?? '--'}
               valueColor={(last?.sh_pct ?? 0) >= 0 ? UP : DOWN}
               sub={
@@ -296,9 +315,24 @@ const OpportunityRiskPanel: React.FC = () => {
               }
             />
           </div>
-          {/* 区间切换 */}
+          {/* 板块切换 + 区间切换 */}
           <div className="mt-2 flex items-center justify-between">
-            <div className="text-sm font-medium text-foreground">机会风险 vs 上证指数</div>
+            <div className="flex items-center gap-3">
+              <div className="text-sm font-medium text-foreground">机会风险 vs {meta.indexName}</div>
+              <div className="flex items-center gap-1 rounded-md border border-white/10 bg-black/20 p-0.5 text-xs">
+                {(Object.keys(BOARD_META) as KdjBoard[]).map((k) => (
+                  <button
+                    key={k}
+                    type="button"
+                    onClick={() => switchBoard(k)}
+                    className={`rounded px-2 py-0.5 ${board === k ? 'bg-white/15 font-medium text-foreground' : 'text-secondary-text hover:text-foreground'}`}
+                    title={k === 'all' ? '全部 A 股' : k === 'cyb' ? '创业板成分股（300/301/302 开头）' : '科创板成分股（688/689 开头）'}
+                  >
+                    {BOARD_META[k].label}
+                  </button>
+                ))}
+              </div>
+            </div>
             <div className="flex items-center gap-1 rounded-md border border-white/10 bg-black/20 p-0.5 text-xs">
               {(['1m', '3m', '1y', '3y'] as RangeKey[]).map((k) => (
                 <button
@@ -319,7 +353,7 @@ const OpportunityRiskPanel: React.FC = () => {
       {data && (
         <>
           <div className="mt-1 text-[10px] text-tertiary-text">
-            {data.note} · 默认展示 1 年，可切换区间 · 上证为右轴 · 曲线经 3 日移动平均平滑显示（悬浮数值为当日真实值）
+            {data.note} · 默认展示 1 年，可切换区间 · {meta.indexName}为右轴 · 曲线经 3 日移动平均平滑显示（悬浮数值为当日真实值）
           </div>
           {/* 智能策略解读 */}
           <div className="mt-3 rounded-lg border border-white/10 bg-black/20 p-3">
@@ -332,12 +366,12 @@ const OpportunityRiskPanel: React.FC = () => {
               <div className="min-w-[260px] flex-1">
                 <div className="text-xs font-medium text-secondary-text">市场概览</div>
                 <p className="mt-1 text-xs leading-5 text-secondary-text">
-                  截至 {data.latest_date}，全市场 {data.stock_n.toLocaleString('zh-CN')} 只个股中，{' '}
+                  截至 {data.latest_date}，{meta.label} {data.stock_n.toLocaleString('zh-CN')} 只个股中，{' '}
                   <span style={{ color: RISK_COLOR }}>{(last?.over_n ?? 0).toLocaleString('zh-CN')} 只</span>处于 KDJ 超买区
                   （K、D 值同时高于 75），占比 <span style={{ color: RISK_COLOR }}>{fmtPct(last?.over_pct)}</span>，近一年分位 {overPctile == null ? '--' : `${overPctile.toFixed(1)}%`}；{' '}
                   <span style={{ color: OPP_COLOR }}>{(last?.under_n ?? 0).toLocaleString('zh-CN')} 只</span>处于超卖区
                   （K、D 值同时低于 15），占比 <span style={{ color: OPP_COLOR }}>{fmtPct(last?.under_pct)}</span>，近一年分位 {underPctile == null ? '--' : `${underPctile.toFixed(1)}%`}；{' '}
-                  上证指数收于 <span className="font-mono">{last?.sh_close?.toFixed(2) ?? '--'}</span>
+                  {meta.indexName}收于 <span className="font-mono">{last?.sh_close?.toFixed(2) ?? '--'}</span>
                   {last?.sh_pct != null && (
                     <span style={{ color: last.sh_pct >= 0 ? UP : DOWN }}>（{last.sh_pct >= 0 ? '+' : ''}{last.sh_pct.toFixed(2)}%）</span>
                   )}

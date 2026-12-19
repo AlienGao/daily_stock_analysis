@@ -2377,6 +2377,31 @@ class GlobalIndexDaily(Base):
         }
 
 
+class ThsIndustryIndexDaily(Base):
+    """同花顺行业指数日线行情（881xxx，Tushare ths_daily）。
+
+    行业名与 ths_industry_map.industry_name 一一对应（90 个二级行业，已验证 90/90 匹配）。
+    按 (ts_code, trade_date) 唯一。
+    """
+
+    __tablename__ = 'ths_industry_index_daily'
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    ts_code = Column(String(20), nullable=False, index=True)  # 如 881101.TI
+    trade_date = Column(String(8), nullable=False, index=True)  # YYYYMMDD
+    name = Column(String(100))  # 行业名，如 种植业与林业（与 ths_industry_map 一致）
+    close = Column(Float)
+    pct_change = Column(Float)  # 当日涨跌幅 %（ths_daily 字段名）
+    vol = Column(Float)
+    amount = Column(Float)
+    created_at = Column(DateTime, default=datetime.now)
+    updated_at = Column(DateTime, default=datetime.now, onupdate=datetime.now)
+
+    __table_args__ = (
+        UniqueConstraint('ts_code', 'trade_date', name='uix_ths_industry_index_code_date'),
+    )
+
+
 class IndexBasic(Base):
     """A 股指数基本信息（Tushare index_basic）。按 ts_code 唯一。"""
 

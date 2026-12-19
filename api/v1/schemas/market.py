@@ -690,3 +690,74 @@ class KdjBreadthResponse(BaseModel):
     score: int  # 综合评分 0-100
     note: str  # 口径说明
     points: List[KdjBreadthPoint]
+
+
+class IndustryKdjPoint(BaseModel):
+    date: str
+    over_pct: Optional[float] = None  # 行业超买占比 %
+    under_pct: Optional[float] = None  # 行业超卖占比 %
+    over_pctile_1y: Optional[float] = None
+    under_pctile_1y: Optional[float] = None
+    score: Optional[int] = None  # 当日综合评分 0-100
+    stock_n: Optional[int] = None
+    index_close: Optional[float] = None  # 同花顺行业指数收盘（881xxx，ths_industry_index_daily）
+    index_pct_chg: Optional[float] = None  # 行业指数当日涨跌幅 %
+
+
+class IndustryKdjResponse(BaseModel):
+    industry: str
+    latest_date: str
+    stock_n: int  # 行业个股数
+    score: int  # 最新日综合评分 0-100
+    market_state: str
+    rating: str
+    points: List[IndustryKdjPoint]
+
+
+class IndustryKdjAllResponse(BaseModel):
+    latest_date: str
+    days: int
+    items: List[IndustryKdjResponse]
+
+
+# ---------- 个股级 KDJ 多信号评分（方案 B） ----------
+
+class StockKdjPoint(BaseModel):
+    date: str
+    close: Optional[float] = None  # 当日收盘价（个股走势线用）
+    score: Optional[int] = None  # 综合评分 0-100
+    risk_pct: Optional[float] = None  # 风险分位（个股自身近1年）
+    opp_pct: Optional[float] = None  # 机会分位
+    k: Optional[float] = None
+    d: Optional[float] = None
+    j: Optional[float] = None
+    bias20: Optional[float] = None
+    dist_high60: Optional[float] = None
+    dist_low60: Optional[float] = None
+    up_streak: Optional[int] = None
+    down_streak: Optional[int] = None
+
+
+class StockKdjResponse(BaseModel):
+    code: str
+    latest_date: str
+    score: int  # 最新日综合评分
+    risk_pct: Optional[float] = None
+    opp_pct: Optional[float] = None
+    market_state: str  # 偏热/中性/偏冷
+    rating: str  # 操作评级
+    points: List[StockKdjPoint]
+
+
+class StockKdjLatestItem(BaseModel):
+    code: str  # 6 位裸代码
+    score: Optional[int] = None
+    risk_pct: Optional[float] = None
+    opp_pct: Optional[float] = None
+    rating: Optional[str] = None
+
+
+class StockKdjLatestResponse(BaseModel):
+    latest_date: str
+    total: int  # 参与评分个股数
+    items: List[StockKdjLatestItem]
