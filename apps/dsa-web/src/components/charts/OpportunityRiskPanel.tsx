@@ -66,6 +66,7 @@ const OpportunityRiskPanel: React.FC = () => {
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [range, setRange] = useState<RangeKey>('1y');
+  const [legendSelected, setLegendSelected] = useState<Record<string, boolean>>({ 创业板指: false });
 
   const load = async () => {
     setLoading(true);
@@ -108,7 +109,7 @@ const OpportunityRiskPanel: React.FC = () => {
 
     return {
       grid: { left: 56, right: 64, top: 30, bottom: 56 },
-      legend: { top: 0, textStyle: { fontSize: 12 }, itemWidth: 14, selected: { 创业板指: false } },
+      legend: { top: 0, textStyle: { fontSize: 12 }, itemWidth: 14, selected: legendSelected },
       tooltip: {
         trigger: 'axis',
         confine: true,
@@ -119,17 +120,24 @@ const OpportunityRiskPanel: React.FC = () => {
         formatter: (params: { axisValueLabel?: string }[]) => {
           const p = pts.find((x) => x.date === params[0]?.axisValueLabel);
           if (!p) return '';
-          const line = (name: string, color: string, v: number | null | undefined, unit = '%') =>
-            `<div style="display:flex;justify-content:space-between;gap:18px;font-family:monospace;font-size:11px;line-height:1.8"><span>${name}</span><span style="color:${color};font-weight:600">${v == null ? '--' : v.toFixed(2)}${unit}</span></div>`;
+          const sub = (html: string) => `<span style="color:#94a3b8;font-weight:400">${html}</span>`;
+          const line = (name: string, color: string, v: number | null | undefined, unit = '%', extra = '') =>
+            `<div style="display:flex;justify-content:space-between;gap:18px;font-family:monospace;font-size:11px;line-height:1.8"><span>${name}</span><span style="color:${color};font-weight:600">${v == null ? '--' : v.toFixed(2)}${unit}${extra}</span></div>`;
+          const pctile = (v: number | null | undefined) =>
+            v == null ? '' : ` ${sub(`(${v.toFixed(1)}%)`)}`;
           const shChg = p.sh_pct;
-          return `<div style="font-weight:600;margin-bottom:2px">${p.date}</div>`
-            + line('风险值（超买占比）', RISK_COLOR, p.over_pct)
-            + line('机会值（超卖占比）', OPP_COLOR, p.under_pct)
-            + line('上证收盘', '#93c5fd', p.sh_close, '')
-            + line('创业板指', CYB_COLOR, p.cyb_close, '')
-            + (shChg != null
-              ? `<div style="text-align:right;font-family:monospace;font-size:11px"><span style="color:${shChg >= 0 ? UP : DOWN}">${shChg >= 0 ? '+' : ''}${shChg.toFixed(2)}%</span></div>`
-              : '');
+          const shChgHtml = shChg == null ? '' : ` <span style="color:${shChg >= 0 ? UP : DOWN}">（${shChg >= 0 ? '+' : ''}${shChg.toFixed(2)}%）</span>`;
+          // 当日综合评分（与顶部口径一致）：50 + (超卖分位 − 超买分位)/2
+          let scoreHtml = '';
+          if (p.over_pctile_1y != null && p.under_pctile_1y != null) {
+            const s = Math.max(0, Math.min(100, Math.round(50 + (p.under_pctile_1y - p.over_pctile_1y) / 2)));
+            scoreHtml = `<span style="float:right;color:${GOLD};font-weight:600">${s}<span style="font-size:9px;font-weight:400;color:#94a3b8"> /100</span></span>`;
+          }
+          return `<div style="font-weight:600;margin-bottom:2px">${p.date}${scoreHtml}</div>`
+            + line('风险值（超买占比）', RISK_COLOR, p.over_pct, '%', pctile(p.over_pctile_1y))
+            + line('机会值（超卖占比）', OPP_COLOR, p.under_pct, '%', pctile(p.under_pctile_1y))
+            + line('上证收盘', '#93c5fd', p.sh_close, '', shChgHtml)
+            + (legendSelected['创业板指'] !== false ? line('创业板指', CYB_COLOR, p.cyb_close, '') : '');
         },
       },
       xAxis: { type: 'category', data: dates, boundaryGap: false, axisLabel: { fontSize: 11 } },
@@ -176,12 +184,14 @@ const OpportunityRiskPanel: React.FC = () => {
         },
       ],
     };
-  }, [data, range]);
+  }, [data, range, legendSelected]);
 
   useEffect(() => {
     if (!containerRef.current) return;
     const chart = echarts.getInstanceByDom(containerRef.current) || echarts.init(containerRef.current);
     chartRef.current = chart;
+    // 跟踪图例开关：创业板指隐藏时 tooltip 不再显示其数值
+    chart.on('legendselectchanged', (p) => setLegendSelected(p.selected as Record<string, boolean>));
     const observer = new ResizeObserver(() => chart.resize());
     observer.observe(containerRef.current);
     return () => {
