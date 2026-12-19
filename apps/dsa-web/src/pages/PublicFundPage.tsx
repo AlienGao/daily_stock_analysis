@@ -7,6 +7,8 @@ import { Brush, Legend, Line, LineChart, ReferenceDot, ReferenceLine, Responsive
 import { Landmark, Loader2, RefreshCw, Search } from 'lucide-react';
 import { AppPage, Button, Card, EmptyState } from '../components/common';
 import { CandlestickMiniChart } from '../components/charts/CandlestickMiniChart';
+import OpportunityRiskPanel from '../components/charts/OpportunityRiskPanel';
+import NavDevScatterChart from '../components/charts/NavDevScatterChart';
 import type { DrawLine, MiniExtraLine } from '../components/charts/CandlestickMiniChart';
 import {
   fetchAshareMvKline,
@@ -22,6 +24,7 @@ import {
   fetchIndexClose,
   fetchMarginMktRatio,
   fetchNavOverview,
+  fetchNavDeviationScatter,
   fetchPortfolioIndustry,
   fetchPortfolioTop,
   fetchStyleRatio,
@@ -36,6 +39,8 @@ import {
   type PublicFundEtfMarginResponse,
   type PublicFundNavItem,
   type PublicFundNavResponse,
+  type PublicFundNavDevScatterResponse,
+  type PublicFundNavDevScatterPoint,
   type PublicFundPortfolioDetailResponse,
   type PublicFundPortfolioStockItem,
   type PublicFundPortfolioTopItem,
@@ -542,7 +547,7 @@ const navColumns: ColumnsType<PublicFundNavItem> = [
   },
 ];
 
-type ViewKey = 'mratio' | 'style' | 'funds' | 'stocks' | 'industry' | 'margin' | 'etf';
+type ViewKey = 'oprisk' | 'mratio' | 'style' | 'funds' | 'stocks' | 'industry' | 'margin' | 'etf';
 
 // ── 基金展开：最近 4 个报告期重仓股变化 ──────────────────────
 
@@ -4208,6 +4213,7 @@ const MarginRatioPanel: React.FC = () => {
       latestTrend: channel.trend[ei],
       latestLower: channel.lower[ei],
       latestUpper: channel.upper[ei],
+      latestDate: points[ei]?.date ?? '',
     };
   }, [points, channel, visible, defaultStartIdx]);
 
@@ -4327,7 +4333,7 @@ const MarginRatioPanel: React.FC = () => {
           const shChg = shPrev != null && shPrev !== 0 ? ((sh - shPrev) / shPrev) * 100 : null;
           row(
             '上证收盘',
-            `<b style="color:#facc15">${sh.toFixed(2)}</b>${
+            `<b style="color:#fde68a">${sh.toFixed(2)}</b>${
               shChg != null
                 ? `&nbsp;<span style="color:${shChg >= 0 ? '#ef4444' : '#10b981'}">${shChg >= 0 ? '+' : ''}${shChg.toFixed(2)}%</span>`
                 : ''
@@ -4346,7 +4352,7 @@ const MarginRatioPanel: React.FC = () => {
           { name: '趋势线', values: channel.trend, color: '#f472b6', width: 1.2, dashed: true },
           { name: '上轨', values: channel.upper, color: '#94a3b8', width: 1, dashed: true },
           { name: '下轨', values: channel.lower, color: '#94a3b8', width: 1, dashed: true },
-          { name: '上证指数', values: channel.sh, color: '#facc15', width: 1, yAxisIndex: 1 },
+          { name: '上证指数', values: channel.sh, color: '#fde68a', width: 1, yAxisIndex: 1 },
         ]
       : undefined;
 
@@ -4364,10 +4370,10 @@ const MarginRatioPanel: React.FC = () => {
               label: '最新担保比例',
               value: (
                 <span className="font-mono text-lg font-bold" style={{ color: '#38bdf8' }}>
-                  {stats.latest.ratio.toFixed(2)}%
+                  {(visibleStats?.latestRatio ?? stats.latest.ratio).toFixed(2)}%
                 </span>
               ),
-              sub: `${stats.latest.date.slice(0, 10)} · 全史分位 ${stats.pct.toFixed(1)}%`,
+              sub: `${(visibleStats?.latestDate ?? stats.latest.date).slice(0, 10)} · 全史分位 ${stats.pct.toFixed(1)}%`,
             },
             ...(visibleStats
               ? [
@@ -4382,7 +4388,7 @@ const MarginRatioPanel: React.FC = () => {
                         {visibleStats.latestDev.toFixed(2)} 点
                       </span>
                     ),
-                    sub: `${stats.latest.date.slice(0, 10)}，趋势线 ${visibleStats.latestTrend.toFixed(1)}`,
+                    sub: `${visibleStats.latestDate.slice(0, 10)}，趋势线 ${visibleStats.latestTrend.toFixed(1)}`,
                   },
                   {
                     label: '相对趋势线分位',
@@ -4443,7 +4449,7 @@ const MarginRatioPanel: React.FC = () => {
             <span><span className="mr-1 inline-block h-[2px] w-4 align-middle" style={{ background: '#38bdf8' }} />担保比例(左轴)</span>
             <span><span className="mr-1 inline-block h-[2px] w-4 align-middle" style={{ background: '#f472b6' }} />趋势线</span>
             <span><span className="mr-1 inline-block h-[2px] w-4 align-middle" style={{ background: '#94a3b8' }} />上轨/下轨</span>
-            <span><span className="mr-1 inline-block h-[2px] w-4 align-middle" style={{ background: '#facc15' }} />上证指数(右轴)</span>
+            <span><span className="mr-1 inline-block h-[2px] w-4 align-middle" style={{ background: '#fde68a' }} />上证指数(右轴)</span>
             <span><span className="mr-1 inline-block h-2.5 w-3 rounded-sm align-middle" style={{ background: 'rgba(34, 197, 94, 0.35)' }} />升破上轨</span>
             <span><span className="mr-1 inline-block h-2.5 w-3 rounded-sm align-middle" style={{ background: 'rgba(239, 68, 68, 0.35)' }} />跌破下轨</span>
           </div>
@@ -4568,7 +4574,7 @@ const STYLE_PANELS: StylePanelConfig[] = [
     title: '中概互联 / 美元指数',
     nameA: '中概互联',
     nameB: '美元指数',
-    note: '比值升 = 中概互联上涨 + 美元走弱，降反之',
+    note: '比值升 = 中概互联上涨 + 美元走弱，降反之；',
     codeA: 'H30533.CSI',
     codeB: 'DXY.ECB',
     quantileLevels: [0.1, 0.9] as [number, number],
@@ -4614,7 +4620,7 @@ const PublicFundPage: React.FC = () => {
   const [etfData, setEtfData] = useState<PublicFundEtfMarginResponse | null>(null);
   const [etfLoading, setEtfLoading] = useState(false);
   const etfMerged = true; // 仅保留按指数合并（单只视图已取消）
-  const [etfMarginGroup, setEtfMarginGroup] = useState<string>('全部');
+  const [etfMarginGroup, setEtfMarginGroup] = useState<string>('宽基');
   const [isLoading, setIsLoading] = useState(true);
   const [navLoading, setNavLoading] = useState(false);
   const [marginLoading, setMarginLoading] = useState(false);
@@ -4628,6 +4634,11 @@ const PublicFundPage: React.FC = () => {
   const [navPageSize, setNavPageSize] = useState(50);
   const [navSortBy, setNavSortBy] = useState<string | null>('chg_ytd');
   const [navSortOrder, setNavSortOrder] = useState<'asc' | 'desc'>('desc');
+  // 散点图（基金全量表格上方）：全量点集
+  const [devScatter, setDevScatter] = useState<PublicFundNavDevScatterResponse | null>(null);
+  const [devScatterLoading, setDevScatterLoading] = useState(false);
+  // 散点图选中的基金（点击散点筛选下方表格，点击同一点或 × 取消）
+  const [selectedDevPoint, setSelectedDevPoint] = useState<PublicFundNavDevScatterPoint | null>(null);
   // 模糊搜索（所有视图共用一个输入框）：searchText 即时回显，keyword 防抖后生效
   // 个股全量/基金全量走服务端过滤；行业仓位/行业两融数据全量在内存，前端过滤
   const [searchText, setSearchText] = useState('');
@@ -4709,6 +4720,30 @@ const PublicFundPage: React.FC = () => {
     if (view === 'funds') void loadFunds();
   }, [view, loadFunds]);
 
+  // 散点图：仅在切到基金全量视图时请求（后端与 nav-deviation 共用缓存，二次进入秒回）
+  const loadNavDevScatter = useCallback(async () => {
+    setDevScatterLoading(true);
+    try {
+      const resp = await fetchNavDeviationScatter();
+      setDevScatter(resp);
+      setError(null);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : '加载失败');
+    } finally {
+      setDevScatterLoading(false);
+    }
+  }, []);
+
+  // 点击散点 → 选中基金并以其代码过滤表格；取消选中则清空搜索
+  const handleScatterSelect = useCallback((p: PublicFundNavDevScatterPoint | null) => {
+    setSelectedDevPoint(p);
+    setSearchText(p ? p.c : '');
+  }, []);
+
+  useEffect(() => {
+    if (view === 'funds') void loadNavDevScatter();
+  }, [view, loadNavDevScatter]);
+
   const loadMargin = useCallback(async () => {
     setMarginLoading(true);
     try {
@@ -4773,18 +4808,19 @@ const PublicFundPage: React.FC = () => {
 
   const activeReportDate = view === 'funds'
     ? navData?.nav_date
-    : view === 'margin' || view === 'etf'
+    : view === 'margin' || view === 'etf' || view === 'oprisk'
       ? null
       : view === 'industry' ? industryData?.report_date : data?.report_date;
 
   // 刷新按钮按当前 Tab 分发（此前只调 load()，对 ETF/行业两融无效）
-  const anyLoading = isLoading || navLoading || marginLoading || etfLoading;
+  const anyLoading = isLoading || navLoading || marginLoading || etfLoading || devScatterLoading;
   const handleRefresh = useCallback(() => {
-    if (view === 'funds') void loadFunds();
+    if (view === 'funds') { void loadFunds(); void loadNavDevScatter(); }
+    else if (view === 'oprisk') { /* 机会风险面板自带刷新 */ }
     else if (view === 'etf') void loadEtfMargin(etfMerged);
     else if (view === 'margin') void loadMargin();
     else void load(); // stocks / industry：load 会同时刷新行业仓位数据
-  }, [view, load, loadFunds, loadMargin, loadEtfMargin, etfMerged]);
+  }, [view, load, loadFunds, loadMargin, loadEtfMargin, loadNavDevScatter, etfMerged]);
 
   // 行业仓位：前端模糊过滤行业名称（数据全量在内存，无需请求；支持拼音）
   const filteredIndustryData = useMemo(() => {
@@ -4812,10 +4848,10 @@ const PublicFundPage: React.FC = () => {
   const searchPlaceholder = view === 'funds'
     ? '搜索基金代码/名称'
     : view === 'stocks'
-      ? '搜索代码/名称/行业'
-      : view === 'etf'
-        ? '搜索ETF代码/名称'
-        : '搜索行业';
+        ? '搜索代码/名称/行业'
+        : view === 'etf'
+          ? '搜索ETF代码/名称'
+          : '搜索行业';
 
   return (
     <AppPage className="max-w-none px-2 md:px-3">
@@ -4833,12 +4869,13 @@ const PublicFundPage: React.FC = () => {
               value={view}
               onChange={(v) => setView(v)}
               options={[
-                { label: '担保比例', value: 'mratio' },
                 { label: '风格比值', value: 'style' },
-                { label: '基金全量', value: 'funds' },
-                { label: '个股全量', value: 'stocks' },
+                { label: '机会风险', value: 'oprisk' },
+                { label: '担保比例', value: 'mratio' },
                 { label: 'ETF两融', value: 'etf' },
+                { label: '基金全量', value: 'funds' },
                 { label: '行业两融', value: 'margin' },
+                { label: '个股全量', value: 'stocks' },
                 { label: '行业仓位', value: 'industry' },
               ]}
             />
@@ -4860,6 +4897,9 @@ const PublicFundPage: React.FC = () => {
 
         {error ? (
           <EmptyState title="加载失败" description={error} />
+        ) : view === 'oprisk' ? (
+          // 机会风险独立 Tab：KDJ 超买/超卖占比面板自带数据加载
+          <OpportunityRiskPanel />
         ) : view === 'mratio' ? (
           // 担保比例独立 Tab：不依赖组合/两融数据
           <MarginRatioPanel />
@@ -4920,6 +4960,51 @@ const PublicFundPage: React.FC = () => {
                 <span className="font-mono">{navData.nav_date}</span> ·
                 区间涨跌幅按复权净值计算（口径异常自动退化用累计/单位净值） · 红涨绿跌
               </div>
+              {(devScatter || devScatterLoading) && (
+                <div className="rounded-lg border border-tertiary-text/10 px-3 py-2">
+                  <div className="mb-1 flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-secondary-text">
+                    <span className="font-medium text-foreground">当日收益偏移散点</span>
+                    <span>
+                      持仓报告期 <span className="font-mono">{devScatter?.report_date ?? '--'}</span>
+                      {' '}· 参与统计 <span className="font-mono">{devScatter?.fund_count.toLocaleString('zh-CN') ?? '--'}</span> 只
+                      {devScatter && <> · 未参与 {devScatter.excluded_count.toLocaleString('zh-CN')} 只</>}
+                    </span>
+                    <span className="flex items-center gap-1">
+                      <span className="inline-block h-2 w-2 rounded-full" style={{ background: '#ef4444' }} />
+                      实际跑赢估算（偏移&gt;0）
+                    </span>
+                    <span className="flex items-center gap-1">
+                      <span className="inline-block h-2 w-2 rounded-full" style={{ background: '#10b981' }} />
+                      跑输（偏移&lt;0）
+                    </span>
+                    <span className="text-tertiary-text">虚线为估算=实际，离线越远漂移越大 · 点击散点筛选下方表格</span>
+                    {selectedDevPoint && (
+                      <span className="flex items-center gap-1.5 rounded-full border border-tertiary-text/30 bg-tertiary-text/5 px-2 py-0.5">
+                        <span className="font-medium text-foreground">
+                          已选中：{selectedDevPoint.n || selectedDevPoint.c}
+                        </span>
+                        <span className="font-mono text-tertiary-text">{selectedDevPoint.c}</span>
+                        <button
+                          type="button"
+                          onClick={() => handleScatterSelect(null)}
+                          className="text-tertiary-text hover:text-foreground"
+                          title="取消筛选"
+                        >
+                          ×
+                        </button>
+                      </span>
+                    )}
+                    {devScatterLoading && <Loader2 className="h-3 w-3 animate-spin" />}
+                  </div>
+                  {devScatter && (
+                    <NavDevScatterChart
+                      points={devScatter.points}
+                      selectedCode={selectedDevPoint?.c ?? null}
+                      onSelectPoint={handleScatterSelect}
+                    />
+                  )}
+                </div>
+              )}
               <Table<PublicFundNavItem>
                 rowKey="ts_code"
                 columns={navColumns}

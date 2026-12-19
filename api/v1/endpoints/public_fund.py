@@ -1647,6 +1647,32 @@ _STYLE_RATIO_CACHE: dict = {}  # (start, latest_db) → (时间戳, response mod
 _STYLE_RATIO_CACHE_TTL = 600
 _STYLE_RATIO_TTL_FALLBACK = 1800  # tushare 拉取失败时旧缓存的延长保鲜期
 
+# 跨境指数 tushare index_daily 更新滞后的尾部补偿：index_daily 缺最近交易日时，
+# 用对应 ETF 收盘的日收益延伸指数序列（index_t ≈ index_last × etf_t / etf_last，含少量溢价噪声）。
+_INDEX_ETF_TAIL_PROXY = {
+    "H30533.CSI": "513050.SH",  # 中证海外互联50 → 中概互联ETF
+}
+
+
+def _extend_index_tail_with_etf(api, ts_code: str, close_map: dict, end_date_str: str) -> dict:
+    """若指数序列尾部滞后于对应 ETF 的可得日期，用 ETF 日收益近似补齐缺失交易日。"""
+    proxy = _INDEX_ETF_TAIL_PROXY.get(ts_code)
+    if not proxy or not close_map:
+        return close_map
+    last_idx = max(close_map)
+    try:
+        df = api.fund_daily(ts_code=proxy, start_date=last_idx, end_date=end_date_str)
+        etf = {str(r.trade_date): float(r.close) for r in df.itertuples() if r.close is not None}
+    except Exception:
+        return close_map
+    if last_idx not in etf or not etf.get(last_idx):
+        return close_map  # ETF 无锚定日收盘，无法换算日收益
+    base = etf[last_idx]
+    for d in sorted(etf):
+        if d > last_idx:
+            close_map[d] = close_map[last_idx] * etf[d] / base
+    return close_map
+
 # ECB 欧央行参考汇率（合成美元指数用）：zip 全量下载，内存缓存 1 小时
 _ECB_FX_CACHE: dict = {}  # 无参 → (时间戳, {YYYYMMDD: (usd, jpy, gbp, cad, sek, chf)})
 _ECB_FX_CACHE_TTL = 3600
@@ -1867,6 +1893,7 @@ def get_index_close(
                 fields="trade_date,close",
             )
             close_map = {str(r.trade_date): float(r.close) for r in df.itertuples() if r.close is not None}
+            close_map = _extend_index_tail_with_etf(api, code, close_map, end_d)
     except Exception as exc:
         logger.warning("index-close 拉取失败(%s): %s", code, exc)
         raise HTTPException(status_code=502, detail=f"指数行情拉取失败：{code}")
@@ -1930,7 +1957,9 @@ def get_etf_style_ratio(
             ts_code=ts_code, start_date=start, end_date=end_date_str,
             fields="trade_date,close",
         )
-        return {str(r.trade_date): float(r.close) for r in df.itertuples() if r.close is not None}
+        close_map = {str(r.trade_date): float(r.close) for r in df.itertuples() if r.close is not None}
+        close_map = _extend_index_tail_with_etf(api, ts_code, close_map, end_date_str)
+        return close_map
 
     try:
         from data_provider.tushare_fetcher import TushareFetcher
@@ -2626,4 +2655,378 @@ def get_nav_overview(
         sort_order=sort_order,
         keyword=kw or None,
         items=items,
+    )
+
+
+# ── 持仓偏移视图（最新披露持仓估算收益 vs 实际当日净值收益） ──────────────────
+
+
+class PublicFundNavDevItem(BaseModel):
+    rank: int
+    ts_code: str
+    name: Optional[str] = None
+    fund_type: Optional[str] = None
+    management: Optional[str] = None
+    nav_date: Optional[str] = None
+    est_ret: Optional[float] = None  # 持仓估算收益 %（披露权重 × 个股当日涨跌）
+    actual_ret: Optional[float] = None  # 实际当日收益 %（复权净值环比）
+    deviation: Optional[float] = None  # 偏移 = 实际 − 估算（%）
+    coverage: Optional[float] = None  # 持仓行情覆盖率 %（有当日涨跌的披露持仓权重占比）
+
+
+class PublicFundNavDevResponse(BaseModel):
+    nav_date: str  # 全市场最新净值日
+    report_date: str  # 使用的持仓报告期
+    total: int
+    page: int
+    page_size: int
+    sort_by: str
+    sort_order: str
+    keyword: Optional[str] = None
+    fund_count: int  # 参与统计的基金数（偏移可计算）
+    excluded_count: int  # 未参与（净值缺失/覆盖率不足）
+    tight_pct: Optional[float] = None  # 贴合（|偏移|≤0.3%）占比 %
+    mild_pct: Optional[float] = None  # 轻度偏离（0.3%~1%）占比 %
+    large_pct: Optional[float] = None  # 明显偏离（>1%）占比 %
+    coverage_median: Optional[float] = None  # 持仓覆盖率中位数 %
+    items: List[PublicFundNavDevItem]
+
+
+class PublicFundNavDevScatterPoint(BaseModel):
+    c: str  # 基金代码
+    n: Optional[str] = None  # 名称
+    t: Optional[str] = None  # 基金类型
+    e: Optional[float] = None  # 估算收益 %
+    a: Optional[float] = None  # 实际收益 %
+    d: Optional[float] = None  # 偏移 %
+    cov: Optional[float] = None  # 持仓覆盖率 %
+
+
+class PublicFundNavDevScatterResponse(BaseModel):
+    nav_date: str
+    report_date: str
+    fund_count: int  # 参与统计的基金数
+    excluded_count: int  # 未参与
+    points: List[PublicFundNavDevScatterPoint]
+
+
+_NAV_DEV_CACHE: dict = {}  # key: (最新净值日, 报告期) → (时间戳, records, summary)
+_NAV_DEV_CACHE_TTL = 1800  # 秒
+_NAV_DEV_SORT_FIELDS = {"deviation", "est_ret", "actual_ret", "coverage"}
+
+
+def _nav_deviation_records(session) -> tuple[str, str, list[dict], dict]:
+    """按最新披露持仓计算每只基金当日「估算收益 vs 实际收益」偏移。
+
+    口径：
+    - 持仓：最新报告期（A/C 份额合并，任一份额披露的持仓按股票去重取最大占比）
+    - 估算收益 = Σ 披露权重(占股票市值比%) × 个股当日涨跌幅%（A 股 stock_daily、港股 hk_stock_daily）
+    - 实际收益 = 复权净值环比（adj_nav，分红口径正确）；净值滞后或复权值缺失则退化单位净值
+    - 偏移 = 实际 − 估算；正=调仓/未披露持仓贡献收益，负=持仓已偏离披露状态
+    """
+    from sqlalchemy import text
+
+    from src.storage import HkStockDaily, StockDaily
+
+    latest_day = session.query(func.max(PublicFundNav.nav_date)).scalar()
+    if latest_day is None:
+        raise HTTPException(status_code=404, detail="public_fund_nav 表无数据，请先回填净值")
+    report_day = session.query(func.max(PublicFundPortfolio.report_date)).scalar()
+    if report_day is None:
+        raise HTTPException(status_code=404, detail="public_fund_portfolio 表无持仓数据")
+
+    # 个股当日/前一日收盘（取 ≤ 最新净值日的最近两个交易日），环比现算（pct_chg 可能未回填）
+    # 注意：text() 裸 SQL 返回的 date/trade_date 为 str（SQLite 不做类型转换）
+    day_rows = session.execute(
+        text("SELECT DISTINCT date FROM stock_daily WHERE date <= :d ORDER BY date DESC LIMIT 2"),
+        {"d": latest_day.strftime("%Y-%m-%d") if hasattr(latest_day, "strftime") else str(latest_day)},
+    ).all()
+    stock_days = [str(r[0]) for r in day_rows]  # 'YYYY-MM-DD'
+    day_rows_hk = session.execute(
+        text("SELECT DISTINCT trade_date FROM hk_stock_daily WHERE trade_date <= :d ORDER BY trade_date DESC LIMIT 2"),
+        {"d": latest_day.strftime("%Y%m%d") if hasattr(latest_day, "strftime") else str(latest_day).replace("-", "")},
+    ).all()
+    hk_days = [str(r[0]) for r in day_rows_hk]  # 'YYYYMMDD'
+
+    def _pct_maps() -> tuple[dict[str, dict[str, float]], dict[str, dict[str, float]]]:
+        """{日期iso: {code: pct%}}，A股按 6 位代码、港股按 5 位代码。"""
+        a_map: dict[str, dict[str, float]] = {}
+        if stock_days:
+            prev_a = {r[0]: r[1] for r in session.execute(
+                text("SELECT code, close FROM stock_daily WHERE date = :d AND close > 0"), {"d": stock_days[1]}
+            ).all()} if len(stock_days) > 1 else {}
+            cur_a = {r[0]: r[1] for r in session.execute(
+                text("SELECT code, close FROM stock_daily WHERE date = :d AND close > 0"), {"d": stock_days[0]}
+            ).all()}
+            for c, cur in cur_a.items():
+                prev = prev_a.get(c)
+                if prev:
+                    a_map.setdefault(stock_days[0], {})[c] = (cur / prev - 1) * 100
+        h_map: dict[str, dict[str, float]] = {}
+        if hk_days:
+            prev_h = {r[0]: r[1] for r in session.execute(
+                text("SELECT hk_code, close FROM hk_stock_daily WHERE trade_date = :d AND close > 0"), {"d": hk_days[1]}
+            ).all()} if len(hk_days) > 1 else {}
+            cur_h = {r[0]: r[1] for r in session.execute(
+                text("SELECT hk_code, close FROM hk_stock_daily WHERE trade_date = :d AND close > 0"), {"d": hk_days[0]}
+            ).all()}
+            for c, cur in cur_h.items():
+                prev = prev_h.get(c)
+                if prev:
+                    iso = f"{hk_days[0][:4]}-{hk_days[0][4:6]}-{hk_days[0][6:]}"
+                    h_map.setdefault(iso, {})[c] = (cur / prev - 1) * 100
+        return a_map, h_map
+
+    a_pcts, h_pcts = _pct_maps()
+
+    # 存续基金（份额合并）→ 份额代码映射
+    name_expr = func.coalesce(PublicFund.pre_name, PublicFund.name)
+    share_map: dict[str, tuple[str, dict]] = {}
+    for ts_code, nm, ftype, mgmt, share_codes in session.query(
+        PublicFund.ts_code, name_expr, PublicFund.fund_type, PublicFund.management, PublicFund.share_codes
+    ).all():
+        meta = {"name": nm, "fund_type": ftype, "management": mgmt}
+        main = str(ts_code).strip()
+        share_map[main] = (main, meta)
+        try:
+            import json as _json
+
+            for c in (str(x).strip() for x in (_json.loads(share_codes) if share_codes else [])):
+                if c:
+                    share_map[c] = (main, meta)
+        except Exception:
+            pass
+
+    # 最新报告期全量持仓 → 按主代码归并（同股票去重取最大占比）
+    holdings: dict[str, dict[str, float]] = {}
+    port_rows = session.query(
+        PublicFundPortfolio.fund_ts_code, PublicFundPortfolio.symbol, PublicFundPortfolio.stk_mkv_ratio
+    ).filter(PublicFundPortfolio.report_date == report_day).all()
+    for fund_code, symbol, ratio in port_rows:
+        mapped = share_map.get(str(fund_ts_code := str(fund_code).strip()))
+        if mapped is None:
+            continue
+        main = mapped[0]
+        sym = str(symbol).strip()
+        w = float(ratio) if ratio is not None else 0.0
+        prev = holdings.setdefault(main, {})
+        if w > prev.get(sym, 0.0):
+            prev[sym] = w
+
+    # 各基金最新两条净值（复权优先）：支持净值滞后一天的基金用其自身净值日对应行情
+    win_start = (latest_day - timedelta(days=10)).strftime("%Y-%m-%d")
+    nav_rows = session.execute(
+        text(
+            "SELECT ts_code, nav_date, adj_nav, unit_nav FROM public_fund_nav "
+            "WHERE nav_date > :s ORDER BY ts_code, nav_date"
+        ),
+        {"s": win_start},
+    ).all()
+    latest_navs: dict[str, list[tuple[str, float | None, float | None]]] = {}
+    for ts_code, nd, adj, unit in nav_rows:
+        latest_navs.setdefault(str(ts_code).strip(), []).append(
+            (nd.strftime("%Y-%m-%d") if hasattr(nd, "strftime") else str(nd),
+             float(adj) if adj is not None else None, float(unit) if unit is not None else None)
+        )
+    # 每只基金只保留最后两条
+    latest_navs = {k: v[-2:] for k, v in latest_navs.items()}
+    latest_day_str = latest_day.strftime("%Y-%m-%d")
+
+    def _pct_of(sym: str, day_iso: str) -> float | None:
+        c = sym.split(".")[0].strip()
+        if sym.endswith(".HK"):
+            return h_pcts.get(day_iso, {}).get(c)
+        return a_pcts.get(day_iso, {}).get(c)
+
+    records: list[dict] = []
+    excluded = 0
+    for main, weights in holdings.items():
+        meta = share_map.get(main)
+        if meta is None:
+            continue
+        meta = meta[1]
+        navs = latest_navs.get(main)
+        # 只统计净值已更新到全市场最新日的基金（滞后基金的实际收益与行情日错位，不可比）
+        if not navs or len(navs) < 2 or navs[-1][0] != latest_day_str:
+            excluded += 1
+            continue
+        cur_v, base_v = navs[-1], navs[-2]
+
+        def _val(v: tuple[str, float | None, float | None]) -> float | None:
+            # 复权净值优先（分红口径正确），缺失退化单位净值
+            if v[1] is not None and v[1] > 0:
+                return v[1]
+            if v[2] is not None and v[2] > 0:
+                return v[2]
+            return None
+
+        cur, base = _val(cur_v), _val(base_v)
+        if not cur or not base:
+            excluded += 1
+            continue
+        actual_ret = (cur / base - 1) * 100
+        # 实际收益护栏：单日超 ±21% 为净值口径异常（份额折算/大额分红未复权等）
+        if abs(actual_ret) > 21:
+            excluded += 1
+            continue
+        day_key = stock_days[0] if stock_days else None
+        est = 0.0
+        w_matched = 0.0
+        w_total = 0.0
+        for sym, w in weights.items():
+            w_total += w
+            pct = _pct_of(sym, day_key) if day_key else None
+            if pct is None:
+                continue
+            w_matched += w
+            est += w / 100 * pct / 100
+        est *= 100
+        coverage = (w_matched / w_total * 100) if w_total > 0 else 0.0
+        # 数据异常护栏：披露权重合计应 ≤100%（>105% 为联接基金穿透折算等坏数据）；
+        # 单日估算收益超 ±25% 物理上不可能（各板块涨跌停最大 ±20%）
+        if w_total > 105 or w_total <= 0 or abs(est) > 25:
+            excluded += 1
+            continue
+        if coverage < 50:  # 行情覆盖不足（大量停牌/未上市/缺数据），估算不可信
+            excluded += 1
+            continue
+        records.append({
+            "ts_code": main,
+            "name": meta.get("name"),
+            "fund_type": meta.get("fund_type"),
+            "management": meta.get("management"),
+            "nav_date": navs[-1][0],
+            "est_ret": round(est, 2),
+            "actual_ret": round(actual_ret, 2),
+            "deviation": round(actual_ret - est, 2),
+            "coverage": round(coverage, 1),
+        })
+
+    devs = sorted(abs(r["deviation"]) for r in records)
+    n = len(records)
+
+    def _median(vals: list[float]) -> Optional[float]:
+        if not vals:
+            return None
+        m = len(vals) // 2
+        return round(vals[m] if len(vals) % 2 else (vals[m - 1] + vals[m]) / 2, 1)
+
+    summary = {
+        "fund_count": n,
+        "excluded_count": excluded,
+        "tight_pct": round(sum(1 for d in devs if d <= 0.3) / n * 100, 1) if n else None,
+        "mild_pct": round(sum(1 for d in devs if 0.3 < d <= 1.0) / n * 100, 1) if n else None,
+        "large_pct": round(sum(1 for d in devs if d > 1.0) / n * 100, 1) if n else None,
+        "coverage_median": _median(sorted(r["coverage"] for r in records)),
+    }
+    report_str = report_day.strftime("%Y-%m-%d") if hasattr(report_day, "strftime") else str(report_day)
+    return latest_day_str, report_str, records, summary
+
+
+@router.get("/nav-deviation", response_model=PublicFundNavDevResponse)
+def get_nav_deviation(
+    page: int = Query(1, ge=1, description="页码，从 1 开始"),
+    page_size: int = Query(50, ge=1, le=200, description="每页条数"),
+    sort_by: Optional[str] = Query(None, description=f"排序字段: {sorted(_NAV_DEV_SORT_FIELDS)}，默认 deviation（绝对值大在前）"),
+    sort_order: str = Query("desc", pattern="^(asc|desc)$", description="排序方向"),
+    keyword: Optional[str] = Query(None, max_length=40, description="模糊搜索：基金代码/名称（不区分大小写，包含匹配）"),
+):
+    """持仓偏移总览：最新披露持仓估算收益 vs 实际当日净值收益（服务端分页/排序/搜索）。"""
+    db = DatabaseManager()
+    sort_key = sort_by if sort_by is not None else "deviation"
+    if sort_key not in _NAV_DEV_SORT_FIELDS:
+        raise HTTPException(status_code=400, detail=f"非法排序字段: {sort_key}，可选 {sorted(_NAV_DEV_SORT_FIELDS)}")
+    reverse = sort_order != "asc"
+
+    with db.get_session() as session:
+        latest_day = session.query(func.max(PublicFundNav.nav_date)).scalar()
+        report_day = session.query(func.max(PublicFundPortfolio.report_date)).scalar()
+    if latest_day is None or report_day is None:
+        raise HTTPException(status_code=404, detail="净值或持仓表无数据")
+
+    latest_str = latest_day.strftime("%Y-%m-%d")
+    report_str = report_day.strftime("%Y-%m-%d") if hasattr(report_day, "strftime") else str(report_day)
+    cache_key = (latest_str, report_str)
+    cached = _NAV_DEV_CACHE.get(cache_key)
+    if cached is not None and time.time() - cached[0] < _NAV_DEV_CACHE_TTL:
+        records, summary = cached[1], cached[2]
+    else:
+        with db.get_session() as session:
+            _, _, records, summary = _nav_deviation_records(session)
+        _NAV_DEV_CACHE.clear()
+        _NAV_DEV_CACHE[cache_key] = (time.time(), records, summary)
+
+    kw = (keyword or "").strip().lower()
+    if kw:
+        records = [
+            r for r in records
+            if kw in (r.get("ts_code") or "").lower() or _kw_match_pinyin(kw, r.get("name"))
+        ]
+
+    if sort_key == "deviation":
+        records.sort(key=lambda r: abs(r.get("deviation") or 0.0), reverse=reverse)
+    else:
+        def _skey(v):
+            if v is None:
+                return float("-inf") if reverse else float("inf")
+            return v
+        records.sort(key=lambda r: _skey(r.get(sort_key)), reverse=reverse)
+
+    page_records = records[(page - 1) * page_size: page * page_size]
+    items = [PublicFundNavDevItem(rank=(page - 1) * page_size + i, **rec) for i, rec in enumerate(page_records, 1)]
+
+    return PublicFundNavDevResponse(
+        nav_date=latest_str,
+        report_date=report_str,
+        total=len(records),
+        page=page,
+        page_size=page_size,
+        sort_by=sort_key,
+        sort_order=sort_order,
+        keyword=kw or None,
+        **summary,
+        items=items,
+    )
+
+
+@router.get("/nav-deviation-scatter", response_model=PublicFundNavDevScatterResponse)
+def get_nav_deviation_scatter():
+    """持仓偏移散点全量点集（估算 vs 实际），供基金全量视图散点图。与 /nav-deviation 共用缓存。"""
+    db = DatabaseManager()
+    with db.get_session() as session:
+        latest_day = session.query(func.max(PublicFundNav.nav_date)).scalar()
+        report_day = session.query(func.max(PublicFundPortfolio.report_date)).scalar()
+    if latest_day is None or report_day is None:
+        raise HTTPException(status_code=404, detail="净值或持仓表无数据")
+
+    latest_str = latest_day.strftime("%Y-%m-%d")
+    report_str = report_day.strftime("%Y-%m-%d") if hasattr(report_day, "strftime") else str(report_day)
+    cache_key = (latest_str, report_str)
+    cached = _NAV_DEV_CACHE.get(cache_key)
+    if cached is not None and time.time() - cached[0] < _NAV_DEV_CACHE_TTL:
+        records, summary = cached[1], cached[2]
+    else:
+        with db.get_session() as session:
+            _, _, records, summary = _nav_deviation_records(session)
+        _NAV_DEV_CACHE.clear()
+        _NAV_DEV_CACHE[cache_key] = (time.time(), records, summary)
+
+    points = [
+        PublicFundNavDevScatterPoint(
+            c=r.get("ts_code"),
+            n=r.get("name"),
+            t=r.get("fund_type"),
+            e=r.get("est_ret"),
+            a=r.get("actual_ret"),
+            d=r.get("deviation"),
+            cov=r.get("coverage"),
+        )
+        for r in records
+    ]
+    return PublicFundNavDevScatterResponse(
+        nav_date=latest_str,
+        report_date=report_str,
+        fund_count=summary.get("fund_count", 0),
+        excluded_count=summary.get("excluded_count", 0),
+        points=points,
     )

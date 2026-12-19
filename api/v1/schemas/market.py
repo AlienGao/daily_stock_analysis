@@ -648,3 +648,45 @@ class IndexPeDjResponse(BaseModel):
     items: List[IndexPeDjItem] = Field(default_factory=list)
     # with_history=true 时返回：周频 PE 历史序列（蛋卷 pe_history，day=all 约 10 年）
     history: List[IndexPeSeriesItem] = Field(default_factory=list)
+
+
+class RiskBreadthPoint(BaseModel):
+    date: str
+    bull_pct: Optional[float] = None  # 多头形态个股占比 %（风控原始值）
+    bull_pctile: Optional[float] = None  # 上述占比在全历史分布中的分位数 0-100（风控值）
+    out_pct: Optional[float] = None  # 跑赢上证个股占比 %（贝塔与阿尔法）
+    sh_close: Optional[float] = None  # 上证收盘
+    sh_pct: Optional[float] = None  # 上证当日涨跌 %
+
+
+class RiskBreadthResponse(BaseModel):
+    latest_date: str
+    stock_n: int  # 最新日参与统计的个股数
+    bull_mean: float  # 多头形态占比的全历史均值 %
+    bull_note: str  # 多头形态口径说明
+    out_note: str  # 跑赢占比口径说明
+    points: List[RiskBreadthPoint]
+
+
+class KdjBreadthPoint(BaseModel):
+    date: str
+    over_pct: Optional[float] = None  # 超买占比 %（K>75 且 D>75）
+    under_pct: Optional[float] = None  # 超卖占比 %（K<15 且 D<15）
+    over_pctile_1y: Optional[float] = None  # 超买占比的近一年分位 0-100
+    under_pctile_1y: Optional[float] = None  # 超卖占比的近一年分位 0-100
+    over_n: Optional[int] = None
+    under_n: Optional[int] = None
+    stock_n: Optional[int] = None  # 当日参与统计个股数
+    sh_close: Optional[float] = None  # 上证收盘
+    sh_pct: Optional[float] = None  # 上证当日涨跌 %
+    cyb_close: Optional[float] = None  # 创业板指收盘
+
+
+class KdjBreadthResponse(BaseModel):
+    latest_date: str
+    stock_n: int  # 最新日参与统计个股数
+    market_state: str  # 市场状态（偏热/中性/偏冷）
+    rating: str  # 操作评级
+    score: int  # 综合评分 0-100
+    note: str  # 口径说明
+    points: List[KdjBreadthPoint]

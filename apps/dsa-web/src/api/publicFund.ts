@@ -274,6 +274,81 @@ export type PublicFundNavResponse = {
   items: PublicFundNavItem[];
 };
 
+export type PublicFundNavDevItem = {
+  rank: number;
+  ts_code: string;
+  name?: string | null;
+  fund_type?: string | null;
+  management?: string | null;
+  nav_date?: string | null;
+  est_ret?: number | null; // 持仓估算收益 %
+  actual_ret?: number | null; // 实际当日收益 %
+  deviation?: number | null; // 偏移 = 实际 − 估算 %
+  coverage?: number | null; // 持仓行情覆盖率 %
+};
+
+export type PublicFundNavDevResponse = {
+  nav_date: string;
+  report_date: string; // 使用的持仓报告期
+  total: number;
+  page: number;
+  page_size: number;
+  sort_by: string;
+  sort_order: string;
+  keyword?: string | null;
+  fund_count: number; // 参与统计基金数
+  excluded_count: number; // 未参与（净值缺失/数据异常/覆盖率不足）
+  tight_pct?: number | null; // 贴合（|偏移|≤0.3%）占比 %
+  mild_pct?: number | null; // 轻度偏离（0.3%~1%）占比 %
+  large_pct?: number | null; // 明显偏离（>1%）占比 %
+  coverage_median?: number | null;
+  items: PublicFundNavDevItem[];
+};
+
+export async function fetchNavDeviation(
+  page = 1,
+  pageSize = 50,
+  sortBy?: string | null,
+  sortOrder: 'asc' | 'desc' = 'desc',
+  keyword?: string | null,
+): Promise<PublicFundNavDevResponse> {
+  const resp = await apiClient.get<PublicFundNavDevResponse>('/api/v1/public-fund/nav-deviation', {
+    params: {
+      page,
+      page_size: pageSize,
+      ...(sortBy ? { sort_by: sortBy, sort_order: sortOrder } : {}),
+      ...(keyword ? { keyword } : {}),
+    },
+    timeout: 120_000, // 冷缓存全量计算（1.8 万基金持仓 × 全市场行情）约 10-30s
+  });
+  return resp.data;
+}
+
+export type PublicFundNavDevScatterPoint = {
+  c: string; // 基金代码
+  n?: string | null; // 名称
+  t?: string | null; // 基金类型
+  e?: number | null; // 估算收益 %
+  a?: number | null; // 实际收益 %
+  d?: number | null; // 偏移 %
+  cov?: number | null; // 持仓覆盖率 %
+};
+
+export type PublicFundNavDevScatterResponse = {
+  nav_date: string;
+  report_date: string;
+  fund_count: number;
+  excluded_count: number;
+  points: PublicFundNavDevScatterPoint[];
+};
+
+export async function fetchNavDeviationScatter(): Promise<PublicFundNavDevScatterResponse> {
+  const resp = await apiClient.get<PublicFundNavDevScatterResponse>('/api/v1/public-fund/nav-deviation-scatter', {
+    timeout: 120_000, // 与 /nav-deviation 共用缓存，冷缓存首次约 10-30s
+  });
+  return resp.data;
+}
+
 export async function fetchNavOverview(
   page = 1,
   pageSize = 50,
@@ -462,6 +537,38 @@ export async function fetchIndexPeDj(codes: string[], withHistory = false): Prom
   const resp = await apiClient.get<IndexPeDjResponse>('/api/v1/market/index-pe-dj', {
     params: { codes: codes.join(','), ...(withHistory ? { with_history: true } : {}) },
     timeout: 30_000,
+  });
+  return resp.data;
+}
+
+export type KdjBreadthPoint = {
+  date: string;
+  over_pct: number | null; // 超买占比 %（K>75 且 D>75）= 风险值
+  under_pct: number | null; // 超卖占比 %（K<15 且 D<15）= 机会值
+  over_pctile_1y: number | null; // 超买占比近一年分位
+  under_pctile_1y: number | null; // 超卖占比近一年分位
+  over_n: number | null;
+  under_n: number | null;
+  stock_n: number | null;
+  sh_close: number | null;
+  sh_pct: number | null;
+  cyb_close: number | null; // 创业板指收盘
+};
+
+export type KdjBreadthResponse = {
+  latest_date: string;
+  stock_n: number;
+  market_state: string;
+  rating: string;
+  score: number;
+  note: string;
+  points: KdjBreadthPoint[];
+};
+
+/** 机会与风险分析（KDJ 超买/超卖占比；首查触发增量计算可能较慢） */
+export async function fetchKdjBreadth(): Promise<KdjBreadthResponse> {
+  const resp = await apiClient.get<KdjBreadthResponse>('/api/v1/market/kdj-breadth', {
+    timeout: 180_000,
   });
   return resp.data;
 }

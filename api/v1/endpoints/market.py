@@ -9,6 +9,7 @@ import threading
 from typing import Any, Optional
 
 from fastapi import APIRouter, HTTPException, Query
+from sqlalchemy import text
 
 from api.v1.schemas.common import ErrorResponse
 from api.v1.schemas.market import (
@@ -46,6 +47,10 @@ from api.v1.schemas.market import (
     AshareMvKlineResponse,
     MarginMktRatioPoint,
     MarginMktRatioResponse,
+    RiskBreadthPoint,
+    KdjBreadthPoint,
+    KdjBreadthResponse,
+    RiskBreadthResponse,
     IndexPeBasicItem,
     IndexPeBasicResponse,
     IndexPeSeriesItem,
@@ -1111,4 +1116,315 @@ def get_index_pe_dj(
         resp.history = history_items
     _DJ_PE_CACHE.clear()
     _DJ_PE_CACHE[cache_key] = (_time.time(), resp)
+    return resp
+
+
+# ---------- 市场风险宽度（风控=多头形态个股占比、贝塔与阿尔法=跑赢上证个股占比） ----------
+
+_RB_CACHE: dict = {}  # key: 最新个股交易日 → (时间戳, RiskBreadthResponse)
+_RB_CACHE_TTL = 600  # 秒
+_RB_BULL_NOTE = "风控=当日上涨个股占比（|涨跌幅|≤21%有效样本），复刻参考图口径；全史分位仅供对照"
+_RB_OUT_NOTE = "贝塔与阿尔法=当日跑赢上证指数的个股占比（|涨跌幅|>21%剔除）；越低越只有指数行情"
+_RB_WINDOW_DAYS = 130  # 增量计算时向前取的缓冲自然日（覆盖60个交易日均线窗口）
+
+
+def _ensure_breadth_table(session) -> None:
+    """宽度结果持久化表（scripts/backfill_market_breadth.py 全量回填，端点内只做增量）。"""
+    session.execute(text("""
+        CREATE TABLE IF NOT EXISTS market_breadth_daily(
+            date TEXT PRIMARY KEY, bull_pct REAL, out_pct REAL, stock_n INTEGER
+        )
+    """))
+
+
+def _compute_breadth_days(session, sh_ret: dict[str, float], win_start: str, end_date: str, only_dates: set[str]) -> int:
+    """窗口聚合 [win_start, end_date] 并仅写入 only_dates 内的日期，返回写入行数。"""
+    session.execute(text("CREATE TEMP TABLE IF NOT EXISTS shret(date TEXT PRIMARY KEY, ret FLOAT)"))
+    session.execute(text("DELETE FROM shret"))
+    for d, r in sh_ret.items():
+        if d >= win_start:
+            session.execute(text("INSERT INTO shret VALUES(:d,:r)"), {"d": d, "r": round(r, 6)})
+    session.commit()
+    rows = session.execute(text("""
+        WITH w AS (
+          SELECT code, date,
+            close * 1.0 / NULLIF(LAG(close) OVER (PARTITION BY code ORDER BY date), 0) - 1 AS stock_ret
+          FROM stock_daily
+          WHERE code NOT LIKE 'HK%' AND code NOT LIKE '%.HK' AND date >= :ws AND date <= :we
+        )
+        SELECT w.date,
+          SUM(CASE WHEN stock_ret IS NOT NULL AND abs(stock_ret) <= 0.21 AND stock_ret > 0 THEN 1 ELSE 0 END) * 100.0
+            / NULLIF(SUM(CASE WHEN stock_ret IS NOT NULL AND abs(stock_ret) <= 0.21 THEN 1 ELSE 0 END), 0) AS bull_pct,
+          SUM(CASE WHEN stock_ret IS NOT NULL AND abs(stock_ret) <= 0.21 AND stock_ret * 100 > sh.ret THEN 1 ELSE 0 END) * 100.0
+            / NULLIF(SUM(CASE WHEN stock_ret IS NOT NULL AND abs(stock_ret) <= 0.21 THEN 1 ELSE 0 END), 0) AS out_pct,
+          SUM(CASE WHEN stock_ret IS NOT NULL AND abs(stock_ret) <= 0.21 THEN 1 ELSE 0 END) AS stock_n
+        FROM w LEFT JOIN shret sh ON sh.date = w.date
+        GROUP BY w.date ORDER BY w.date
+    """), {"ws": win_start, "we": end_date}).fetchall()
+    ins = 0
+    for r in rows:
+        d = r.date.strftime("%Y-%m-%d") if hasattr(r.date, "strftime") else str(r.date)
+        if d not in only_dates:
+            continue
+        session.execute(text("INSERT OR REPLACE INTO market_breadth_daily VALUES(:d,:b,:o,:n)"),
+                        {"d": d,
+                         "b": round(float(r.bull_pct), 4) if r.bull_pct is not None else None,
+                         "o": round(float(r.out_pct), 4) if r.out_pct is not None else None,
+                         "n": int(r.stock_n or 0)})
+        ins += 1
+    session.commit()
+    return ins
+
+
+@router.get(
+    "/risk-breadth",
+    response_model=RiskBreadthResponse,
+    responses={500: {"model": ErrorResponse}},
+    summary="市场风险宽度（日频）：多头形态占比 + 跑赢上证占比 + 上证指数",
+)
+def get_risk_breadth() -> RiskBreadthResponse:
+    """全市场宽度两条线：风控（多头形态个股占比）与贝塔与阿尔法（跑赢上证个股占比）。
+
+    结果持久化在 market_breadth_daily（首次全量回填见 scripts/backfill_market_breadth.py），
+    端点只对缺失日期做增量窗口聚合（缓冲130自然日，秒级），随后读表返回。
+    """
+    import time as _time
+    from datetime import timedelta as _timedelta
+
+    from data_provider.tushare_fetcher import TushareFetcher
+    from src.storage import DatabaseManager
+
+    db = DatabaseManager()
+    with db.get_session() as session:
+        latest = session.execute(text("SELECT MAX(date) FROM stock_daily")).scalar()
+    if latest is None:
+        raise HTTPException(status_code=404, detail={"error": "not_found", "message": "stock_daily 无数据"})
+    latest_str = latest.strftime("%Y-%m-%d") if hasattr(latest, "strftime") else str(latest)
+
+    cached = _RB_CACHE.get(latest_str)
+    if cached is not None and _time.time() - cached[0] < _RB_CACHE_TTL:
+        return cached[1]
+
+    api = TushareFetcher.get_instance()._api
+    if api is None:
+        raise HTTPException(status_code=500, detail={"error": "internal_error", "message": "Tushare API 未初始化"})
+    idx = api.index_daily(ts_code="000001.SH", start_date="20190901", end_date="20261231",
+                          fields="trade_date,close")
+    sh_close = {str(r.trade_date): float(r.close) for r in idx.itertuples() if r.close is not None}
+    sh_dates = sorted(sh_close)
+    sh_ret = {d: (sh_close[d] / sh_close[pv] - 1) * 100 for pv, d in zip(sh_dates, sh_dates[1:])}
+
+    with db.get_session() as session:
+        _ensure_breadth_table(session)
+        have = {r.date for r in session.execute(text("SELECT date FROM market_breadth_daily")).fetchall()}
+        all_dates = [str(r.date) for r in session.execute(
+            text("SELECT DISTINCT date FROM stock_daily WHERE code NOT LIKE 'HK%' AND code NOT LIKE '%.HK' AND date >= '2019-10-01' ORDER BY date")).fetchall()]
+        # 以指数交易日历为准：假日脏数据日（孤立A股/纯港股记录）不参与统计
+        sh_days = {f"{k[:4]}-{k[4:6]}-{k[6:]}" for k in sh_close}
+        all_dates = [d for d in all_dates if d in sh_days]
+        missing = [d for d in all_dates if d not in have]
+        if missing and len(missing) <= 40:
+            # 日常增量：缓冲窗口内聚合，只写缺失日期
+            win_start = (date.fromisoformat(missing[0]) - _timedelta(days=_RB_WINDOW_DAYS)).isoformat()
+            _compute_breadth_days(session, sh_ret, win_start, latest_str, set(missing))
+        elif missing:
+            # 缺失过多（未回填/大段缺口）：只算近 1 年，其余提示跑回填脚本
+            cutoff = (date.fromisoformat(latest_str) - _timedelta(days=365)).isoformat()
+            recent = [d for d in missing if d >= cutoff]
+            if recent:
+                win_start = (date.fromisoformat(recent[0]) - _timedelta(days=_RB_WINDOW_DAYS)).isoformat()
+                _compute_breadth_days(session, sh_ret, win_start, latest_str, set(recent))
+
+        rows = session.execute(text("SELECT * FROM market_breadth_daily ORDER BY date")).fetchall()
+
+    # 风控值 = 当日 MA 多头排列占比在全历史分布中的分位数（0-100），与历史水平直接可比
+    import bisect as _bisect
+
+    bull_all = sorted(float(r.bull_pct) for r in rows if r.bull_pct is not None)
+
+    def _bull_pctile(v: float) -> float:
+        lo = _bisect.bisect_left(bull_all, v)
+        hi = _bisect.bisect_right(bull_all, v)
+        return round(((lo + hi) / 2) / len(bull_all) * 100, 2)
+
+    bull_mean = round(sum(bull_all) / len(bull_all), 2)
+
+    points: list[RiskBreadthPoint] = []
+    latest_stock_n = 0
+    for r in rows:
+        if r.date == latest_str:
+            latest_stock_n = int(r.stock_n or 0)
+        d = r.date
+        bull_v = round(float(r.bull_pct), 2) if r.bull_pct is not None else None
+        points.append(RiskBreadthPoint(
+            date=d,
+            bull_pct=bull_v,
+            bull_pctile=_bull_pctile(float(r.bull_pct)) if bull_v is not None else None,
+            out_pct=round(float(r.out_pct), 2) if r.out_pct is not None else None,
+            sh_close=sh_close.get(d.replace("-", "")),
+            sh_pct=sh_ret.get(d.replace("-", "")),
+        ))
+
+    resp = RiskBreadthResponse(
+        latest_date=latest_str,
+        stock_n=latest_stock_n,
+        bull_mean=bull_mean,
+        bull_note=_RB_BULL_NOTE,
+        out_note=_RB_OUT_NOTE,
+        points=points,
+    )
+    _RB_CACHE.clear()
+    _RB_CACHE[latest_str] = (_time.time(), resp)
+    return resp
+
+
+# ---------- 机会与风险分析（KDJ 全市场超买/超卖占比，复刻参考工具口径） ----------
+
+_KDJ_CACHE: dict = {}  # key: 最新表日期 → (时间戳, KdjBreadthResponse)
+_KDJ_CACHE_TTL = 1800  # 秒
+_KDJ_WINDOW_DAYS = 130  # 增量窗口缓冲（KDJ ewm 收敛预热）
+_KDJ_NOTE = "KDJ(9,3,3)；风险值=K>75且D>75超买占比，机会值=K<15且D<15超卖占比；分母为当日有效样本；3%-5%为常态波动区间"
+
+
+@router.get(
+    "/kdj-breadth",
+    response_model=KdjBreadthResponse,
+    responses={500: {"model": ErrorResponse}},
+    summary="机会与风险分析：KDJ 全市场超买/超卖占比 + 上证指数",
+)
+def get_kdj_breadth() -> KdjBreadthResponse:
+    """KDJ 全市场超买/超卖占比（结果持久化 market_kdj_daily，scripts/backfill_kdj_breadth.py 全量回填）。
+
+    端点只对缺失日期做增量计算（窗口含 ewm 收敛预热），随后读表返回。
+    附近一年分位、日环比、市场状态/评级/综合评分。
+    """
+    import bisect as _bisect
+    import time as _time
+    from datetime import timedelta as _timedelta
+
+    from data_provider.tushare_fetcher import TushareFetcher
+    from src.market_kdj import compute_kdj_breadth, write_kdj_rows
+    from src.storage import DatabaseManager
+
+    db = DatabaseManager()
+    with db.get_session() as session:
+        conn = session.connection()
+        conn.execute(text("""
+            CREATE TABLE IF NOT EXISTS market_kdj_daily(
+                date TEXT PRIMARY KEY, over_pct REAL, under_pct REAL,
+                over_n INTEGER, under_n INTEGER, stock_n INTEGER
+            )
+        """))
+        rows = conn.execute(text("SELECT * FROM market_kdj_daily ORDER BY date")).fetchall()
+        session.commit()
+    if not rows:
+        raise HTTPException(status_code=404, detail={"error": "not_found",
+            "message": "market_kdj_daily 无数据，请先运行 scripts/backfill_kdj_breadth.py"})
+
+    latest_str = rows[-1].date
+    cached = _KDJ_CACHE.get(latest_str)
+    if cached is not None and _time.time() - cached[0] < _KDJ_CACHE_TTL:
+        return cached[1]
+
+    # 上证日行情（叠画 + 涨跌）
+    api = TushareFetcher.get_instance()._api
+    if api is None:
+        raise HTTPException(status_code=500, detail={"error": "internal_error", "message": "Tushare API 未初始化"})
+    idx = api.index_daily(ts_code="000001.SH", start_date="20190901", end_date="20261231",
+                          fields="trade_date,close")
+    sh_close = {str(r.trade_date): float(r.close) for r in idx.itertuples() if r.close is not None}
+    sh_dates = sorted(sh_close)
+    sh_ret = {d: (sh_close[d] / sh_close[pv] - 1) * 100 for pv, d in zip(sh_dates, sh_dates[1:])}
+    sh_days = {f"{k[:4]}-{k[4:6]}-{k[6:]}" for k in sh_close}
+
+    # 创业板指日行情（叠画）
+    cyb = api.index_daily(ts_code="399006.SZ", start_date="20190901", end_date="20261231",
+                          fields="trade_date,close")
+    cyb_close = {str(r.trade_date): float(r.close) for r in cyb.itertuples() if r.close is not None}
+
+    # 增量补算缺失日期（指数日历内、2023 起与已回填范围一致）
+    have = {r.date for r in rows}
+    all_dates = set()
+    with db.get_session() as session:
+        conn = session.connection()
+        all_dates = {str(r.date) for r in conn.execute(text(
+            "SELECT DISTINCT date FROM stock_daily WHERE code NOT LIKE 'HK%' AND code NOT LIKE '%.HK' "
+            "AND date >= '2023-01-01'")).fetchall()}
+    missing = sorted(d for d in all_dates if d in sh_days and d not in have)
+    if missing:
+        with db.get_session() as session:
+            conn = session.connection()
+            win_start = (date.fromisoformat(missing[0]) - _timedelta(days=_KDJ_WINDOW_DAYS)).isoformat()
+            agg = compute_kdj_breadth(conn, win_start, missing[-1])
+            write_kdj_rows(conn, agg, only_dates=set(missing))
+            session.commit()
+        with db.get_session() as session:
+            conn = session.connection()
+            rows = conn.execute(text("SELECT * FROM market_kdj_daily ORDER BY date")).fetchall()
+            session.commit()
+
+    # 近一年（250 交易日）滚动分位
+    over_seq = [r.over_pct for r in rows if r.over_pct is not None]
+    under_seq = [r.under_pct for r in rows if r.under_pct is not None]
+    date_list = [r.date for r in rows]
+
+    def _pctile_1y(seq_by_date: dict, d: str) -> float | None:
+        v = seq_by_date.get(d)
+        if v is None:
+            return None
+        i = date_list.index(d)
+        win = [seq_by_date.get(x) for x in date_list[max(0, i - 249):i + 1]]
+        win = sorted(x for x in win if x is not None)
+        if len(win) < 30:
+            return None
+        lo = _bisect.bisect_left(win, v)
+        hi = _bisect.bisect_right(win, v)
+        return round(((lo + hi) / 2) / len(win) * 100, 1)
+
+    over_by = {r.date: r.over_pct for r in rows}
+    under_by = {r.date: r.under_pct for r in rows}
+
+    points: list[KdjBreadthPoint] = []
+    for r in rows:
+        d = r.date
+        points.append(KdjBreadthPoint(
+            date=d,
+            over_pct=round(float(r.over_pct), 2) if r.over_pct is not None else None,
+            under_pct=round(float(r.under_pct), 2) if r.under_pct is not None else None,
+            over_pctile_1y=_pctile_1y(over_by, d),
+            under_pctile_1y=_pctile_1y(under_by, d),
+            over_n=int(r.over_n or 0),
+            under_n=int(r.under_n or 0),
+            stock_n=int(r.stock_n or 0),
+            sh_close=sh_close.get(d.replace("-", "")),
+            sh_pct=sh_ret.get(d.replace("-", "")),
+            cyb_close=cyb_close.get(d.replace("-", "")),
+        ))
+
+    last = points[-1]
+    prev = points[-2] if len(points) > 1 else None
+    score = round(50 + ((last.under_pctile_1y or 50) - (last.over_pctile_1y or 50)) / 2)
+    score = max(0, min(100, score))
+    op = last.over_pctile_1y or 50
+    market_state = "偏热" if op >= 80 else "偏冷" if op <= 20 else "中性"
+    if score >= 70:
+        rating = "积极参与"
+    elif score >= 50:
+        rating = "逢低布局"
+    elif score >= 30:
+        rating = "观望"
+    else:
+        rating = "谨慎防御"
+
+    resp = KdjBreadthResponse(
+        latest_date=latest_str,
+        stock_n=int(last.stock_n or 0),
+        market_state=market_state,
+        rating=rating,
+        score=score,
+        note=_KDJ_NOTE,
+        points=points,
+    )
+    _KDJ_CACHE.clear()
+    _KDJ_CACHE[latest_str] = (_time.time(), resp)
     return resp
