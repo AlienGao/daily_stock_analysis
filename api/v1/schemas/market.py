@@ -773,9 +773,15 @@ class StockKdjRecommendItem(BaseModel):
     opp_pct: float  # 当日机会值
     risk_chg: float  # 风险值环比（当日 - 上一交易日）
     opp_chg: float  # 机会值环比
+    # 回看效果（推荐日 = anchor；今日推荐时均为 None）
+    close_rec: Optional[float] = None  # 推荐日收盘
+    pct_1d: Optional[float] = None  # 推荐次日涨跌幅 %
+    pct_5d: Optional[float] = None  # 推荐后第 5 个交易日涨跌幅 %
+    pct_since: Optional[float] = None  # 推荐日 → 最新交易日累计涨跌幅 %
 
 
 class StockKdjRecommendResponse(BaseModel):
-    latest_date: str
+    anchor_date: str  # 推荐基准日（回看时可能与 latest 不同）
+    latest_date: str  # 最新交易日（效果统计截至日）
     total: int  # 满足条件的推荐个股数
     items: List[StockKdjRecommendItem]

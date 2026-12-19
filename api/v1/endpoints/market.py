@@ -2068,35 +2068,47 @@ _STOCK_KDJ_RECOMMEND_CACHE: dict = {}  # key: latest → (时间戳, StockKdjRec
     "/stock-kdj-recommend",
     response_model=StockKdjRecommendResponse,
     responses={500: {"model": ErrorResponse}},
-    summary="当日个股推荐：评级积极参与 + 风险值环比上升 + 机会值环比下降",
+    summary="当日个股推荐：评级积极参与 + 风险值环比上升 + 机会值环比下降；支持历史日期回看效果",
 )
-def get_stock_kdj_recommend(limit: int = Query(50, ge=1, le=200)) -> StockKdjRecommendResponse:
+def get_stock_kdj_recommend(
+    date: str | None = Query(None, description="回看基准日 YYYY-MM-DD（默认=最新交易日）"),
+    limit: int = Query(50, ge=1, le=200),
+) -> StockKdjRecommendResponse:
     """行业仓位「个股推荐」：多信号评分 ≥70（积极参与），且风险值较上一交易日上升、
     机会值较上一交易日下降（超卖修复 + 右侧资金进场特征）。按评分降序，缓存 30 分钟。
+
+    传 date 时以该日为基准回看历史推荐，并对每只个股计算推荐日后的效果
+    （次日 / 第 5 交易日 / 至今累计涨跌幅，相对推荐日收盘）。
     """
     import time as _time
 
     import pandas as _pd
+
+    from datetime import date as _dt_date
+    from datetime import timedelta as _timedelta
 
     from src.stock_kdj import rating_of
     from src.storage import DatabaseManager
 
     db = DatabaseManager()
     latest_str = _stock_kdj_incremental(db)
+    anchor = date or latest_str
+    try:
+        _dt_date.fromisoformat(anchor)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail={"error": "bad_request", "message": f"日期格式应为 YYYY-MM-DD: {anchor}"}) from exc
 
-    cached = _STOCK_KDJ_RECOMMEND_CACHE.get(latest_str)
+    cached = _STOCK_KDJ_RECOMMEND_CACHE.get(anchor)
     if cached is not None and _time.time() - cached[0] < _STOCK_KDJ_CACHE_TTL:
         return cached[1]
 
-    from datetime import timedelta as _timedelta
-
-    cutoff = (date.fromisoformat(latest_str) - _timedelta(days=430)).isoformat()
+    cutoff = (_dt_date.fromisoformat(anchor) - _timedelta(days=430)).isoformat()
 
     with db.get_session() as session:
         conn = session.connection()
         df = _pd.read_sql(
             text("""
-                SELECT code, date, k, bias20, dist_high60, dist_low60, up_streak, down_streak
+                SELECT code, date, close, k, bias20, dist_high60, dist_low60, up_streak, down_streak
                 FROM stock_kdj_daily WHERE date >= :ws ORDER BY code, date
             """),
             conn,
@@ -2114,8 +2126,16 @@ def get_stock_kdj_recommend(limit: int = Query(50, ge=1, le=200)) -> StockKdjRec
     for r in ind_df.itertuples(index=False):
         ind_map.setdefault(str(r.stock_code), str(r.industry_name))
 
-    df = df.sort_values(["code", "date"])
-    tail = df.groupby("code", sort=False).tail(_STOCK_KDJ_PCT_WINDOW)
+    df["date"] = df["date"].astype(str).str.slice(0, 10)
+    # 基准日必须落在数据范围内：非交易日/未来日期回退到 <= anchor 的最近交易日
+    all_dates = sorted(df["date"].unique())
+    if all_dates[0] > anchor:
+        raise HTTPException(status_code=400, detail={"error": "bad_request", "message": f"回看日期过早（数据最早 {all_dates[0]}）"})
+    anchor_eff = anchor if anchor in set(all_dates) else max(d for d in all_dates if d <= anchor)
+
+    # 推荐筛选基于基准日（截止 anchor_eff），后续效果统计用同一 df 的 anchor_eff 之后数据
+    df_hist = df[df["date"] <= anchor_eff].sort_values(["code", "date"])
+    tail = df_hist.groupby("code", sort=False).tail(_STOCK_KDJ_PCT_WINDOW)
     for col in ("k", "bias20", "dist_high60", "up_streak", "dist_low60", "down_streak"):
         tail[f"_p_{col}"] = tail.groupby("code", sort=False)[col].rank(pct=True) * 100
 
@@ -2133,7 +2153,7 @@ def get_stock_kdj_recommend(limit: int = Query(50, ge=1, le=200)) -> StockKdjRec
             return None
         return round(sum(vals_r) / len(vals_r), 1), round(sum(vals_o) / len(vals_o), 1)
 
-    # 每股最后两行分位 → 昨日/当日 (risk, opp) 序列
+    # 每股最后两行分位 → 上一交易日/基准日 (risk, opp) 序列
     last2 = tail.groupby("code", sort=False).tail(2)
     seq_map: dict[str, list[tuple[float, float]]] = {}
     for code, grp in last2.groupby("code", sort=False):
@@ -2147,6 +2167,12 @@ def get_stock_kdj_recommend(limit: int = Query(50, ge=1, le=200)) -> StockKdjRec
 
     from api.v1.endpoints.public_fund import _resolve_stock_name
 
+    # 效果统计：基准日及之后的收盘序列（df 覆盖全窗口，含基准日之后的交易日）
+    fwd: dict[str, list[tuple[str, float]]] = {}
+    if anchor_eff != latest_str:
+        fdf = df[df["date"] >= anchor_eff]
+        for code, grp in fdf.groupby("code", sort=False):
+            fwd[str(code)] = [(str(r.date), float(r.close)) for r in grp.itertuples(index=False)]
     items: list[StockKdjRecommendItem] = []
     for code, seq in seq_map.items():
         if len(seq) < 2:
@@ -2160,6 +2186,15 @@ def get_stock_kdj_recommend(limit: int = Query(50, ge=1, le=200)) -> StockKdjRec
         name = _resolve_stock_name(code)
         if name and 'ST' in name.upper():
             continue
+
+        close_rec = pct_1d = pct_5d = pct_since = None
+        fw = fwd.get(code)
+        if fw and fw[0][0] == anchor_eff and len(fw) >= 2:
+            close_rec = fw[0][1]
+            pct_1d = round((fw[1][1] / close_rec - 1) * 100, 2)
+            pct_5d = round((fw[min(5, len(fw) - 1)][1] / close_rec - 1) * 100, 2)
+            pct_since = round((fw[-1][1] / close_rec - 1) * 100, 2)
+
         items.append(StockKdjRecommendItem(
             code=code,
             name=name,
@@ -2170,11 +2205,16 @@ def get_stock_kdj_recommend(limit: int = Query(50, ge=1, le=200)) -> StockKdjRec
             opp_pct=opp_t,
             risk_chg=round(risk_t - risk_p, 1),
             opp_chg=round(opp_t - opp_p, 1),
+            close_rec=close_rec,
+            pct_1d=pct_1d,
+            pct_5d=pct_5d,
+            pct_since=pct_since,
         ))
     items.sort(key=lambda x: x.score, reverse=True)
     items = items[:limit]
 
-    resp = StockKdjRecommendResponse(latest_date=latest_str, total=len(items), items=items)
-    _STOCK_KDJ_RECOMMEND_CACHE.clear()
-    _STOCK_KDJ_RECOMMEND_CACHE[latest_str] = (_time.time(), resp)
+    resp = StockKdjRecommendResponse(anchor_date=anchor_eff, latest_date=latest_str, total=len(items), items=items)
+    if len(_STOCK_KDJ_RECOMMEND_CACHE) > 30:
+        _STOCK_KDJ_RECOMMEND_CACHE.clear()
+    _STOCK_KDJ_RECOMMEND_CACHE[anchor] = (_time.time(), resp)
     return resp

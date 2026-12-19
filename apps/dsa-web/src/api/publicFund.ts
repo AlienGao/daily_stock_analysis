@@ -679,7 +679,7 @@ export async function fetchStockKdjScoresLatest(): Promise<StockKdjLatestRespons
   return resp.data;
 }
 
-// ── 当日个股推荐（行业仓位顶部）：评分≥70 且风险值环比↑、机会值环比↓ ──
+// ── 当日个股推荐（行业仓位顶部）：评分≥70 且风险值环比↑、机会值环比↓；支持历史日期回看效果 ──
 export type StockKdjRecommendItem = {
   code: string; // 6 位裸代码
   name: string | null;
@@ -690,16 +690,23 @@ export type StockKdjRecommendItem = {
   opp_pct: number;
   risk_chg: number;
   opp_chg: number;
+  // 回看效果（推荐日 = anchor_date；今日推荐时均为 null）
+  close_rec: number | null;
+  pct_1d: number | null;
+  pct_5d: number | null;
+  pct_since: number | null;
 };
 
 export type StockKdjRecommendResponse = {
-  latest_date: string;
+  anchor_date: string; // 推荐基准日
+  latest_date: string; // 最新交易日（效果统计截至）
   total: number;
   items: StockKdjRecommendItem[];
 };
 
-export async function fetchStockKdjRecommend(): Promise<StockKdjRecommendResponse> {
+export async function fetchStockKdjRecommend(date?: string): Promise<StockKdjRecommendResponse> {
   const resp = await apiClient.get<StockKdjRecommendResponse>('/api/v1/market/stock-kdj-recommend', {
+    params: date ? { date } : undefined,
     timeout: 120_000,
   });
   return resp.data;

@@ -1,6 +1,7 @@
 import type React from 'react';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { Input, Segmented, Select, Slider, Table } from 'antd';
+import { DatePicker, Input, Segmented, Select, Slider, Table } from 'antd';
+import dayjs from 'dayjs';
 import type { ColumnsType } from 'antd/es/table';
 import { pinyin } from 'pinyin-pro';
 import { Brush, Legend, Line, LineChart, ReferenceDot, ReferenceLine, ResponsiveContainer, Tooltip, XAxis, YAxis } from 'recharts';
@@ -5010,9 +5011,25 @@ const PublicFundPage: React.FC = () => {
   const industryKdjAllFetchedRef = useRef(false);
   const [stockKdjLatest, setStockKdjLatest] = useState<StockKdjLatestResponse | null>(null);
   const stockKdjLatestFetchedRef = useRef(false);
-  // 行业仓位「今日个股推荐」（评分≥70 且风险值环比↑、机会值环比↓）
+  // 行业仓位「今日个股推荐」（评分≥70 且风险值环比↑、机会值环比↓；支持历史日期回看效果）
   const [stockKdjRecommend, setStockKdjRecommend] = useState<StockKdjRecommendResponse | null>(null);
   const stockKdjRecommendFetchedRef = useRef(false);
+  const [recDate, setRecDate] = useState<string | null>(null); // null=今日推荐；否则为回看基准日
+  const [recLoading, setRecLoading] = useState(false);
+
+  // 拉取推荐（date=null → 今日；否则回看该日并计算效果）
+  const loadRecommend = useCallback(async (d?: string | null) => {
+    setRecLoading(true);
+    try {
+      const resp = await fetchStockKdjRecommend(d ?? undefined);
+      setStockKdjRecommend(resp);
+      setRecDate(d ?? null);
+    } catch {
+      // 保持现有数据
+    } finally {
+      setRecLoading(false);
+    }
+  }, []);
   // 推荐个股定位：受控行业展开 + 高亮个股行
   const [expandedIndustries, setExpandedIndustries] = useState<readonly React.Key[]>([]);
   const [highlightSymbol, setHighlightSymbol] = useState<string | null>(null);
@@ -5171,12 +5188,8 @@ const PublicFundPage: React.FC = () => {
       });
     // 当日个股推荐（评分≥70 且风险值环比↑、机会值环比↓）
     stockKdjRecommendFetchedRef.current = true;
-    fetchStockKdjRecommend()
-      .then(setStockKdjRecommend)
-      .catch(() => {
-        stockKdjRecommendFetchedRef.current = false;
-      });
-  }, [view]);
+    void loadRecommend(null);
+  }, [view, loadRecommend]);
 
   // 点击推荐个股：展开所属行业并滚动高亮到内部个股行
   const locateRecommendStock = useCallback((item: StockKdjRecommendItem) => {
@@ -5626,20 +5639,59 @@ const PublicFundPage: React.FC = () => {
             />
           ) : (
             <>
-              {/* 今日个股推荐：评分≥70 且风险值环比↑、机会值环比↓；点击定位所属行业 */}
-              {stockKdjRecommend && (
+              {/* 个股推荐：评分≥70 且风险值环比↑、机会值环比↓；支持历史日期回看效果 */}
+              {stockKdjRecommend && (() => {
+                const isReview = recDate != null; // 用户选择了回看日期
+                const avgSince = stockKdjRecommend.items.length > 0
+                  && stockKdjRecommend.items.every((x) => x.pct_since != null)
+                  ? stockKdjRecommend.items.reduce((s, x) => s + (x.pct_since ?? 0), 0) / stockKdjRecommend.items.length
+                  : null;
+                return (
                 <div className="rounded-md border border-white/10 bg-black/20 p-2.5">
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <div className="text-sm font-medium text-foreground">
-                      今日个股推荐
+                      {isReview ? `个股推荐回看 · ${stockKdjRecommend.anchor_date}` : '今日个股推荐'}
                       <span className="ml-2 text-[11px] font-normal text-tertiary-text">
-                        评级积极参与（评分≥70）· 风险值较上一交易日上升 · 机会值较上一交易日下降 · {stockKdjRecommend.latest_date}
+                        评级积极参与（评分≥70）· 风险值较上一交易日上升 · 机会值较上一交易日下降
+                        {isReview && avgSince != null && (
+                          <> · 推荐日 → <span className="font-mono">{stockKdjRecommend.latest_date}</span> 平均{' '}
+                            <span className="font-mono font-semibold" style={{ color: avgSince >= 0 ? '#ef4444' : '#22c55e' }}>
+                              {avgSince >= 0 ? '+' : ''}{avgSince.toFixed(2)}%
+                            </span>
+                          </>
+                        )}
+                        {!isReview && <> · {stockKdjRecommend.anchor_date}</>}
                       </span>
                     </div>
-                    {locateHint && <div className="text-[11px]" style={{ color: '#f97316' }}>{locateHint}</div>}
+                    <div className="flex items-center gap-2">
+                      {locateHint && <div className="text-[11px]" style={{ color: '#f97316' }}>{locateHint}</div>}
+                      {isReview && (
+                        <button
+                          type="button"
+                          onClick={() => void loadRecommend(null)}
+                          className="rounded-md border border-white/10 px-2 py-0.5 text-[11px] text-secondary-text hover:text-foreground"
+                        >
+                          回到今日
+                        </button>
+                      )}
+                      <DatePicker
+                        size="small"
+                        allowClear={false}
+                        value={dayjs(stockKdjRecommend.anchor_date)}
+                        onChange={(d) => {
+                          if (d) void loadRecommend(d.format('YYYY-MM-DD'));
+                        }}
+                        disabledDate={(d) => d.isAfter(dayjs(), 'day') || d.day() === 0 || d.day() === 6}
+                        placeholder="回看日期"
+                        className="w-[120px]"
+                      />
+                    </div>
                   </div>
+                  {recLoading && <div className="mt-1.5 text-[11px] text-tertiary-text">计算中…</div>}
                   {stockKdjRecommend.items.length === 0 ? (
-                    <div className="mt-1.5 text-xs text-tertiary-text">今日无满足条件的个股（市场暂无「超卖修复 + 右侧进场」信号）</div>
+                    <div className="mt-1.5 text-xs text-tertiary-text">
+                      {isReview ? '该日无满足条件的个股' : '今日无满足条件的个股（市场暂无「超卖修复 + 右侧进场」信号）'}
+                    </div>
                   ) : (
                     <div className="mt-2 grid grid-cols-1 gap-2 md:grid-cols-2 xl:grid-cols-5">
                       {Object.entries(
@@ -5668,23 +5720,41 @@ const PublicFundPage: React.FC = () => {
                                 .sort((a, b) => b.score - a.score)
                                 .map((it) => {
                                   const c = it.score >= 70 ? '#22c55e' : it.score >= 50 ? '#eab308' : it.score >= 30 ? '#f97316' : '#ef4444';
+                                  const eff = isReview && it.pct_since != null;
                                   return (
                                     <button
                                       key={it.code}
                                       type="button"
                                       onClick={() => locateRecommendStock(it)}
                                       className="flex w-full items-center justify-between rounded px-1.5 py-0.5 text-xs transition-colors hover:bg-white/10"
-                                      title={`${it.name ?? it.code}（${it.code}）· 评分 ${it.score} ${it.rating} · 风险值 ${it.risk_pct}（↑${it.risk_chg}）· 机会值 ${it.opp_pct}（↓${it.opp_chg}）`}
+                                      title={
+                                        `${it.name ?? it.code}（${it.code}）· 评分 ${it.score} ${it.rating} · 风险值 ${it.risk_pct}（↑${it.risk_chg}）· 机会值 ${it.opp_pct}（↓${it.opp_chg}）`
+                                        + (eff
+                                          ? `\n推荐日收盘 ${it.close_rec} · 次日 ${it.pct_1d}% · 5日 ${it.pct_5d}% · 至今 ${it.pct_since}%`
+                                          : '')
+                                      }
                                     >
                                       <span className="flex items-center gap-1.5">
                                         <span className="whitespace-nowrap font-medium text-foreground">{it.name ?? it.code}</span>
                                         <span className="text-[10px] text-tertiary-text">{it.code}</span>
                                       </span>
-                                      <span className="flex shrink-0 items-center gap-1.5 whitespace-nowrap text-[10px] text-tertiary-text">
-                                        <span style={{ color: '#ef4444' }}>↑{it.risk_chg}</span>
-                                        <span style={{ color: '#22c55e' }}>↓{it.opp_chg}</span>
-                                        <span className="font-mono text-[11px] font-semibold" style={{ color: c }}>{it.score}</span>
-                                      </span>
+                                      {eff ? (
+                                        <span className="flex shrink-0 items-center gap-1.5 whitespace-nowrap text-[10px] text-tertiary-text">
+                                          <span>5日</span>
+                                          <span className="font-mono" style={{ color: (it.pct_5d ?? 0) >= 0 ? '#ef4444' : '#22c55e' }}>
+                                            {it.pct_5d != null ? `${it.pct_5d >= 0 ? '+' : ''}${it.pct_5d.toFixed(1)}%` : '--'}
+                                          </span>
+                                          <span className="font-mono text-[11px] font-semibold" style={{ color: (it.pct_since ?? 0) >= 0 ? '#ef4444' : '#22c55e' }}>
+                                            {it.pct_since != null ? `${it.pct_since >= 0 ? '+' : ''}${it.pct_since.toFixed(1)}%` : '--'}
+                                          </span>
+                                        </span>
+                                      ) : (
+                                        <span className="flex shrink-0 items-center gap-1.5 whitespace-nowrap text-[10px] text-tertiary-text">
+                                          <span style={{ color: '#ef4444' }}>↑{it.risk_chg}</span>
+                                          <span style={{ color: '#22c55e' }}>↓{it.opp_chg}</span>
+                                          <span className="font-mono text-[11px] font-semibold" style={{ color: c }}>{it.score}</span>
+                                        </span>
+                                      )}
                                     </button>
                                   );
                                 })}
@@ -5694,7 +5764,8 @@ const PublicFundPage: React.FC = () => {
                     </div>
                   )}
                 </div>
-              )}
+                );
+              })()}
               <div className="text-xs text-secondary-text">
                 公募持仓总市值 {fmtYi(industryData.total_mkv)} 亿元 ·{' '}
                 {keyword ? (
