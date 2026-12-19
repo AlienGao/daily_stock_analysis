@@ -44,6 +44,8 @@ from api.v1.schemas.market import (
     VixCurveResponse,
     MvKlinePoint,
     AshareMvKlineResponse,
+    MarginMktRatioPoint,
+    MarginMktRatioResponse,
     IndexPeBasicItem,
     IndexPeBasicResponse,
     IndexPeSeriesItem,
@@ -823,6 +825,86 @@ def get_ashare_mv_kline(
     resp = AshareMvKlineResponse(start_date=start_date, end_date=end_date, total=len(points), points=points)
     _MV_CACHE.clear()
     _MV_CACHE[cache_key] = (_time.time(), resp)
+    return resp
+
+
+# ---------- 全市场平均维持担保比例（tushare margin_mkt_d，数据源中证数据 csdata.cn） ----------
+
+_MMR_CACHE: dict = {}
+_MMR_CACHE_TTL = 3600  # 秒（数据每日更新一次，缓存 1 小时足够）
+
+
+@router.get(
+    "/margin-mkt-ratio",
+    response_model=MarginMktRatioResponse,
+    responses={500: {"model": ErrorResponse}},
+    summary="全市场融资融券平均维持担保比例全历史（日频，2012-09 起）",
+)
+def get_margin_mkt_ratio() -> MarginMktRatioResponse:
+    """全市场平均维持担保比例全历史序列（升序）。
+
+    数据源：中证数据（证监会直管机构，csdata.cn）每日披露的融资融券市场统计，
+    经 tushare margin_mkt_d 接口读取。担保比例 = 担保物总价值 / 融资融券债务，
+    130% 为平仓警戒线；2012-09-27 起有数据。
+    同步返回融资余额、两融余额、担保物总价值（亿元）供 tooltip 展示。
+    """
+    import time as _time
+
+    from data_provider.tushare_fetcher import TushareFetcher
+
+    cached = _MMR_CACHE.get("all")
+    if cached is not None and _time.time() - cached[0] < _MMR_CACHE_TTL:
+        return cached[1]
+
+    api = TushareFetcher.get_instance()._api
+    if api is None:
+        raise HTTPException(status_code=500, detail={"error": "internal_error", "message": "Tushare API 未初始化"})
+
+    # 全量分页拉取（接口单次上限约 4000 行，留余量按 3000 分页）
+    frames = []
+    offset = 0
+    try:
+        while True:
+            df = api.margin_mkt_d(
+                offset=offset,
+                fields="trade_date,fin_balance,total_balance,maintenance_ratio,collateral_total",
+            )
+            if df is None or df.empty:
+                break
+            frames.append(df)
+            if len(df) < 3000:
+                break
+            offset += 3000
+    except Exception as exc:
+        logger.error("margin-mkt-ratio fetch failed: %s", exc)
+        raise HTTPException(status_code=500, detail={"error": "internal_error", "message": str(exc)}) from exc
+
+    import pandas as _pd
+
+    full = _pd.concat(frames).drop_duplicates("trade_date").sort_values("trade_date") if frames else _pd.DataFrame()
+    points: list[MarginMktRatioPoint] = []
+    for r in full.itertuples():
+        ratio = getattr(r, "maintenance_ratio", None)
+        if ratio is None or ratio != ratio:
+            continue
+
+        def _opt(v) -> Optional[float]:
+            return round(float(v), 2) if v is not None and v == v else None
+
+        raw = str(r.trade_date)
+        points.append(
+            MarginMktRatioPoint(
+                date=f"{raw[:4]}-{raw[4:6]}-{raw[6:]}",
+                ratio=round(float(ratio), 2),
+                fin_balance=_opt(getattr(r, "fin_balance", None)),
+                total_balance=_opt(getattr(r, "total_balance", None)),
+                collateral_total=_opt(getattr(r, "collateral_total", None)),
+            )
+        )
+
+    resp = MarginMktRatioResponse(total=len(points), points=points)
+    _MMR_CACHE.clear()
+    _MMR_CACHE["all"] = (_time.time(), resp)
     return resp
 
 

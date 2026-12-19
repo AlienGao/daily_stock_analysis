@@ -598,6 +598,19 @@ class AshareMvKlineResponse(BaseModel):
     points: List[MvKlinePoint] = Field(default_factory=list)
 
 
+class MarginMktRatioPoint(BaseModel):
+    date: str  # YYYY-MM-DD
+    ratio: float  # 平均维持担保比例 %（如 273.24 = 273.24%）
+    fin_balance: Optional[float] = None  # 融资余额（亿元）
+    total_balance: Optional[float] = None  # 两融余额（亿元）
+    collateral_total: Optional[float] = None  # 担保物总价值（亿元）
+
+
+class MarginMktRatioResponse(BaseModel):
+    total: int
+    points: List[MarginMktRatioPoint] = Field(default_factory=list)
+
+
 class IndexPeBasicItem(BaseModel):
     ts_code: str
     name: str

@@ -7,7 +7,7 @@ import { Brush, Legend, Line, LineChart, ReferenceDot, ReferenceLine, Responsive
 import { Landmark, Loader2, RefreshCw, Search } from 'lucide-react';
 import { AppPage, Button, Card, EmptyState } from '../components/common';
 import { CandlestickMiniChart } from '../components/charts/CandlestickMiniChart';
-import type { DrawLine } from '../components/charts/CandlestickMiniChart';
+import type { DrawLine, MiniExtraLine } from '../components/charts/CandlestickMiniChart';
 import {
   fetchAshareMvKline,
   fetchEtfMargin,
@@ -20,6 +20,7 @@ import {
   fetchIndexPeBasic,
   fetchIndexPeDj,
   fetchIndexClose,
+  fetchMarginMktRatio,
   fetchNavOverview,
   fetchPortfolioIndustry,
   fetchPortfolioTop,
@@ -40,6 +41,7 @@ import {
   type PublicFundPortfolioTopItem,
   type PublicFundPortfolioTopResponse,
   type PublicFundStyleRatioResponse,
+  type MarginMktRatioPoint,
   type IndexPeBasicItem,
   type IndexPeDjItem,
 } from '../api/publicFund';
@@ -540,7 +542,7 @@ const navColumns: ColumnsType<PublicFundNavItem> = [
   },
 ];
 
-type ViewKey = 'style' | 'funds' | 'stocks' | 'industry' | 'margin' | 'etf';
+type ViewKey = 'mratio' | 'style' | 'funds' | 'stocks' | 'industry' | 'margin' | 'etf';
 
 // ── 基金展开：最近 4 个报告期重仓股变化 ──────────────────────
 
@@ -4026,6 +4028,456 @@ const AshareMvBoard: React.FC = () => {
   );
 };
 
+// 全市场平均维持担保比例面板（担保比例 tab）：担保物总价值 / 两融债务，中证数据每日披露。
+// 高=杠杆缓冲垫厚（可加杠杆），低=杠杆风险逼近 130% 平仓警戒线；2012-09-27 起有数据。
+// 叠加：线性回归趋势线 + ±2σ 上/下轨通道（左轴）、上证指数收盘（右轴）
+const SH_CLOSE_CACHE: Record<string, number> = {}; // YYYY-MM-DD → 上证收盘
+let shCloseReady: Promise<void> | null = null;
+
+const loadShClose = (): Promise<void> => {
+  if (!shCloseReady) {
+    shCloseReady = fetchIndexClose('000001.SH', '20120901')
+      .then((resp) => {
+        for (let i = 0; i < resp.dates.length; i++) SH_CLOSE_CACHE[resp.dates[i]] = resp.closes[i];
+      })
+      .catch(() => {
+        shCloseReady = null; // 允许重试
+      });
+  }
+  return shCloseReady;
+};
+
+const MarginRatioPanel: React.FC = () => {
+  const [points, setPoints] = useState<MarginMktRatioPoint[] | null>(null);
+  const [error, setError] = useState(false);
+  const [shVersion, setShVersion] = useState(0); // 上证指数缓存就绪信号
+
+  useEffect(() => {
+    let alive = true;
+    fetchMarginMktRatio()
+      .then((resp) => {
+        if (alive) setPoints(resp.points);
+      })
+      .catch(() => {
+        if (alive) setError(true);
+      });
+    loadShClose().then(() => {
+      if (alive) setShVersion((v) => v + 1);
+    });
+    return () => {
+      alive = false;
+    };
+  }, []);
+
+  // 线性回归趋势线 + ±2σ 通道（全史 OLS）+ 上证指数按日对齐（右轴）
+  const channel = useMemo(() => {
+    if (!points?.length) return null;
+    const n = points.length;
+    const ys = points.map((p) => p.ratio);
+    const meanI = (n - 1) / 2;
+    const meanY = ys.reduce((s, v) => s + v, 0) / n;
+    let num = 0;
+    let den = 0;
+    for (let i = 0; i < n; i++) {
+      num += (i - meanI) * (ys[i] - meanY);
+      den += (i - meanI) ** 2;
+    }
+    const b = den ? num / den : 0;
+    const a = meanY - b * meanI;
+    const trend = ys.map((_, i) => a + b * i);
+    const resids = ys.map((v, i) => v - trend[i]).sort((x, y) => x - y);
+    // 上轨 = 趋势线 + 残差 97% 分位；下轨 = 趋势线 + 残差 1% 分位
+    const upperOffset = resids[Math.floor((n - 1) * 0.97)];
+    const lowerOffset = resids[Math.floor((n - 1) * 0.01)];
+    const upper = trend.map((t) => t + upperOffset);
+    const lower = trend.map((t) => t + lowerOffset);
+    const sh = points.map((p) => SH_CLOSE_CACHE[p.date] ?? null);
+    return { trend, upper, lower, sh };
+  }, [points, shVersion]);
+
+  // 统计：最新比例 + 全史分位 + 区间极值（日期）+ 相对趋势线偏离/分位/距轨道
+  const stats = useMemo(() => {
+    if (!points?.length) return null;
+    const ratios = points.map((p) => p.ratio);
+    const latest = points[points.length - 1];
+    const sorted = [...ratios].sort((a, b) => a - b);
+    let lo = 0;
+    let hi = sorted.length;
+    while (lo < hi) {
+      const mid = (lo + hi) >> 1;
+      if (sorted[mid] <= latest.ratio) lo = mid + 1;
+      else hi = mid;
+    }
+    const min = sorted[0];
+    const max = sorted[sorted.length - 1];
+    const base = {
+      latest,
+      pct: (lo / sorted.length) * 100,
+      min,
+      minDate: points[ratios.indexOf(min)].date,
+      max,
+      maxDate: points[ratios.indexOf(max)].date,
+    };
+    if (!channel) return base;
+    const m = points.length;
+    const latestDev = latest.ratio - channel.trend[m - 1];
+    const devs = points.map((p, i) => p.ratio - channel.trend[i]).sort((x, y) => x - y);
+    let lo2 = 0;
+    let hi2 = devs.length;
+    while (lo2 < hi2) {
+      const mid = (lo2 + hi2) >> 1;
+      if (devs[mid] <= latestDev) lo2 = mid + 1;
+      else hi2 = mid;
+    }
+    return {
+      ...base,
+      latestTrend: channel.trend[m - 1],
+      latestDev,
+      devPct: (lo2 / devs.length) * 100,
+      latestUpper: channel.upper[m - 1],
+      latestLower: channel.lower[m - 1],
+      latestSh: channel.sh[m - 1] ?? null,
+    };
+  }, [points, channel]);
+
+  // 可见窗口（dataZoom 缩放联动）：null 表示默认窗口（近 3 年，与图表 initialStart 一致）
+  const [visible, setVisible] = useState<[number, number] | null>(null);
+  const onVisibleRangeChange = useCallback((s: number, e: number) => {
+    setVisible((prev) => (prev && prev[0] === s && prev[1] === e ? prev : [s, e]));
+  }, []);
+
+  // 默认可见窗口起点 = 近 3 年（最近交易日往前推 3 年的首个交易日下标）
+  const defaultStartIdx = useMemo(() => {
+    if (!points?.length) return 0;
+    const from = new Date(points[points.length - 1].date);
+    from.setFullYear(from.getFullYear() - 3);
+    const fromStr = from.toISOString().slice(0, 10);
+    const idx = points.findIndex((p) => p.date >= fromStr);
+    return idx >= 0 ? idx : 0;
+  }, [points]);
+
+  // 可见窗口统计（对齐参考图顶部卡片口径）：相对趋势线/分位、可见区间分位、距下轨、极端时段
+  const visibleStats = useMemo(() => {
+    if (!points?.length || !channel) return null;
+    const n = points.length;
+    const si = Math.max(0, Math.min(visible?.[0] ?? defaultStartIdx, n - 1));
+    const ei = Math.max(si, Math.min(visible?.[1] ?? n - 1, n - 1));
+    const ratios = points.map((p) => p.ratio);
+    const devs = points.map((p, i) => p.ratio - channel.trend[i]);
+    const vr = ratios.slice(si, ei + 1);
+    const vd = devs.slice(si, ei + 1);
+    const latestRatio = vr[vr.length - 1];
+    const latestDev = vd[vd.length - 1];
+    const pctOf = (arr: number[], v: number) => {
+      const sorted = [...arr].sort((a, b) => a - b);
+      let lo = 0;
+      let hi = sorted.length;
+      while (lo < hi) {
+        const mid = (lo + hi) >> 1;
+        if (sorted[mid] <= v) lo = mid + 1;
+        else hi = mid;
+      }
+      return { pct: (lo / sorted.length) * 100, min: sorted[0], max: sorted[sorted.length - 1] };
+    };
+    const devS = pctOf(vd, latestDev);
+    const ratioS = pctOf(vr, latestRatio);
+    // 极端时段：连续跌破下轨 / 升破上轨的段数
+    let belowSegs = 0;
+    let aboveSegs = 0;
+    let inBelow = false;
+    let inAbove = false;
+    for (let i = si; i <= ei; i++) {
+      const isBelow = ratios[i] < channel.lower[i];
+      const isAbove = ratios[i] > channel.upper[i];
+      if (isBelow && !inBelow) belowSegs++;
+      if (isAbove && !inAbove) aboveSegs++;
+      inBelow = isBelow;
+      inAbove = isAbove;
+    }
+    return {
+      si,
+      ei,
+      latestRatio,
+      latestDev,
+      devPct: devS.pct,
+      ratioPct: ratioS.pct,
+      ratioMin: ratioS.min,
+      ratioMax: ratioS.max,
+      belowSegs,
+      aboveSegs,
+      latestTrend: channel.trend[ei],
+      latestLower: channel.lower[ei],
+      latestUpper: channel.upper[ei],
+    };
+  }, [points, channel, visible, defaultStartIdx]);
+
+  // 极端时段区域背景：升破上轨 → 绿色背景；跌破下轨 → 红色背景（全史连续段）
+  const extremeAreas = useMemo(() => {
+    if (!points?.length || !channel) return undefined;
+    const areas: { from: string; to: string; color: string }[] = [];
+    let cur: { from: string; to: string; color: string } | null = null;
+    let curKind: 'above' | 'below' | null = null;
+    for (let i = 0; i < points.length; i++) {
+      const kind: 'above' | 'below' | null =
+        points[i].ratio > channel.upper[i] ? 'above' : points[i].ratio < channel.lower[i] ? 'below' : null;
+      if (kind !== curKind) {
+        if (cur) areas.push(cur);
+        cur = kind
+          ? {
+              from: points[i].date,
+              to: points[i].date,
+              color: kind === 'above' ? 'rgba(34, 197, 94, 0.14)' : 'rgba(239, 68, 68, 0.14)',
+            }
+          : null;
+        curKind = kind;
+      } else if (cur && kind) {
+        cur.to = points[i].date;
+      }
+    }
+    if (cur) areas.push(cur);
+    return areas.length ? areas : undefined;
+  }, [points, channel]);
+
+  // 极端点位标注（随可见窗口动态变化）：每个突破段的极值都标注——
+  // 升破上轨段取段内最高点（绿色字体，上标），跌破下轨段取段内最低点（红色字体，下标）；
+  // 窗口内无突破段时回退标注全局最高/最低点
+  const extremePoints = useMemo(() => {
+    if (!points?.length || !channel) return undefined;
+    const n = points.length;
+    const si = Math.max(0, Math.min(visible?.[0] ?? defaultStartIdx, n - 1));
+    const ei = Math.max(si, Math.min(visible?.[1] ?? n - 1, n - 1));
+    const pts: { x: string; y: number; label: string; color: string; position: 'top' | 'bottom'; offset?: [number, number] }[] = [];
+    let i = si;
+    while (i <= ei) {
+      const isAbove = points[i].ratio > channel.upper[i];
+      const isBelow = points[i].ratio < channel.lower[i];
+      if (!isAbove && !isBelow) {
+        i++;
+        continue;
+      }
+      const kind = isAbove ? 'above' : 'below';
+      let extI = i;
+      let end = i;
+      for (let j = i; j <= ei; j++) {
+        const inSeg = kind === 'above' ? points[j].ratio > channel.upper[j] : points[j].ratio < channel.lower[j];
+        if (!inSeg) break;
+        end = j;
+        if (kind === 'above' ? points[j].ratio > points[extI].ratio : points[j].ratio < points[extI].ratio) extI = j;
+      }
+      pts.push({
+        x: points[extI].date,
+        y: points[extI].ratio,
+        label: `${points[extI].ratio.toFixed(2)}%`,
+        color: kind === 'above' ? '#22c55e' : '#ef4444',
+        position: kind === 'above' ? 'top' : 'bottom',
+      });
+      i = end + 1;
+    }
+    if (!pts.length) {
+      // 回退：无突破段时标窗口全局最高/最低
+      let hiI = si;
+      let loI = si;
+      for (let k = si; k <= ei; k++) {
+        if (points[k].ratio > points[hiI].ratio) hiI = k;
+        if (points[k].ratio < points[loI].ratio) loI = k;
+      }
+      if (hiI !== loI) {
+        pts.push({ x: points[hiI].date, y: points[hiI].ratio, label: `${points[hiI].ratio.toFixed(2)}%`, color: '#ef4444', position: 'top' });
+        pts.push({ x: points[loI].date, y: points[loI].ratio, label: `${points[loI].ratio.toFixed(2)}%`, color: '#10b981', position: 'bottom' });
+      }
+    }
+    // 临近（<15 个交易日）的同色极值点只展示最极端的一个：升破段取更高值、跌破段取更低值
+    const dateIndex = new Map(points.map((p, k) => [p.date, k]));
+    const filtered: typeof pts = [];
+    for (const p of pts) {
+      const idx = dateIndex.get(p.x) ?? 0;
+      const prev = filtered[filtered.length - 1];
+      if (prev && prev.color === p.color && idx - (dateIndex.get(prev.x) ?? 0) < 15) {
+        const keepNew = p.color === '#22c55e' ? p.y >= prev.y : p.y <= prev.y;
+        if (keepNew) filtered[filtered.length - 1] = p;
+      } else {
+        filtered.push(p);
+      }
+    }
+    return filtered.length ? filtered : undefined;
+  }, [points, channel, visible, defaultStartIdx]);
+
+  // tooltip 附加行（对齐参考图数据结构）：趋势线 / 偏离趋势线 / 下轨-上轨 / 上证收盘（值+涨跌%）
+  const tooltipExtra = useMemo(
+    () =>
+      points?.map((p, i) => {
+        const rows: string[] = [];
+        const row = (label: string, valueHtml: string) =>
+          rows.push(
+            `<div style="display:flex;justify-content:space-between;gap:18px;font-family:monospace;font-size:10px;line-height:1.7"><span style="color:#94a3b8">${label}</span><span>${valueHtml}</span></div>`,
+          );
+        if (channel) {
+          const t = channel.trend[i];
+          const dev = p.ratio - t;
+          row('趋势线', `<b>${t.toFixed(2)}</b>`);
+          row(
+            '偏离趋势线',
+            `<b style="color:${dev >= 0 ? '#ef4444' : '#10b981'}">${dev >= 0 ? '+' : ''}${dev.toFixed(2)}</b>`,
+          );
+          row('下轨 / 上轨', `<b>${channel.lower[i].toFixed(1)} / ${channel.upper[i].toFixed(1)}</b>`);
+        }
+        const sh = SH_CLOSE_CACHE[p.date];
+        if (sh != null) {
+          const shPrev = i > 0 ? SH_CLOSE_CACHE[points[i - 1].date] : null;
+          const shChg = shPrev != null && shPrev !== 0 ? ((sh - shPrev) / shPrev) * 100 : null;
+          row(
+            '上证收盘',
+            `<b style="color:#facc15">${sh.toFixed(2)}</b>${
+              shChg != null
+                ? `&nbsp;<span style="color:${shChg >= 0 ? '#ef4444' : '#10b981'}">${shChg >= 0 ? '+' : ''}${shChg.toFixed(2)}%</span>`
+                : ''
+            }`,
+          );
+        }
+        return rows.length ? rows.join('') : null;
+      }) ?? undefined,
+    [points, channel, shVersion],
+  );
+
+  // 附加曲线：趋势线 / 上轨 / 下轨（左轴）+ 上证指数（右轴）
+  const extraLines: MiniExtraLine[] | undefined =
+    points && channel
+      ? [
+          { name: '趋势线', values: channel.trend, color: '#f472b6', width: 1.2, dashed: true },
+          { name: '上轨', values: channel.upper, color: '#94a3b8', width: 1, dashed: true },
+          { name: '下轨', values: channel.lower, color: '#94a3b8', width: 1, dashed: true },
+          { name: '上证指数', values: channel.sh, color: '#facc15', width: 1, yAxisIndex: 1 },
+        ]
+      : undefined;
+
+  if (error) {
+    return <EmptyState title="担保比例数据加载失败" description="后端 /market/margin-mkt-ratio 请求异常，请稍后重试" />;
+  }
+  // 图表数据数组引用稳定：随缩放联动重渲染时不触发图表 option 重建（否则打断滑块拖动手势）
+  const chartData = useMemo(() => points?.map((p) => ({ date: p.date, price: p.ratio })) ?? [], [points]);
+  return (
+    <Card title="全市场平均维持担保比例（2012 年至今，中证数据）">
+      {stats ? (
+        <div className="mb-2 flex flex-wrap gap-2 text-xs">
+          {[
+            {
+              label: '最新担保比例',
+              value: (
+                <span className="font-mono text-lg font-bold" style={{ color: '#38bdf8' }}>
+                  {stats.latest.ratio.toFixed(2)}%
+                </span>
+              ),
+              sub: `${stats.latest.date.slice(0, 10)} · 全史分位 ${stats.pct.toFixed(1)}%`,
+            },
+            ...(visibleStats
+              ? [
+                  {
+                    label: '相对趋势线',
+                    value: (
+                      <span
+                        className="font-mono text-lg font-bold"
+                        style={{ color: visibleStats.latestDev >= 0 ? '#ef4444' : '#10b981' }}
+                      >
+                        {visibleStats.latestDev >= 0 ? '+' : ''}
+                        {visibleStats.latestDev.toFixed(2)} 点
+                      </span>
+                    ),
+                    sub: `${stats.latest.date.slice(0, 10)}，趋势线 ${visibleStats.latestTrend.toFixed(1)}`,
+                  },
+                  {
+                    label: '相对趋势线分位',
+                    value: (
+                      <span className="font-mono text-lg font-bold" style={{ color: '#e2e8f0' }}>
+                        {visibleStats.devPct.toFixed(1)}%
+                      </span>
+                    ),
+                    sub: `可见范围内，${
+                      visibleStats.devPct < 20
+                        ? '偏离带下轨附近'
+                        : visibleStats.devPct > 80
+                          ? '偏离带上轨附近'
+                          : '偏离处于中性区间'
+                    }`,
+                  },
+                  {
+                    label: '可见区间分位',
+                    value: (
+                      <span className="font-mono text-lg font-bold" style={{ color: '#e2e8f0' }}>
+                        {visibleStats.ratioPct.toFixed(1)}%
+                      </span>
+                    ),
+                    sub: `${visibleStats.ratioMin.toFixed(1)} ~ ${visibleStats.ratioMax.toFixed(1)}`,
+                  },
+                  {
+                    label: '距下轨',
+                    value: (
+                      <span className="font-mono text-lg font-bold" style={{ color: '#e2e8f0' }}>
+                        +{(visibleStats.latestRatio - visibleStats.latestLower).toFixed(2)} 点
+                      </span>
+                    ),
+                    sub: `上轨 ${visibleStats.latestUpper.toFixed(1)}`,
+                  },
+                  {
+                    label: '极端时段',
+                    value: (
+                      <span className="font-mono text-lg font-bold" style={{ color: '#e2e8f0' }}>
+                        {visibleStats.belowSegs + visibleStats.aboveSegs} 段
+                      </span>
+                    ),
+                    sub: `${visibleStats.belowSegs} 段跌破下轨，${visibleStats.aboveSegs} 段升破上轨`,
+                  },
+                ]
+              : []),
+          ].map((card) => (
+            <div key={card.label} className="min-w-[140px] flex-1 rounded-md border border-white/10 bg-black/20 px-3 py-2">
+              <div className="text-[10px] text-tertiary-text">{card.label}</div>
+              <div className="mt-0.5">{card.value}</div>
+              <div className="mt-0.5 text-[10px] text-tertiary-text">{card.sub}</div>
+            </div>
+          ))}
+        </div>
+      ) : null}
+      {points ? (
+        <>
+          <div className="mb-1 flex flex-wrap items-center gap-x-3 gap-y-0.5 text-[10px] text-secondary-text">
+            <span><span className="mr-1 inline-block h-[2px] w-4 align-middle" style={{ background: '#38bdf8' }} />担保比例(左轴)</span>
+            <span><span className="mr-1 inline-block h-[2px] w-4 align-middle" style={{ background: '#f472b6' }} />趋势线</span>
+            <span><span className="mr-1 inline-block h-[2px] w-4 align-middle" style={{ background: '#94a3b8' }} />上轨/下轨</span>
+            <span><span className="mr-1 inline-block h-[2px] w-4 align-middle" style={{ background: '#facc15' }} />上证指数(右轴)</span>
+            <span><span className="mr-1 inline-block h-2.5 w-3 rounded-sm align-middle" style={{ background: 'rgba(34, 197, 94, 0.35)' }} />升破上轨</span>
+            <span><span className="mr-1 inline-block h-2.5 w-3 rounded-sm align-middle" style={{ background: 'rgba(239, 68, 68, 0.35)' }} />跌破下轨</span>
+          </div>
+          <CandlestickMiniChart
+            lineMode
+            lineLabel="平均担保比例"
+            onVisibleRangeChange={onVisibleRangeChange}
+            lineColor="#38bdf8"
+            extraLines={extraLines}
+            markAreas={extremeAreas}
+            markPoints={extremePoints}
+            data={chartData}
+            height={300}
+            initialStart={(defaultStartIdx / Math.max(1, points.length - 1)) * 100}
+            tooltipExtra={tooltipExtra}
+          />
+        </>
+      ) : (
+        <div className="flex items-center justify-center py-12 text-secondary-text">
+          <Loader2 className="mr-2 h-4 w-4 animate-spin" />
+          加载担保比例序列…
+        </div>
+      )}
+      <p className="text-secondary-text mt-1 text-xs">
+        平均维持担保比例 = 全市场信用账户担保物总价值 / 融资融券债务（中证数据每日披露，tushare margin_mkt_d）。比例越高说明杠杆持仓的
+        安全缓冲越厚，越低说明担保品对债务的覆盖趋紧；130% 为平仓警戒线（历史最低 208.8%，2013-06 钱荒）。趋势线 = 全史线性回归；上轨 =
+        趋势线 + 残差 97% 分位，下轨 = 趋势线 + 残差 1% 分位。偏离为负且贴近下轨代表杠杆情绪过冷，反之过热。
+        右轴黄色曲线叠加上证指数（右轴 1000 起步进 1000），观察杠杆与行情的领先/滞后关系。绿色背景 = 升破上轨（过热），红色背景 = 跌破下轨（过冷）。
+        默认展示近 3 年，可拖动缩放查看 2012 年至今全量。
+      </p>
+    </Card>
+  );
+};
+
 // 风格比值面板配置：渲染顺序按「最新值近 1 年分位」升序动态排列（分位低的排前面）
 type StylePanelConfig = {
   key: string;
@@ -4381,6 +4833,7 @@ const PublicFundPage: React.FC = () => {
               value={view}
               onChange={(v) => setView(v)}
               options={[
+                { label: '担保比例', value: 'mratio' },
                 { label: '风格比值', value: 'style' },
                 { label: '基金全量', value: 'funds' },
                 { label: '个股全量', value: 'stocks' },
@@ -4407,6 +4860,9 @@ const PublicFundPage: React.FC = () => {
 
         {error ? (
           <EmptyState title="加载失败" description={error} />
+        ) : view === 'mratio' ? (
+          // 担保比例独立 Tab：不依赖组合/两融数据
+          <MarginRatioPanel />
         ) : view === 'style' ? (
           // 风格比值独立 Tab：不依赖组合/两融数据；面板按最新值近 1 年分位升序动态排列
           <div className="flex flex-col gap-2">

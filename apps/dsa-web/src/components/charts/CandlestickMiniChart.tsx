@@ -9,6 +9,7 @@ import {
   TooltipComponent,
   MarkLineComponent,
   MarkPointComponent,
+  MarkAreaComponent,
 } from 'echarts/components';
 import { CanvasRenderer } from 'echarts/renderers';
 
@@ -22,6 +23,7 @@ echarts.use([
   TooltipComponent,
   MarkLineComponent,
   MarkPointComponent,
+  MarkAreaComponent,
 ]);
 
 type OhlcPoint = {
@@ -52,6 +54,16 @@ const DRAW_COLOR = '#f472b6';
 
 /** 用户手画线段：两个数据坐标（x 为日期字符串，与轴 category 值一致） */
 export type DrawLine = { x1: string; y1: number; x2: string; y2: number };
+
+/** lineMode 附加曲线（趋势线/通道/右轴叠加指数等）：values 与主 data 按下标对齐，null 处断线 */
+export type MiniExtraLine = {
+  name: string;
+  values: (number | null)[];
+  color: string;
+  width?: number;
+  dashed?: boolean;
+  yAxisIndex?: 0 | 1; // 1 = 右侧副轴（如上证指数点位）
+};
 
 const hasValidOhlc = (d: OhlcPoint): boolean =>
   d.open != null && d.open > 0 && d.high != null && d.low != null && d.high >= d.low && d.high > 0;
@@ -87,6 +99,13 @@ const CandlestickMiniChart: React.FC<{
   onDrawLine?: (line: DrawLine) => void; // 完成一条线段时回调
   deleteMode?: boolean; // 开启后点击某条已画线段即删除该条
   onDeleteLine?: (index: number) => void; // 删除指定下标的线段时回调
+  lineMode?: boolean; // 纯折线模式（单序列指标曲线，如平均维持担保比例），不画蜡烛、无 MA/BOLL overlay
+  lineColor?: string; // lineMode 折线颜色（默认 #2dd4bf）
+  lineLabel?: string; // lineMode tooltip 首行标签（如「平均担保比例」），提供后 tooltip 首行渲染为 标签+值+环比点数
+  extraLines?: MiniExtraLine[]; // lineMode 附加曲线（趋势线/上轨/下轨/右轴叠加指数）
+  markAreas?: { from: string; to: string; color: string }[]; // lineMode 区域背景（x 轴为日期字符串，如极端时段着色）
+  markPoints?: { x: string; y: number; label: string; color?: string; position?: 'top' | 'bottom'; offset?: [number, number] }[]; // lineMode 极端点位标注（coord 为 [日期, 值]，offset 为标签像素偏移）
+  onVisibleRangeChange?: (startIndex: number, endIndex: number) => void; // dataZoom 缩放时回调当前可见数据下标范围（用于面板统计随可见窗口联动）
 }> = ({
   data,
   height = 160,
@@ -100,22 +119,35 @@ const CandlestickMiniChart: React.FC<{
   onDrawLine,
   deleteMode = false,
   onDeleteLine,
+  lineMode = false,
+  lineColor = '#2dd4bf',
+  lineLabel,
+  extraLines,
+  markAreas,
+  markPoints,
+  onVisibleRangeChange,
 }) => {
   const chartDomRef = useRef<HTMLDivElement>(null);
-  const validData = data.filter(d => d.price != null);
+  // 派生数组 useMemo：父组件重渲染（如缩放可见窗口联动）时 data 引用不变则不重建 option，
+  // 避免 notMerge 整体重建打断滑块拖动手势
+  const validData = useMemo(() => data.filter(d => d.price != null), [data]);
   const count = validData.length;
 
-  const dates = validData.map(d => normalizeDate(d.date));
+  const dates = useMemo(() => validData.map(d => normalizeDate(d.date)), [validData]);
 
   // OHLC data: [open, close, low, high]
-  const ohlcData: number[][] = validData.map(d => [
-    hasValidOhlc(d) ? d.open! : d.price!,
-    d.price!,
-    hasValidOhlc(d) ? d.low! : d.price!,
-    hasValidOhlc(d) ? d.high! : d.price!,
-  ]);
+  const ohlcData: number[][] = useMemo(
+    () =>
+      validData.map(d => [
+        hasValidOhlc(d) ? d.open! : d.price!,
+        d.price!,
+        hasValidOhlc(d) ? d.low! : d.price!,
+        hasValidOhlc(d) ? d.high! : d.price!,
+      ]),
+    [validData],
+  );
 
-  const closes = validData.map(d => d.price!);
+  const closes = useMemo(() => validData.map(d => d.price!), [validData]);
 
   const getOverlaySeries = (): ChartSeries => {
     if (overlay === 'boll') {
@@ -194,10 +226,13 @@ const CandlestickMiniChart: React.FC<{
     initialStartRef.current = initialStart;
     zoomRef.current = { start: initialStart, end: 100 };
   }
+  // 可见窗口回调去抖定时器（拖动滑块期间高频触发，尾部去抖后再通知父组件）
+  const visCbTimerRef = useRef<number | null>(null);
 
   const showSlider = count >= 30 && windowBars === 0;
   const start = windowBars > 0 ? Math.max(0, 100 - (windowBars / count) * 100) : zoomRef.current.start;
-  const end = 100;
+  // 右边界沿用用户拖动后的值（写死 100 会在任何 option 重建时把右把手弹回最右端）
+  const end = windowBars > 0 ? 100 : (zoomRef.current.end ?? 100);
 
   // 水平参考线：挂在 candlestick series 的 markLine 上（value 类型，dataZoom 缩放时仍为固定值线）
   const markLineData = (refLines ?? []).map((r) => ({
@@ -332,10 +367,69 @@ const CandlestickMiniChart: React.FC<{
     );
   };
 
+  const hasRightAxis = lineMode && (extraLines ?? []).some((l) => l.yAxisIndex === 1);
+
+  // refs：极端区域/点位标注走独立 merge 更新（不进主 option deps）。
+  // 缩放滑块拖动 → 父组件可见窗口联动 → 标注数组变化，若走主 option 重建（notMerge）会打断拖动手势；
+  // merge 更新不触碰 dataZoom，与延伸线的处理模式一致。
+  const marksStateRef = useRef({ markAreas, markPoints, pendingDotData });
+  marksStateRef.current = { markAreas, markPoints, pendingDotData };
+  const applyMarkUpdateRef = useRef<() => void>(() => {});
+  applyMarkUpdateRef.current = () => {
+    const dom = chartDomRef.current;
+    if (!dom) return;
+    const inst = echarts.getInstanceByDom(dom);
+    if (!inst) return;
+    const s = marksStateRef.current;
+    const mpData = [
+      ...s.pendingDotData,
+      ...(s.markPoints ?? []).map(
+        (mp) =>
+          ({
+            coord: [mp.x, mp.y],
+            symbol: 'circle',
+            symbolSize: 5,
+            itemStyle: { color: mp.color ?? '#e2e8f0' },
+            label: {
+              show: true,
+              formatter: mp.label,
+              color: mp.color ?? '#e2e8f0',
+              fontSize: 10,
+              fontFamily: 'monospace',
+              fontWeight: 'bold',
+              position: mp.position ?? 'top',
+              distance: 6,
+              ...(mp.offset ? { offset: mp.offset } : {}),
+            },
+          }) as any,
+      ),
+    ];
+    inst.setOption(
+      {
+        series: [
+          {
+            markPoint: { silent: true, data: mpData },
+            markArea: {
+              silent: true,
+              data: (s.markAreas ?? []).map(
+                (a) =>
+                  [
+                    { xAxis: a.from, itemStyle: { color: a.color } },
+                    { xAxis: a.to },
+                  ] as any,
+              ),
+            },
+          },
+        ],
+      } as any,
+      { notMerge: false, lazyUpdate: true },
+    );
+  };
+
   const option: EChartsOption = useMemo(() => ({
     animation: false,
     backgroundColor: 'transparent',
-    grid: { top: 14, right: 6, bottom: 20, left: 42 },
+    grid: { top: 14, right: hasRightAxis ? 52 : 6, bottom: 20, left: 42 },
     xAxis: {
       type: 'category',
       data: dates,
@@ -343,11 +437,28 @@ const CandlestickMiniChart: React.FC<{
       axisLabel: { color: '#6b7280', fontSize: 9, fontFamily: 'monospace' },
       splitLine: { show: false },
     },
-    yAxis: {
-      scale: true,
-      splitLine: { lineStyle: { color: '#1f2937', width: 0.8 } },
-      axisLabel: { color: '#6b7280', fontSize: 9, fontFamily: 'monospace' },
-    },
+    yAxis: hasRightAxis
+      ? [
+          {
+            scale: true,
+            splitLine: { lineStyle: { color: '#1f2937', width: 0.8 } },
+            axisLabel: { color: '#6b7280', fontSize: 9, fontFamily: 'monospace' },
+          },
+          {
+            scale: true,
+            position: 'right',
+            min: 1000,
+            max: 6000,
+            interval: 1000,
+            splitLine: { show: false },
+            axisLabel: { color: '#475569', fontSize: 9, fontFamily: 'monospace' },
+          },
+        ]
+      : {
+          scale: true,
+          splitLine: { lineStyle: { color: '#1f2937', width: 0.8 } },
+          axisLabel: { color: '#6b7280', fontSize: 9, fontFamily: 'monospace' },
+        },
     tooltip: {
       trigger: 'axis',
       axisPointer: { type: 'cross' },
@@ -356,6 +467,36 @@ const CandlestickMiniChart: React.FC<{
       textStyle: { color: '#e2e8f0', fontSize: 11 },
       formatter: (params: any) => {
         if (!params || params.length === 0) return '';
+        if (lineMode) {
+          // 纯折线模式：主 series 为 line，params.value 即该点数值
+          const linePt = params.find((p: any) => p.seriesIndex === 0 && p.seriesType === 'line');
+          if (!linePt) return '';
+          const val = closes[linePt.dataIndex];
+          if (val == null) return '';
+          const extra = tooltipExtra?.[linePt.dataIndex];
+          const prev = linePt.dataIndex > 0 ? closes[linePt.dataIndex - 1] : null;
+          const chg = prev != null && prev !== 0 ? ((val - prev) / prev) * 100 : null;
+          const chgHtml =
+            chg != null
+              ? `&nbsp;&nbsp;<span style="color:${chg >= 0 ? '#ef4444' : '#10b981'}">${chg >= 0 ? '+' : ''}${chg.toFixed(2)}%</span>`
+              : '';
+          const head = lineLabel
+            ? // 标签行结构：标签在左、值+环比点数在右（与参考图一致）
+              `<div style="font-family:monospace;font-size:9px;color:#94a3b8">${linePt.axisValue}</div>` +
+              `<div style="display:flex;justify-content:space-between;gap:16px;font-family:monospace;font-size:11px;margin-top:2px">` +
+              `<span style="color:#94a3b8">${lineLabel}</span>` +
+              `<span style="color:${lineColor};font-weight:bold">${val.toFixed(2)}%${
+                prev != null
+                  ? `&nbsp;&nbsp;<span style="color:${val >= prev ? '#ef4444' : '#10b981'}">${val >= prev ? '+' : ''}${(val - prev).toFixed(2)}</span>`
+                  : ''
+              }</span></div>`
+            : `<div style="font-family:monospace;font-size:9px;color:#94a3b8">${linePt.axisValue}</div>` +
+              `<div style="font-family:monospace;font-size:11px;color:${lineColor};font-weight:bold">${val.toFixed(2)}%${chgHtml}</div>`;
+          return [
+            head,
+            extra ? `<div style="margin-top:3px">${extra}</div>` : '',
+          ].join('');
+        }
         const candle = params.find((p: any) => p.seriesType === 'candlestick');
         if (!candle) return '';
         // ECharts 在 category x 轴且无显式 encode 时会给 candlestick 数据项前置序号，
@@ -403,7 +544,41 @@ const CandlestickMiniChart: React.FC<{
           },
         ]
       : undefined,
-    series: [
+    series: lineMode
+      ? [
+          {
+            type: 'line',
+            data: closes,
+            symbol: 'none',
+            lineStyle: { color: lineColor, width: 1.2 },
+            itemStyle: { color: lineColor },
+            z: 3,
+            ...(markLineData.length || drawnLineData.length || previewLineData.length
+              ? {
+                  markLine: {
+                    silent: !deleteMode,
+                    symbol: 'none',
+                    data: [...markLineData, ...drawnLineData, ...previewLineData],
+                  },
+                }
+              : {}),
+            ...(pendingDotData.length
+              ? { markPoint: { silent: true, data: pendingDotData } }
+              : {}),
+          },
+          ...(extraLines ?? []).map((l) => ({
+            name: l.name,
+            type: 'line' as const,
+            yAxisIndex: l.yAxisIndex ?? 0,
+            data: l.values,
+            symbol: 'none',
+            lineStyle: { color: l.color, width: l.width ?? 1, type: (l.dashed ? 'dashed' : 'solid') as const },
+            itemStyle: { color: l.color },
+            z: 2,
+            silent: true,
+          })),
+        ]
+      : [
       {
         type: 'candlestick',
         data: ohlcData,
@@ -430,13 +605,15 @@ const CandlestickMiniChart: React.FC<{
       },
       ...getOverlaySeries(),
     ],
-  }), [dates, ohlcData, overlay, showSlider, tooltipExtra, refLines, drawMode, drawLines, pendingPt, hoverPt, deleteMode]);
+  }), [dates, ohlcData, overlay, showSlider, tooltipExtra, refLines, drawMode, drawLines, pendingPt, hoverPt, deleteMode, lineMode, lineColor, lineLabel, extraLines, hasRightAxis]);
 
   useLayoutEffect(() => {
     const dom = chartDomRef.current;
     if (!dom) return;
     const instance = echarts.getInstanceByDom(dom) || echarts.init(dom, undefined, { renderer: 'canvas' });
     instance.setOption(option, { notMerge: true, lazyUpdate: true });
+    // notMerge 重建会清掉独立 merge 的标注（markArea/markPoint），重建后立即补回
+    applyMarkUpdateRef.current();
     // 记录用户手动缩放的窗口（其他状态触发整体重建时据此恢复，避免回跳）；
     // 延伸线端点跟随新窗口：走局部 merge 更新，绝不整体 setOption（会打断拖动手势导致滑块拖不动/放手弹回）
     instance.off('dataZoom');
@@ -445,9 +622,32 @@ const CandlestickMiniChart: React.FC<{
       if (b && b.start != null) {
         zoomRef.current = { start: b.start, end: b.end ?? 100 };
         applyDrawnUpdateRef.current();
+        // 通知外部当前可见窗口（百分比 → 数据下标）：拖动过程连续触发高频 tick，
+        // 尾部去抖 200ms —— 拖动期间不重渲染父页面，松手停顿后才联动统计卡片
+        if (onVisibleRangeChange && count > 0) {
+          const s = Math.max(0, Math.min(Math.round(((count - 1) * b.start) / 100), count - 1));
+          const e2 = Math.max(0, Math.min(Math.round(((count - 1) * (b.end ?? 100)) / 100), count - 1));
+          const cb = onVisibleRangeChange;
+          if (visCbTimerRef.current != null) window.clearTimeout(visCbTimerRef.current);
+          visCbTimerRef.current = window.setTimeout(() => {
+            visCbTimerRef.current = null;
+            cb(s, e2);
+          }, 200);
+        }
       }
     });
   }, [option]);
+
+  // 标注数据变化（如缩放可见窗口联动重算的极端时段/极值点）时仅做 merge 更新，不重建图表
+  useEffect(() => {
+    applyMarkUpdateRef.current();
+    return () => {
+      if (visCbTimerRef.current != null) {
+        window.clearTimeout(visCbTimerRef.current);
+        visCbTimerRef.current = null;
+      }
+    };
+  }, [markAreas, markPoints]);
 
   // 删线模式：点击已画线段（markLine）触发删除；跳过前面的参考线（分位线等）
   useLayoutEffect(() => {

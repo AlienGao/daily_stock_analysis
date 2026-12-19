@@ -375,6 +375,27 @@ export async function fetchAshareMvKline(start: string, end: string): Promise<As
   return resp.data;
 }
 
+export type MarginMktRatioPoint = {
+  date: string; // YYYY-MM-DD
+  ratio: number; // 平均维持担保比例 %（如 273.24 = 273.24%）
+  fin_balance: number | null; // 融资余额（亿元）
+  total_balance: number | null; // 两融余额（亿元）
+  collateral_total: number | null; // 担保物总价值（亿元）
+};
+
+export type MarginMktRatioResponse = {
+  total: number;
+  points: MarginMktRatioPoint[];
+};
+
+/** 全市场融资融券平均维持担保比例全历史（中证数据披露，tushare margin_mkt_d，2015-01 起） */
+export async function fetchMarginMktRatio(): Promise<MarginMktRatioResponse> {
+  const resp = await apiClient.get<MarginMktRatioResponse>('/api/v1/market/margin-mkt-ratio', {
+    timeout: 120_000,
+  });
+  return resp.data;
+}
+
 export type IndexCloseResponse = {
   code: string;
   start_date: string;
