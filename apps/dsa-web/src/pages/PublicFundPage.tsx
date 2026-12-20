@@ -9,7 +9,9 @@ import { Landmark, Loader2, RefreshCw, Search } from 'lucide-react';
 import { AppPage, Button, Card, EmptyState } from '../components/common';
 import { CandlestickMiniChart } from '../components/charts/CandlestickMiniChart';
 import OpportunityRiskPanel from '../components/charts/OpportunityRiskPanel';
+import MarketRiskCurve from '../components/charts/MarketRiskCurve';
 import NavDevScatterChart from '../components/charts/NavDevScatterChart';
+import FundNavTrendChart from '../components/charts/FundNavTrendChart';
 import type { DrawLine, MiniExtraLine } from '../components/charts/CandlestickMiniChart';
 import {
   fetchAshareMvKline,
@@ -4176,7 +4178,9 @@ const AshareMvBoard: React.FC = () => {
     });
   };
   const clearDrawLines = () => {
+    if (!window.confirm(`确定清除全部 ${drawLines.length} 条画线？清除后不可恢复。`)) return;
     setDrawLines([]);
+    setDeleteLineMode(false);
     try {
       localStorage.removeItem(MV_DRAW_LINES_KEY);
     } catch {
@@ -5385,7 +5389,7 @@ const PublicFundPage: React.FC = () => {
   const anyLoading = isLoading || navLoading || marginLoading || etfLoading || devScatterLoading;
   const handleRefresh = useCallback(() => {
     if (view === 'funds') { void loadFunds(); void loadNavDevScatter(); }
-    else if (view === 'oprisk') { /* 机会风险面板自带刷新 */ }
+    else if (view === 'oprisk') { /* 机会风险与市场风控面板均自带刷新 */ }
     else if (view === 'etf') void loadEtfMargin(etfMerged);
     else if (view === 'margin') void loadMargin();
     else void load(); // stocks / industry：load 会同时刷新行业仓位数据
@@ -5478,8 +5482,11 @@ const PublicFundPage: React.FC = () => {
         {error ? (
           <EmptyState title="加载失败" description={error} />
         ) : view === 'oprisk' ? (
-          // 机会风险独立 Tab：KDJ 超买/超卖占比面板自带数据加载
-          <OpportunityRiskPanel />
+          // 机会风险独立 Tab：KDJ 超买/超卖占比面板自带数据加载；下方为市场风控曲线（指数级风控值 + 跑赢市场家数占比，自带加载与公式说明）
+          <div className="flex flex-col gap-3">
+            <OpportunityRiskPanel />
+            <MarketRiskCurve />
+          </div>
         ) : view === 'mratio' ? (
           // 担保比例独立 Tab：不依赖组合/两融数据
           <MarginRatioPanel />
@@ -5595,7 +5602,10 @@ const PublicFundPage: React.FC = () => {
                 expandable={{
                   defaultExpandAllRows: false,
                   expandedRowRender: (record) => (
-                    <FundHoldingsPanel tsCode={record.ts_code} fundName={record.name} />
+                    <div className="space-y-2">
+                      <FundNavTrendChart tsCode={record.ts_code} fundName={record.name} />
+                      <FundHoldingsPanel tsCode={record.ts_code} fundName={record.name} />
+                    </div>
                   ),
                 }}
                 scroll={{ y: 'calc(100vh - 300px)' }}

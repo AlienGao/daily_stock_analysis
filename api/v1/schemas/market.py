@@ -786,3 +786,19 @@ class StockKdjRecommendResponse(BaseModel):
     total: int  # 满足条件的推荐个股数
     items: List[StockKdjRecommendItem]
     from_snapshot: bool = False  # True=读取已冻结的当日快照；False=实时计算（并已落快照）
+
+
+class IndexRiskCurvePoint(BaseModel):
+    date: str
+    risk: Optional[float] = None  # 红线：指数级风控值 0-100（趋势/波动/回撤加权百分位）
+    outperform: Optional[float] = None  # 黄线：20 日累计收益跑赢基准指数个股占比 %
+    sh_close: Optional[float] = None  # 基准指数收盘
+    sh_pct: Optional[float] = None  # 基准指数当日涨跌 %
+
+
+class IndexRiskCurveResponse(BaseModel):
+    latest_date: str  # 指数最新交易日
+    stock_n: int  # 最新日参与黄线统计的个股数
+    risk_note: str  # 红线口径说明
+    out_note: str  # 黄线口径说明
+    points: List[IndexRiskCurvePoint]

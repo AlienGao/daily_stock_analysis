@@ -2677,6 +2677,76 @@ def get_nav_overview(
     )
 
 
+# ── 单只基金净值走势（基金全量展开行图表） ──────────────────────────
+
+
+class FundNavHistoryItem(BaseModel):
+    nav_date: str
+    unit_nav: Optional[float] = None  # 单位净值
+    accum_nav: Optional[float] = None  # 累计净值
+    adj_nav: Optional[float] = None  # 复权净值（分红再投资口径）
+    pct: Optional[float] = None  # 当日涨跌 %（复权净值环比，口径异常置空）
+
+
+class FundNavHistoryResponse(BaseModel):
+    ts_code: str
+    latest_nav_date: str  # 该基金最新净值日期
+    total: int
+    items: List[FundNavHistoryItem]  # nav_date 升序
+
+
+@router.get("/fund-nav-history", response_model=FundNavHistoryResponse)
+def get_fund_nav_history(
+    ts_code: str = Query(..., max_length=20, description="基金代码，如 001618.OF"),
+    days: int = Query(750, ge=30, le=2000, description="取最近 N 条净值记录"),
+):
+    """单只基金净值走势：复权/累计/单位净值序列 + 当日涨跌（复权净值环比）。
+
+    当日涨跌优先用复权净值环比（分红口径连续）；复权值缺失退化单位净值；
+    单日超 ±21% 视为净值口径异常（份额折算/大额分红未复权），置 None。
+    """
+    db = DatabaseManager()
+    with db.get_session() as session:
+        rows = (
+            session.query(
+                PublicFundNav.nav_date,
+                PublicFundNav.unit_nav,
+                PublicFundNav.accum_nav,
+                PublicFundNav.adj_nav,
+            )
+            .filter(PublicFundNav.ts_code == ts_code)
+            .order_by(PublicFundNav.nav_date.desc())
+            .limit(days)
+            .all()
+        )
+    if not rows:
+        raise HTTPException(status_code=404, detail=f"{ts_code} 在 public_fund_nav 中无净值记录")
+    rows.reverse()  # 转升序
+
+    def _fmt(d) -> str:
+        return d.strftime("%Y-%m-%d") if hasattr(d, "strftime") else str(d)
+
+    items: List[FundNavHistoryItem] = []
+    prev_base: Optional[float] = None
+    for nav_date, unit, accum, adj in rows:
+        base = adj if (adj is not None and adj > 0) else (unit if unit is not None and unit > 0 else None)
+        pct = None
+        if base is not None and prev_base is not None and prev_base > 0:
+            pct = round((base / prev_base - 1) * 100, 4)
+            if abs(pct) > 21:  # 净值口径异常护栏（与持仓偏移同款）
+                pct = None
+        if base is not None:
+            prev_base = base
+        items.append(FundNavHistoryItem(
+            nav_date=_fmt(nav_date),
+            unit_nav=unit,
+            accum_nav=accum,
+            adj_nav=adj,
+            pct=pct,
+        ))
+    return FundNavHistoryResponse(ts_code=ts_code, latest_nav_date=_fmt(rows[-1][0]), total=len(items), items=items)
+
+
 # ── 持仓偏移视图（最新披露持仓估算收益 vs 实际当日净值收益） ──────────────────
 
 

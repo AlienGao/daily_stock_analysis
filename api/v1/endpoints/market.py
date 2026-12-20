@@ -60,6 +60,8 @@ from api.v1.schemas.market import (
     StockKdjRecommendItem,
     StockKdjRecommendResponse,
     RiskBreadthResponse,
+    IndexRiskCurvePoint,
+    IndexRiskCurveResponse,
     IndexPeBasicItem,
     IndexPeBasicResponse,
     IndexPeSeriesItem,
@@ -2330,4 +2332,275 @@ def get_stock_kdj_recommend(
     if len(_STOCK_KDJ_RECOMMEND_CACHE) > 30:
         _STOCK_KDJ_RECOMMEND_CACHE.clear()
     _STOCK_KDJ_RECOMMEND_CACHE[anchor] = (_time.time(), resp)
+    return resp
+
+
+# ---------- 市场风控曲线（指数级风控值 + 20日跑赢上证个股占比；口径与 scripts/proto_risk_score.py 校准一致） ----------
+
+_IRC_CACHE: dict = {}  # key: 指数最新交易日 → (时间戳, IndexRiskCurveResponse)
+_IRC_CACHE_TTL = 600  # 秒
+_IRC_STOCK_M: dict = {}  # 黄线中间结果缓存：key = stock_daily 最新日期 → DataFrame(date, stock_r)，与指数无关
+_IRC_MACD_KS: dict = {}  # 红线成分缓存：key = stock_daily 最新日期 → 全市场 MACD 金叉占比/DIF>0占比 DataFrame
+# 红线参数 v5.3（2026-12-20 七次微调：v5.2 基础上按需求重塑金叉占比分段形态——低位不平缓、高位更陡峭。
+# knee×斜率比网格扫描：固定斜率比后 NNLS 重拟合，knee=45/ratio=2.5 两段斜率 0.474/1.185（低位 +45%/高位 +8.5%），
+# wMAE 8.06（较自由斜率 7.98 仅 +0.08），12月峰/5月峰/12-18 贴合反而改善；knee=35/ratio=2.5 虽 wMAE 7.93 最优
+# 但高段变平（1.06），不满足需求。
+# ① MACD 参数扫描：标准 (12,26,9) 最优；② 纯 MACD 最优 8.71 明显劣于 5 成分，ATR5/动量保留；
+# ③ 留一检验：站上20日线占比无增量已移除；④ DIF>0 占比百分位窗口 150 最优。
+# 5 成分 wMAE 8.06。已知残余（响应速度/状态依赖，线性参数不可消除）：9-23 峰、2-10 谷、11-25 谷）
+_IRC_W = {
+    "mom20": 0.052,          # 指数 20 日动量 → 60 日滚动百分位
+    "atr5": 0.146,           # ATR(5)/收盘价 → 60 日滚动百分位（急涨急跌快速冲高，第二重要因子）
+    "dif_pos": 0.176,        # 全市场 DIF>0 占比 → 150 日滚动百分位
+    "gold": 0.474,           # MACD 金叉占比分段合成项权重：低段斜率 0.474，高段 = 0.474×_IRC_GOLD_RATIO
+}
+_IRC_GOLD_KNEE = 45   # 金叉占比原始值分段折点（v5.3：低位不平缓/高位更陡，扫描 20-45 × 斜率比）
+_IRC_GOLD_RATIO = 2.5  # 高段斜率 = 低段斜率 × 2.5（固定比例后单系数 NNLS 重拟合）
+_IRC_A = 1.0    # v3 起无仿射（NNLS 直接拟合到参考量纲）
+_IRC_B = 0.0
+_IRC_MACD_START = "2025-06-01"  # MACD/K-D 差聚合计算起点（ewm 收敛预热，保证 150 日百分位预热充分）
+_IRC_OUT_WIN = 20      # 黄线：跑赢指数的收益窗口（交易日）
+_IRC_INDEX_START = "20190101"  # 指数历史加载起点（百分位窗口预热 → 2020 年中起红线完整）
+_IRC_STOCK_START = "2023-01-01"  # 个股数据加载起点（stock_daily 2023 起才有全市场 ≥5000 只，更早样本 <1000 无效）
+_IRC_RISK_NOTE = (
+    "风控值（市场级，0-100）由 5 个成分加权合成（权重经参考全曲线像素提取锚点拟合，留一检验筛选）："
+    "MACD 金叉占比原始值分段线性（折点 45，两段斜率 0.47/1.19——低位不平缓、高位更陡峭，振幅主来源）+ "
+    "ATR(5)/收盘价 60 日百分位（0.15，急涨急跌快速冲高）+ DIF>0 个股占比 150 日百分位（0.18，多头排列宽度）+ "
+    "指数 20 日动量 60 日百分位（0.05）"
+)
+_IRC_OUT_NOTE = (
+    f"跑赢市场家数占比（%）：过去{_IRC_OUT_WIN}个交易日累计收益跑赢上证指数的个股占全市场比例"
+    "（有效样本≥1000 只）。越高=普涨行情赚钱效应好；越低=只有少数权重股拉指数"
+)
+
+
+def _ensure_irc_index_history(db) -> None:
+    """确保 index_daily 有 000001.SH 自 2019-01 起的历史（百分位窗口预热），缺则从 Tushare 回补。"""
+    from data_provider.tushare_fetcher import TushareFetcher
+
+    ts_code = "000001.SH"
+    with db.get_session() as session:
+        conn = session.connection()
+        row = conn.execute(text(
+            "SELECT COUNT(*), MIN(trade_date) FROM index_daily WHERE ts_code=:ts"
+        ), {"ts": ts_code}).fetchone()
+        session.commit()
+    cnt, mind = int(row[0] or 0), str(row[1] or "")
+    if cnt and mind <= _IRC_INDEX_START:
+        return
+    api = TushareFetcher.get_instance()._api
+    if api is None:
+        return  # 无 Tushare 时跳过回补（红线百分位窗口可能不足，前置为 None）
+    raw = api.index_daily(ts_code=ts_code, start_date=_IRC_INDEX_START,
+                          end_date="20261231")
+    if raw is None or raw.empty:
+        return
+    stmt = text(
+        "INSERT INTO index_daily (ts_code, trade_date, open, high, low, close, pre_close, pct_chg, vol, amount, created_at, updated_at) "
+        "VALUES (:ts_code, :trade_date, :open, :high, :low, :close, :pre_close, :pct_chg, :vol, :amount, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP) "
+        "ON CONFLICT(ts_code, trade_date) DO UPDATE SET "
+        "open=excluded.open, high=excluded.high, low=excluded.low, close=excluded.close, "
+        "pre_close=excluded.pre_close, pct_chg=excluded.pct_chg, vol=excluded.vol, amount=excluded.amount, "
+        "updated_at=CURRENT_TIMESTAMP"
+    )
+    with db.get_session() as session:
+        conn = session.connection()
+        for r in raw.itertuples():
+            conn.execute(stmt, {
+                "ts_code": ts_code, "trade_date": str(r.trade_date),
+                "open": float(r.open) if r.open == r.open else None,
+                "high": float(r.high) if r.high == r.high else None,
+                "low": float(r.low) if r.low == r.low else None,
+                "close": float(r.close) if r.close == r.close else None,
+                "pre_close": float(r.pre_close) if r.pre_close == r.pre_close else None,
+                "pct_chg": float(r.pct_chg) if r.pct_chg == r.pct_chg else None,
+                "vol": float(r.vol) if r.vol == r.vol else None,
+                "amount": float(r.amount) if r.amount == r.amount else None,
+            })
+        session.commit()
+
+
+@router.get(
+    "/index-risk-curve",
+    response_model=IndexRiskCurveResponse,
+    responses={500: {"model": ErrorResponse}},
+    summary="市场风控曲线：市场级风控值（MACD金叉分段/多头宽度/波动/动量多成分加权）+ 20日跑赢上证个股占比 + 上证指数",
+)
+def get_index_risk_curve() -> IndexRiskCurveResponse:
+    """市场风控两条曲线（指数级，与机会风险面板的逐股口径互补）。
+
+    红线=风控值：市场级 5 成分加权（MACD 金叉占比分段线性原始值/DIF>0 占比/ATR5 波动/20日动量），
+    权重经参考全曲线（原图像素提取 233 锚点）峰谷加权 NNLS 拟合（参数见模块常量，勿随意改动）；
+    黄线=跑赢市场家数占比：过去 20 个交易日累计收益跑赢上证的个股占比（贝塔与阿尔法口径）。
+    结果缓存 10 分钟；个股部分首次计算约 10-20 秒（约 240 万行 stock_daily）。
+    """
+    import time as _time
+
+    import pandas as _pd
+
+    from src.storage import DatabaseManager
+
+    ts_code = "000001.SH"
+    db = DatabaseManager()
+    _ensure_irc_index_history(db)
+
+    with db.get_session() as session:
+        conn = session.connection()
+        idx_rows = conn.execute(text(
+            "SELECT trade_date, high, low, close FROM index_daily "
+            "WHERE ts_code=:ts ORDER BY trade_date"
+        ), {"ts": ts_code}).fetchall()
+        session.commit()
+    if not idx_rows:
+        raise HTTPException(status_code=404, detail={"error": "not_found", "message": f"index_daily 无 {ts_code} 数据"})
+
+    idx = _pd.DataFrame(idx_rows, columns=["td", "high", "low", "close"])
+    d_raw = idx["td"].astype(str)
+    idx["date"] = d_raw.str.slice(0, 4) + "-" + d_raw.str.slice(4, 6) + "-" + d_raw.str.slice(6, 8)
+    latest_str = idx["date"].iloc[-1]
+    cached = _IRC_CACHE.get(latest_str)
+    if cached is not None and _time.time() - cached[0] < _IRC_CACHE_TTL:
+        return cached[1]
+
+    close = idx["close"].astype(float)
+    prev = close.shift(1)
+    tr = _pd.concat(
+        [idx["high"].astype(float) - idx["low"].astype(float),
+         (idx["high"].astype(float) - prev).abs(),
+         (idx["low"].astype(float) - prev).abs()],
+        axis=1,
+    ).max(axis=1)
+
+    # ── 黄线与红线共用：个股数据中间结果（stock_daily 最新日期为缓存 key） ──
+    with db.get_session() as session:
+        conn = session.connection()
+        smax_str = str(conn.execute(text("SELECT MAX(date) FROM stock_daily")).scalar() or "")
+        session.commit()
+    stock_n_latest = 0
+    outperform_by_date: dict[str, float] = {}
+    m = _IRC_STOCK_M.get(smax_str)
+    if m is None:
+        with db.get_session() as session:
+            conn = session.connection()
+            sdf = _pd.read_sql(
+                text("SELECT code, date, close FROM stock_daily WHERE date >= :d ORDER BY code, date"),
+                conn,
+                params={"d": _IRC_STOCK_START},
+            )
+            try:
+                adj = _pd.read_sql(
+                    text("SELECT code, trade_date, adj_factor FROM stock_adj_factor WHERE trade_date >= :d"),
+                    conn,
+                    params={"d": _IRC_STOCK_START},
+                )
+            except Exception:
+                adj = _pd.DataFrame(columns=["code", "trade_date", "adj_factor"])
+            session.commit()
+        if not sdf.empty:
+            sdf["date"] = sdf["date"].astype(str).str.slice(0, 10)
+            if not adj.empty:
+                adj = adj.rename(columns={"trade_date": "date"})
+                adj["date"] = adj["date"].astype(str).str.slice(0, 10)
+                sdf = sdf.merge(adj, on=["code", "date"], how="left")
+            else:
+                sdf["adj_factor"] = None
+            sdf["adj_factor"] = sdf["adj_factor"].fillna(1.0)
+            sdf["close"] = sdf["close"].astype(float) * sdf["adj_factor"].astype(float)
+            g = sdf.groupby("code", sort=False)
+            stock_r = g["close"].transform(lambda s: s.pct_change(_IRC_OUT_WIN)) * 100
+            m = _pd.DataFrame({"date": sdf["date"], "stock_r": stock_r}).dropna(subset=["stock_r"])
+            _IRC_STOCK_M.clear()
+            _IRC_STOCK_M[smax_str] = m
+    if m is not None and not m.empty:
+        idx_close_s = _pd.Series(close.values, index=idx["date"].values)
+        idx_win = (idx_close_s / idx_close_s.shift(_IRC_OUT_WIN) - 1) * 100
+        idx_r = m["date"].map(idx_win)
+        cmp_ok = idx_r.notna()
+        d_ok = m["date"][cmp_ok]
+        n_cnt = d_ok.value_counts()
+        # 剔除数据覆盖不全的脏日子（回填残留仅个位数股票）
+        ratio = (m["stock_r"] > idx_r)[cmp_ok].groupby(d_ok).mean() * 100
+        valid = n_cnt >= 1000
+        ratio = ratio[valid]
+        if valid.any() and len(ratio.index) > 0:
+            stock_n_latest = int(n_cnt[ratio.index[-1]])
+        outperform_by_date = {str(k): round(float(v), 2) for k, v in ratio.items()}
+
+    # ── 红线 v5：MACD 金叉宽度（分段线性原始值）+ DIF>0 占比 + 宽度/波动/动量（NNLS 拟合参考全曲线，权重见模块常量） ──
+    def _irc_pct(s, r: int):
+        """滚动历史百分位（0-100），min_periods=r//2 与拟合口径一致。"""
+        return s.rolling(r, min_periods=max(1, r // 2)).rank(pct=True) * 100
+
+    # 成分：全市场 MACD 金叉占比 / DIF>0 占比（v5.1：站上20日线占比经留一检验无增量已移除，KDJ 因子同理）
+    mks = _IRC_MACD_KS.get(smax_str)
+    if mks is None:
+        with db.get_session() as session:
+            mcc = session.connection()
+            mdf = _pd.read_sql(
+                text("SELECT code, date, close FROM stock_daily "
+                     "WHERE code NOT LIKE 'HK%' AND code NOT LIKE '%.HK' AND date >= :d "
+                     "ORDER BY code, date"),
+                mcc, params={"d": _IRC_MACD_START}, parse_dates=["date"],
+            )
+            session.commit()
+        if mdf.empty:
+            mks = _pd.DataFrame({"gold_pct": [], "difpos_pct": []})
+        else:
+            mg = mdf.groupby("code", sort=False)
+            ema12 = mg["close"].transform(lambda x: x.ewm(span=12, adjust=False).mean())
+            ema26 = mg["close"].transform(lambda x: x.ewm(span=26, adjust=False).mean())
+            dif = ema12 - ema26
+            dea = dif.groupby(mdf["code"], sort=False).transform(lambda x: x.ewm(span=9, adjust=False).mean())
+            mdf["gold"] = (dif > dea).astype("int8")
+            mdf["dpos"] = (dif > 0).astype("int8")
+            mdf["date"] = mdf["date"].dt.strftime("%Y-%m-%d")
+            mks = _pd.DataFrame({
+                "gold_pct": mdf.groupby("date")["gold"].mean() * 100,
+                "difpos_pct": mdf.groupby("date")["dpos"].mean() * 100,
+            }).reindex(idx["date"].values).ffill().reset_index(drop=True)
+        _IRC_MACD_KS.clear()
+        _IRC_MACD_KS[smax_str] = mks
+
+    ret1 = close.pct_change()
+    f_mom20 = _irc_pct(((close / close.shift(20) - 1) * 100).fillna(0), 60)
+    f_atr5 = _irc_pct((tr.rolling(5, min_periods=3).mean() / close * 100).fillna(0), 60)
+    if len(mks):
+        gold_raw_s = mks["gold_pct"].fillna(50)
+        f_dpos = _irc_pct(mks["difpos_pct"].fillna(50), 150)
+        f_gold_lo = gold_raw_s.clip(upper=_IRC_GOLD_KNEE)                      # 低段（≤45）：斜率 = w["gold"]
+        f_gold_hi = _IRC_GOLD_RATIO * (gold_raw_s - _IRC_GOLD_KNEE).clip(lower=0)  # 高段（>45）：斜率 ×2.5 更陡
+    else:
+        f_dpos = f_gold_lo = f_gold_hi = 0
+
+    raw = (_IRC_W["mom20"] * f_mom20
+           + _IRC_W["atr5"] * f_atr5
+           + _IRC_W["dif_pos"] * f_dpos
+           + _IRC_W["gold"] * (f_gold_lo + f_gold_hi))
+    risk = (_IRC_A * raw + _IRC_B).clip(0, 100)
+
+    # ── 组装（以指数交易日历为准） ──
+    prev_close = close.shift(1)
+    sh_pct = (close / prev_close - 1) * 100
+    risk_by_date = {d: (round(float(v), 2) if v == v else None) for d, v in zip(idx["date"], risk)}
+    points: list[IndexRiskCurvePoint] = []
+    for i, d in enumerate(idx["date"]):
+        points.append(IndexRiskCurvePoint(
+            date=d,
+            risk=risk_by_date.get(d),
+            outperform=outperform_by_date.get(d),
+            sh_close=round(float(close.iloc[i]), 2) if close.iloc[i] == close.iloc[i] else None,
+            sh_pct=round(float(sh_pct.iloc[i]), 2) if i > 0 and sh_pct.iloc[i] == sh_pct.iloc[i] else None,
+        ))
+
+    resp = IndexRiskCurveResponse(
+        latest_date=latest_str,
+        stock_n=stock_n_latest,
+        risk_note=_IRC_RISK_NOTE,
+        out_note=_IRC_OUT_NOTE,
+        points=points,
+    )
+    # 清理过期日期缓存（保留最新交易日条目）
+    for k in [k for k in _IRC_CACHE if k != latest_str]:
+        _IRC_CACHE.pop(k, None)
+    _IRC_CACHE[latest_str] = (_time.time(), resp)
     return resp

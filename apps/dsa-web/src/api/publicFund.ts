@@ -351,6 +351,31 @@ export async function fetchNavDeviationScatter(): Promise<PublicFundNavDevScatte
   return resp.data;
 }
 
+// ── 单只基金净值走势（基金全量展开行图表） ──────────────────────────
+
+export type FundNavHistoryItem = {
+  nav_date: string;
+  unit_nav: number | null; // 单位净值
+  accum_nav: number | null; // 累计净值
+  adj_nav: number | null; // 复权净值（分红再投资口径）
+  pct: number | null; // 当日涨跌 %（复权净值环比，口径异常置空）
+};
+
+export type FundNavHistoryResponse = {
+  ts_code: string;
+  latest_nav_date: string;
+  total: number;
+  items: FundNavHistoryItem[]; // nav_date 升序
+};
+
+export async function fetchFundNavHistory(tsCode: string, days = 750): Promise<FundNavHistoryResponse> {
+  const resp = await apiClient.get<FundNavHistoryResponse>('/api/v1/public-fund/fund-nav-history', {
+    params: { ts_code: tsCode, days },
+    timeout: 30_000,
+  });
+  return resp.data;
+}
+
 export async function fetchNavOverview(
   page = 1,
   pageSize = 50,
@@ -709,6 +734,30 @@ export async function fetchStockKdjRecommend(date?: string): Promise<StockKdjRec
   const resp = await apiClient.get<StockKdjRecommendResponse>('/api/v1/market/stock-kdj-recommend', {
     params: date ? { date } : undefined,
     timeout: 120_000,
+  });
+  return resp.data;
+}
+
+// ── 市场风控曲线：所选指数级风控值 + 20日跑赢该指数个股占比 + 指数收盘 ──
+export type IndexRiskCurvePoint = {
+  date: string;
+  risk?: number | null; // 红线：指数级风控值 0-100
+  outperform?: number | null; // 黄线：20日跑赢上证个股占比 %
+  sh_close?: number | null;
+  sh_pct?: number | null;
+};
+
+export type IndexRiskCurveResponse = {
+  latest_date: string;
+  stock_n: number; // 最新日参与黄线统计的个股数
+  risk_note: string;
+  out_note: string;
+  points: IndexRiskCurvePoint[];
+};
+
+export async function fetchIndexRiskCurve(): Promise<IndexRiskCurveResponse> {
+  const resp = await apiClient.get<IndexRiskCurveResponse>('/api/v1/market/index-risk-curve', {
+    timeout: 120_000, // 冷缓存首次计算约 10-20 秒（stock_daily 百万行级）
   });
   return resp.data;
 }

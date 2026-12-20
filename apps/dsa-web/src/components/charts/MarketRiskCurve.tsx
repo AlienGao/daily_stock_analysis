@@ -1,0 +1,457 @@
+// 市场风控曲线：市场级风控值（红线）+ 20日跑赢上证个股占比（黄线）+ 上证指数（右轴灰线）
+// 红线 = MACD金叉占比原始值分段线性(≤45/＞45两段斜率 0.47/1.19，低位不平缓、高位更陡) + ATR5波动 + DIF>0占比 + 20日动量，
+//        五类成分加权（权重经参考全曲线像素提取锚点峰谷加权 NNLS 拟合；留一检验：KDJ 与站上20日线占比无增量，已移除；
+//        MACD 参数扫描确认标准 (12,26,9) 最优，DIF>0 占比百分位窗口 150 日最优，纯 MACD 方案 8.71 明显劣于 5 成分）
+// 黄线 = 过去 20 个交易日累计收益跑赢上证指数的个股占比（「贝塔与阿尔法」口径，衡量赚钱效应宽度）
+import type React from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
+import { Card, Spin } from 'antd';
+import { Loader2, RefreshCw, TrendingUp } from 'lucide-react';
+import * as echarts from 'echarts/core';
+import { LineChart } from 'echarts/charts';
+import {
+  GridComponent,
+  DataZoomComponent,
+  TooltipComponent,
+  LegendComponent,
+} from 'echarts/components';
+import { CanvasRenderer } from 'echarts/renderers';
+import { fetchIndexRiskCurve, type IndexRiskCurveResponse } from '../../api/publicFund';
+
+echarts.use([CanvasRenderer, LineChart, GridComponent, DataZoomComponent, TooltipComponent, LegendComponent]);
+
+const RISK_COLOR = '#f43f5e'; // 风控值红
+const OUT_COLOR = '#facc15'; // 跑赢占比黄
+const SH_COLOR = '#94a3b8'; // 上证灰
+
+type RangeKey = '1m' | '3m' | '1y' | '3y';
+const RANGE_DAYS: Record<RangeKey, number> = { '1m': 31, '3m': 92, '1y': 366, '3y': 1096 };
+const RANGE_LABEL: Record<RangeKey, string> = { '1m': '1月', '3m': '3月', '1y': '1年', '3y': '3年' };
+
+// 曲线下方说明卡的小节标题
+const NoteSection: React.FC<{ color: string; title: string }> = ({ color, title }) => (
+  <div className="flex items-center gap-1.5 text-xs font-semibold" style={{ color }}>
+    <span className="inline-block h-1.5 w-4 rounded-full" style={{ background: color }} />
+    {title}
+  </div>
+);
+
+const MarketRiskCurve: React.FC = () => {
+  const containerRef = useRef<HTMLDivElement>(null);
+  const chartRef = useRef<echarts.ECharts | null>(null);
+  const [data, setData] = useState<IndexRiskCurveResponse | null>(null);
+  const [loading, setLoading] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [range, setRange] = useState<RangeKey>('1y');
+  const [showPhases, setShowPhases] = useState(true);
+
+  const load = async () => {
+    setLoading(true);
+    try {
+      const resp = await fetchIndexRiskCurve();
+      setData(resp);
+      setError(null);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : '加载失败');
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  useEffect(() => {
+    void load();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  // 仅展示近 3 年（更早的数据留在后端仅作百分位预热，前端窗口不放开）
+  const pts = useMemo(() => {
+    const all = data?.points ?? [];
+    if (!all.length) return [];
+    const lastD = all[all.length - 1].date;
+    const cutoff = new Date(new Date(`${lastD}T00:00:00`).getTime() - RANGE_DAYS['3y'] * 86400_000)
+      .toISOString()
+      .slice(0, 10);
+    const si = all.findIndex((p) => p.date >= cutoff);
+    return si < 0 ? all : all.slice(si);
+  }, [data]);
+
+  // 当前时间范围的起始日期（dataZoom 预设窗口）
+  const rangeWindow = useMemo(() => {
+    if (!pts.length) return null;
+    const lastDate = pts[pts.length - 1].date;
+    const startFrom = new Date(new Date(`${lastDate}T00:00:00`).getTime() - RANGE_DAYS[range] * 86400_000)
+      .toISOString()
+      .slice(0, 10);
+    const si = pts.findIndex((p) => p.date >= startFrom);
+    return { start: si < 0 ? pts[0].date : pts[si].date, end: lastDate };
+  }, [pts, range]);
+
+  // 有效值统计（红线/黄线在预热期外才有值）
+  const validPts = useMemo(() => pts.filter((p) => p.risk != null && p.outperform != null), [pts]);
+  const last = validPts.length ? validPts[validPts.length - 1] : null;
+  const lastIdx = last ? pts.indexOf(last) : -1;
+  const riskColor = last?.risk != null
+    ? last.risk >= 80 ? '#ef4444' : last.risk >= 60 ? '#f97316' : last.risk >= 40 ? '#eab308' : '#22c55e'
+    : '#e2e8f0';
+
+  // 风控值上升阶段：5 日平滑 + zigzag 拐点（回撤 ≥8 分确认峰，反弹 ≥8 分确认谷），谷→峰为一段
+  // 每段标注对应上证区间涨跌幅（A股配色：涨红/跌绿）；尾部未确认段（正处上升中）也纳入
+  const rallyPhases = useMemo(() => {
+    const arr = pts
+      .map((p) => ({ date: p.date, risk: p.risk, sh: p.sh_close }))
+      .filter((d): d is { date: string; risk: number; sh: number } => d.risk != null && d.sh != null);
+    if (arr.length < 40) return [];
+    const n = arr.length;
+    const sm = arr.map((_, k) => {
+      const a = Math.max(0, k - 2);
+      const b = Math.min(n - 1, k + 2);
+      let s = 0;
+      for (let j = a; j <= b; j++) s += arr[j].risk;
+      return s / (b - a + 1);
+    });
+    const DELTA = 15; // 折返 ≥15 分才算拐点，只保留主要上升波段（近 1 年约 8 段）
+    const segs: { si: number; ei: number }[] = [];
+    let mode: 'up' | 'down' = 'down';
+    let lo = 0;
+    let hi = 0;
+    for (let k = 1; k < n; k++) {
+      const v = sm[k];
+      if (mode === 'down') {
+        if (v < sm[lo]) lo = k;
+        else if (v >= sm[lo] + DELTA) { mode = 'up'; hi = k; }
+      } else {
+        if (v > sm[hi]) hi = k;
+        else if (v <= sm[hi] - DELTA) { segs.push({ si: lo, ei: hi }); mode = 'down'; lo = k; }
+      }
+    }
+    if (mode === 'up') segs.push({ si: lo, ei: hi }); // 尾部仍在上升、峰未确认
+    return segs.map(({ si, ei }) => ({
+      start: arr[si].date,
+      end: arr[ei].date,
+      pct: (arr[ei].sh / arr[si].sh - 1) * 100,
+    }));
+  }, [pts]);
+
+  // 近一年分位：每个点取过去 366 天（含当日）窗口内的有效值，计算当前值所处的分位（0-100）
+  // 样本不足 30 个（预热期附近）不展示，返回 null
+  const pctRank = useMemo(() => {
+    const n = pts.length;
+    const times = pts.map((p) => new Date(`${p.date}T00:00:00`).getTime());
+    const riskRank: (number | null)[] = new Array<number | null>(n).fill(null);
+    const outRank: (number | null)[] = new Array<number | null>(n).fill(null);
+    for (let i = 0; i < n; i++) {
+      const cutoff = times[i] - RANGE_DAYS['1y'] * 86400_000;
+      const rVals: number[] = [];
+      const oVals: number[] = [];
+      for (let j = i; j >= 0 && times[j] >= cutoff; j--) {
+        if (pts[j].risk != null) rVals.push(pts[j].risk as number);
+        if (pts[j].outperform != null) oVals.push(pts[j].outperform as number);
+      }
+      if (rVals.length >= 30 && pts[i].risk != null) {
+        const v = pts[i].risk as number;
+        riskRank[i] = (rVals.filter((x) => x <= v).length / rVals.length) * 100;
+      }
+      if (oVals.length >= 30 && pts[i].outperform != null) {
+        const v = pts[i].outperform as number;
+        outRank[i] = (oVals.filter((x) => x <= v).length / oVals.length) * 100;
+      }
+    }
+    return { riskRank, outRank };
+  }, [pts]);
+
+  // 括号内仅展示分位百分数（如 87%），无文字说明
+  const rankStr = (r: number | null | undefined) => (r != null ? `${Math.round(r)}%` : '—');
+
+  const option = useMemo(() => {
+    if (!pts.length) return null;
+    const dates = pts.map((p) => p.date);
+    return {
+      grid: { left: 52, right: 64, top: 32, bottom: 56 },
+      legend: {
+        top: 0,
+        textStyle: { fontSize: 12 },
+        itemWidth: 14,
+        data: ['风控值', '跑赢市场家数占比', '上证指数'],
+      },
+      tooltip: {
+        trigger: 'axis',
+        confine: true,
+        backgroundColor: 'rgba(15,20,30,0.95)',
+        borderColor: 'rgba(255,255,255,0.15)',
+        textStyle: { color: '#e2e8f0', fontSize: 12 },
+        formatter: (params: unknown) => {
+          const arr = (params as { name: string; value: number | null; seriesName: string }[]).filter(
+            (q) => q.value != null,
+          );
+          const idx = dates.indexOf(arr[0]?.name ?? '');
+          const p = pts[idx];
+          const rr = idx >= 0 ? pctRank.riskRank[idx] : null;
+          const oo = idx >= 0 ? pctRank.outRank[idx] : null;
+          const row = (name: string, color: string, val: string) =>
+            `<div>${name} <span style="color:${color};font-weight:600">${val}</span></div>`;
+          let html = `<div style="font-weight:600;margin-bottom:4px">${arr[0]?.name ?? ''}</div>`;
+          for (const q of arr) {
+            if (q.seriesName === '风控值') html += row('风控值', RISK_COLOR, `${q.value!.toFixed(2)}（${rankStr(rr)}）`);
+            else if (q.seriesName === '跑赢市场家数占比') html += row('跑赢市场家数占比', OUT_COLOR, `${q.value!.toFixed(2)}%（${rankStr(oo)}）`);
+            else if (q.seriesName === '上证指数') {
+              const pct = p?.sh_pct;
+              const pctHtml = pct != null
+                ? ` <span style="color:${pct >= 0 ? '#f87171' : '#4ade80'};font-size:11px">（${pct >= 0 ? '+' : ''}${pct.toFixed(2)}%）</span>`
+                : '';
+              html += row('上证指数', '#fde68a', `${q.value!.toFixed(2)}${pctHtml}`);
+            }
+          }
+          return html;
+        },
+      },
+      xAxis: {
+        type: 'category',
+        data: dates,
+        axisLabel: { fontSize: 10, formatter: (v: string) => v.slice(2) },
+        boundaryGap: false,
+      },
+      yAxis: [
+        {
+          type: 'value',
+          name: '0-100',
+          nameTextStyle: { fontSize: 10, color: '#64748b' },
+          min: 0,
+          max: 100,
+          axisLabel: { fontSize: 10 },
+          splitLine: { lineStyle: { color: 'rgba(255,255,255,0.08)' } },
+        },
+        {
+          type: 'value',
+          name: '上证指数',
+          nameTextStyle: { fontSize: 10, color: '#64748b' },
+          scale: true,
+          axisLabel: { fontSize: 10, formatter: (v: number) => Math.round(v).toLocaleString('zh-CN') },
+          splitLine: { show: false },
+        },
+      ],
+      dataZoom: [
+        { type: 'inside', startValue: rangeWindow?.start, endValue: rangeWindow?.end },
+        {
+          type: 'slider',
+          height: 18,
+          bottom: 8,
+          startValue: rangeWindow?.start,
+          endValue: rangeWindow?.end,
+          labelFormatter: (v: string | number) => String(v).slice(2),
+        },
+      ],
+      series: [
+        {
+          name: '风控值',
+          type: 'line',
+          yAxisIndex: 0,
+          data: pts.map((p) => p.risk),
+          symbol: 'none',
+          connectNulls: true,
+          lineStyle: { color: RISK_COLOR, width: 1.8 },
+          itemStyle: { color: RISK_COLOR },
+          z: 3,
+          // 风控值上升阶段的背景标注：区间内上证涨跌幅，涨红/跌绿
+          markArea: showPhases && rallyPhases.length ? {
+            silent: true,
+            data: rallyPhases.map((s) => {
+              const up = s.pct >= 0;
+              return [
+                {
+                  xAxis: s.start,
+                  itemStyle: { color: up ? 'rgba(244,63,94,0.10)' : 'rgba(34,197,94,0.12)' },
+                  label: {
+                    show: true,
+                    formatter: `${up ? '+' : ''}${s.pct.toFixed(1)}%`,
+                    color: up ? '#f87171' : '#4ade80',
+                    fontSize: 10,
+                    position: 'insideTop',
+                    distance: 3,
+                  },
+                },
+                { xAxis: s.end },
+              ];
+            }),
+          } : undefined,
+        },
+        {
+          name: '跑赢市场家数占比',
+          type: 'line',
+          yAxisIndex: 0,
+          data: pts.map((p) => p.outperform),
+          symbol: 'none',
+          connectNulls: true,
+          lineStyle: { color: OUT_COLOR, width: 1.4 },
+          itemStyle: { color: OUT_COLOR },
+          z: 2,
+        },
+        {
+          name: '上证指数',
+          type: 'line',
+          yAxisIndex: 1,
+          data: pts.map((p) => p.sh_close),
+          symbol: 'none',
+          connectNulls: true,
+          lineStyle: { color: SH_COLOR, width: 1.1, opacity: 0.65 },
+          itemStyle: { color: SH_COLOR, opacity: 0.65 },
+          z: 1,
+        },
+      ],
+    };
+  }, [pts, rangeWindow, showPhases, rallyPhases, pctRank]);
+
+  useEffect(() => {
+    if (!containerRef.current) return;
+    if (!chartRef.current) {
+      chartRef.current = echarts.init(containerRef.current);
+    }
+    if (option) {
+      chartRef.current.setOption(option, true);
+    }
+  }, [option]);
+
+  useEffect(() => {
+    const onResize = () => chartRef.current?.resize();
+    window.addEventListener('resize', onResize);
+    return () => {
+      window.removeEventListener('resize', onResize);
+      chartRef.current?.dispose();
+      chartRef.current = null;
+    };
+  }, []);
+
+  const rangeButtons = (
+    <div className="flex overflow-hidden rounded-md border border-white/10">
+      {(Object.keys(RANGE_LABEL) as RangeKey[]).map((k) => (
+        <button
+          key={k}
+          onClick={() => setRange(k)}
+          className="px-2 py-0.5 text-[11px]"
+          style={{
+            color: range === k ? '#e2e8f0' : '#94a3b8',
+            background: range === k ? 'rgba(255,255,255,0.12)' : 'transparent',
+          }}
+        >
+          {RANGE_LABEL[k]}
+        </button>
+      ))}
+    </div>
+  );
+
+  return (
+    <div className="flex flex-col gap-3">
+      <Card>
+        <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
+          <div className="flex flex-wrap items-center gap-x-4 gap-y-1">
+            <span className="text-sm font-semibold text-foreground">市场风控曲线</span>
+            {last && (
+              <span className="text-xs text-secondary-text">
+                最新（{last.date}）：风控值{' '}
+                <span className="font-mono font-bold" style={{ color: riskColor }}>{last.risk?.toFixed(1)}</span>
+                （{rankStr(lastIdx >= 0 ? pctRank.riskRank[lastIdx] : null)}）
+                {' '}· 跑赢占比{' '}
+                <span className="font-mono font-bold" style={{ color: OUT_COLOR }}>{last.outperform?.toFixed(1)}%</span>
+                （{rankStr(lastIdx >= 0 ? pctRank.outRank[lastIdx] : null)}）
+                {last.sh_close != null && (
+                  <>
+                    {' '}· 上证{' '}
+                    <span className="font-mono" style={{ color: '#fde68a' }}>{last.sh_close.toFixed(2)}</span>
+                    {last.sh_pct != null && (
+                      <span style={{ color: last.sh_pct >= 0 ? '#f87171' : '#4ade80' }}>
+                        （{last.sh_pct >= 0 ? '+' : ''}{last.sh_pct.toFixed(2)}%）
+                      </span>
+                    )}
+                  </>
+                )}
+              </span>
+            )}
+          </div>
+          <div className="flex items-center gap-2">
+            <button
+              onClick={() => setShowPhases((v) => !v)}
+              className="flex items-center gap-1 text-[11px]"
+              style={{ color: showPhases ? '#f43f5e' : '#94a3b8' }}
+              title="风控值上升阶段对应上证指数涨跌幅（涨红/跌绿背景）"
+            >
+              <TrendingUp className="h-3 w-3" />
+              阶段涨跌{showPhases ? ' ✓' : ''}
+            </button>
+            {rangeButtons}
+            <button
+              onClick={() => void load()}
+              className="flex items-center gap-1 text-[11px] text-secondary-text hover:text-foreground"
+            >
+              <RefreshCw className={`h-3 w-3 ${loading ? 'animate-spin' : ''}`} />
+              刷新
+            </button>
+          </div>
+        </div>
+
+        {error ? (
+          <div className="flex items-center gap-1.5 py-6 text-xs text-tertiary-text">
+            <Loader2 className="h-3.5 w-3.5" />
+            加载失败：{error}
+          </div>
+        ) : loading && !data ? (
+          <div className="flex items-center justify-center py-10 text-xs text-secondary-text">
+            <Spin size="small" className="mr-2" />
+            市场风控曲线计算中（首次约 10-20 秒，之后 10 分钟缓存秒回）…
+          </div>
+        ) : (
+          <div ref={containerRef} className="h-[420px] w-full" />
+        )}
+      </Card>
+
+      {/* 曲线含义和公式 */}
+      <Card>
+        <div className="space-y-3 text-xs leading-relaxed text-secondary-text">
+          <div className="text-sm font-semibold text-foreground">曲线含义与公式</div>
+
+          <div className="space-y-1.5">
+            <NoteSection color={RISK_COLOR} title="红线：风控值（市场级风险评分）" />
+            <p>
+              衡量「当前市场环境有多危险」，0~100，越高越危险。以全市场 MACD 金叉宽度为核心（原始值按 ≤45/＞45
+              分段线性：低位灵敏、高位陡峭，提供全量程振幅），叠加多头排列宽度与指数波动、动量，加权合成
+              （成分经留一检验逐一筛选，KDJ 与站上 20 日线占比无增量已移除）：
+            </p>
+            <div className="rounded-md border border-white/10 bg-black/20 px-3 py-2 font-mono text-[11px] text-foreground">
+              风控值 = 0.47×MACD金叉占比(≤45段) + 1.19×MACD金叉占比(&gt;45段)
+              <br />
+              {' '}+ 0.15×ATR5波动 + 0.18×DIF&gt;0占比 + 0.05×20日动量
+            </div>
+            <ul className="ml-4 list-disc space-y-0.5">
+              <li><span className="text-foreground">MACD 金叉占比原始值·分段（0.47/1.19）</span>：全市场 DIF&gt;DEA（金叉状态）个股占比直接使用、在 45 处折成两段斜率——低位灵敏（磨底期也能反映改善）、高位陡峭（普涨时风险尖峰迅速抬升）。是曲线振幅的主要来源</li>
+              <li><span className="text-foreground">ATR5 波动（0.15）</span>：ATR(5)/收盘价 → 60 日百分位。短窗急涨急跌都会快速推高风险（如 5 月中旬冲高回落段）。留一检验中增量最大的成分（+0.89）</li>
+              <li><span className="text-foreground">DIF&gt;0 占比（0.18）</span>：全市场 MACD DIF 在零轴上方的个股占比 → 150 日百分位。多头排列越普遍风险越高（增量 +0.34；窗口经扫描 60-180 天，150 最优）</li>
+              <li><span className="text-foreground">20 日动量（0.05）</span>：指数近 20 天涨幅 → 60 日百分位。涨得越快越危险（弱增量 +0.07，保留）</li>
+            </ul>
+          </div>
+
+          <div className="space-y-1.5">
+            <NoteSection color={OUT_COLOR} title="黄线：跑赢市场家数占比（市场宽度）" />
+            <p>
+              过去 20 个交易日里，累计收益跑赢上证指数的个股占全市场的百分比。比如 73.8% =
+              约四分之三的股票最近 20 天涨幅超过上证指数本身（有效样本 ≥1000 只）。
+            </p>
+            <ul className="ml-4 list-disc space-y-0.5">
+              <li><span className="text-foreground">黄线高</span>：普涨行情，钱分散在大多数股票里，赚钱效应好</li>
+              <li><span className="text-foreground">黄线低</span>：指数可能还在涨，但只有少数权重股在拉（「赚了指数不赚钱」）</li>
+              <li><span className="text-foreground">黄线从低位急拉</span>：行情从「少数股拉动」切换成「全面开花」，往往是个股层面行情启动的信号</li>
+            </ul>
+          </div>
+
+          <div className="space-y-1.5">
+            <NoteSection color="#38bdf8" title="两条线配合看" />
+            <ul className="ml-4 list-disc space-y-0.5">
+              <li>红线冲高 + 黄线急跌 → 指数虚涨，风险在积累</li>
+              <li>红线回落 + 黄线急升 → 指数降温但个股普涨，健康轮动</li>
+              <li>红线 &gt;80 为三重高位区（亢奋+高波动+接近高点），历史上易出现回调；&lt;30 为冰点区，反而常是底部区域</li>
+            </ul>
+          </div>
+        </div>
+      </Card>
+    </div>
+  );
+};
+
+export default MarketRiskCurve;
