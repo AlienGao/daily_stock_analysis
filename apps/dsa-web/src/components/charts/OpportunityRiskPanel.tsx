@@ -30,10 +30,10 @@ type RangeKey = '1m' | '3m' | '1y' | '3y';
 const RANGE_DAYS: Record<RangeKey, number> = { '1m': 31, '3m': 92, '1y': 366, '3y': 1096 };
 const RANGE_LABEL: Record<RangeKey, string> = { '1m': '1月', '3m': '3月', '1y': '1年', '3y': '3年' };
 
-// 风险值上升段识别（之字转折）：基于传入序列（平滑后），升幅 ≥2 个百分点才确认一段
-// （过滤小幅抖动）；返回上升段 [低点序号, 高点序号] 列表；末尾仍在上升的段框到最后一点
+// 之字转折段识别：基于传入序列（平滑后），幅度 ≥2 个百分点才确认一段（过滤小幅抖动）。
+// 返回上升段（低→高）与下降段（高→低）列表；末尾仍在延伸的趋势段框到最后一点
 const RISE_TH = 2;
-const findRisingSegments = (vals: (number | null)[]): { a: number; b: number }[] => {
+const findZigzagSegments = (vals: (number | null)[]): { rise: { a: number; b: number }[]; fall: { a: number; b: number }[] } => {
   const zig: { idx: number; kind: 'L' | 'H' }[] = [];
   let trend: 0 | 1 | -1 = 0; // 0=未定 1=上升找高点 -1=下降找低点
   let ext = 0; // 当前趋势的极值候选
@@ -54,12 +54,15 @@ const findRisingSegments = (vals: (number | null)[]): { a: number; b: number }[]
       else if (v - ev >= RISE_TH) { zig.push({ idx: ext, kind: 'L' }); trend = 1; ext = i; }
     }
   }
-  const segs: { a: number; b: number }[] = [];
+  const rise: { a: number; b: number }[] = [];
+  const fall: { a: number; b: number }[] = [];
   for (let k = 0; k + 1 < zig.length; k++) {
-    if (zig[k].kind === 'L' && zig[k + 1].kind === 'H') segs.push({ a: zig[k].idx, b: zig[k + 1].idx });
+    if (zig[k].kind === 'L' && zig[k + 1].kind === 'H') rise.push({ a: zig[k].idx, b: zig[k + 1].idx });
+    else if (zig[k].kind === 'H' && zig[k + 1].kind === 'L') fall.push({ a: zig[k].idx, b: zig[k + 1].idx });
   }
-  if (trend === 1 && zig.length && zig[zig.length - 1].kind === 'L') segs.push({ a: zig[zig.length - 1].idx, b: ext });
-  return segs;
+  if (trend === 1 && zig.length && zig[zig.length - 1].kind === 'L') rise.push({ a: zig[zig.length - 1].idx, b: ext });
+  if (trend === -1 && zig.length && zig[zig.length - 1].kind === 'H') fall.push({ a: zig[zig.length - 1].idx, b: ext });
+  return { rise, fall };
 };
 
 // 板块切换：全市场 / 创业板 / 科创板（cyb/star 为板块成分股实时计算）
@@ -111,6 +114,8 @@ const OpportunityRiskPanel: React.FC = () => {
   const [range, setRange] = useState<RangeKey>('1y');
   const [board, setBoard] = useState<KdjBoard>('all');
   const [legendSelected, setLegendSelected] = useState<Record<string, boolean>>({});
+  // 段统计/背景展示模式：上升 / 下降（控制统计卡口径与背景框）
+  const [segMode, setSegMode] = useState<'rise' | 'fall'>('rise');
   // 手动拖动 dataZoom 后的实际显示窗口（null=跟随预设 range）；统计卡同步该窗口
   const [zoomIdx, setZoomIdx] = useState<{ a: number; b: number } | null>(null);
   // 各板块数据缓存（后端另有 30 分钟缓存，切换秒回）
@@ -176,14 +181,16 @@ const OpportunityRiskPanel: React.FC = () => {
   const effStart = zoomIdx ? Math.max(0, Math.min(zoomIdx.a, pts.length - 1)) : rangeStartIdx;
   const effEnd = zoomIdx ? Math.min(zoomIdx.b, pts.length - 1) : pts.length - 1;
 
-  // 风险上升统计看板：实际窗口内上升段交易日占比 + 上升段内指数累计涨幅（复利）
+  // 风险波动统计看板：实际窗口内段交易日占比 + 段内指数累计涨幅（复利），跟随段展示模式
   const riseStats = useMemo(() => {
     if (!pts.length) return null;
     const vals = smooth3(pts.map((p) => p.over_pct));
+    const { rise, fall } = findZigzagSegments(vals);
+    const segs = segMode === 'rise' ? rise : fall;
     let days = 0;
     let compound = 1;
     let segCount = 0;
-    for (const s of findRisingSegments(vals)) {
+    for (const s of segs) {
       const a = Math.max(s.a, effStart);
       const b = Math.min(s.b, effEnd);
       if (b < a) continue;
@@ -195,7 +202,7 @@ const OpportunityRiskPanel: React.FC = () => {
     }
     const total = effEnd - effStart + 1;
     return { pct: total > 0 ? days / total : 0, cum: (compound - 1) * 100, segCount };
-  }, [pts, effStart, effEnd]);
+  }, [pts, effStart, effEnd, segMode]);
   const option = useMemo(() => {
     if (!data || !pts.length) return null;
     const dates = pts.map((p) => p.date);
@@ -229,10 +236,11 @@ const OpportunityRiskPanel: React.FC = () => {
       flush();
     }
 
-    // 风险值上升段 → 背景框（识别算法见模块级 findRisingSegments，与顶部统计看板共用）：
-    // 段内指数上涨用红色背景，下跌用绿色背景（每段按指数涨跌分色）
-    const risingSegs = findRisingSegments(overSm);
-    const riskAreas = risingSegs.map((s) => {
+    // 风险值波动段 → 背景框（识别算法见模块级 findZigzagSegments，与顶部统计看板共用）：
+    // 按 segMode 展示上升/下降/全部/关闭；每段按段内指数涨跌分色（涨红 / 跌绿）
+    const { rise: risingSegs, fall: fallingSegs } = findZigzagSegments(overSm);
+    const activeSegs = segMode === 'rise' ? risingSegs : fallingSegs;
+    const riskAreas = activeSegs.map((s) => {
       const c0 = pts[s.a].sh_close;
       const c1 = pts[s.b].sh_close;
       const down = c0 != null && c1 != null && c0 > 0 && c1 < c0;
@@ -268,17 +276,20 @@ const OpportunityRiskPanel: React.FC = () => {
             const s = Math.max(0, Math.min(100, Math.round(50 + (p.under_pctile_1y - p.over_pctile_1y) / 2)));
             scoreHtml = `<span style="float:right;color:${GOLD};font-weight:600">${s}<span style="font-size:9px;font-weight:400;color:#94a3b8"> /100</span></span>`;
           }
-          // 悬停点落在风险上升段内时，附本段指数涨跌统计（段低点 → 段高点）
+          // 悬停点落在展示中的波动段内时，附本段指数涨跌统计（上升段：低→高；下降段：高→低）
           let segHtml = '';
           const hoverIdx = pts.findIndex((x) => x.date === p.date);
-          const seg = hoverIdx >= 0 ? risingSegs.find((s) => hoverIdx >= s.a && hoverIdx <= s.b) : undefined;
-          if (seg) {
-            const c0 = pts[seg.a].sh_close;
-            const c1 = pts[seg.b].sh_close;
+          const segHit = hoverIdx >= 0
+            ? (segMode === 'rise' ? risingSegs : fallingSegs).find((s) => hoverIdx >= s.a && hoverIdx <= s.b)
+            : undefined;
+          if (segHit) {
+            const isRise = segMode === 'rise';
+            const c0 = pts[segHit.a].sh_close;
+            const c1 = pts[segHit.b].sh_close;
             if (c0 != null && c1 != null && c0 > 0) {
               const chgPct = (c1 / c0 - 1) * 100;
-              const range = `（${pts[seg.a].date.slice(5)} → ${pts[seg.b].date.slice(5)}）`;
-              segHtml = `<div style="display:flex;justify-content:space-between;gap:18px;font-family:monospace;font-size:11px;line-height:1.8;border-top:1px solid rgba(255,255,255,0.12);margin-top:2px;padding-top:3px"><span>${sub(`本上升段${meta.indexName}`)}</span><span style="color:${chgPct >= 0 ? UP : DOWN};font-weight:600">${chgPct >= 0 ? '+' : ''}${chgPct.toFixed(2)}%${sub(range)}</span></div>`;
+              const range = `（${pts[segHit.a].date.slice(5)} → ${pts[segHit.b].date.slice(5)}）`;
+              segHtml = `<div style="display:flex;justify-content:space-between;gap:18px;font-family:monospace;font-size:11px;line-height:1.8;border-top:1px solid rgba(255,255,255,0.12);margin-top:2px;padding-top:3px"><span>${sub(`本${isRise ? '上升' : '下降'}段${meta.indexName}`)}</span><span style="color:${chgPct >= 0 ? UP : DOWN};font-weight:600">${chgPct >= 0 ? '+' : ''}${chgPct.toFixed(2)}%${sub(range)}</span></div>`;
             }
           }
           return `<div style="font-weight:600;margin-bottom:2px">${p.date}${scoreHtml}</div>`
@@ -323,7 +334,7 @@ const OpportunityRiskPanel: React.FC = () => {
           markArea: {
             silent: true,
             itemStyle: { color: 'rgba(239,68,68,0.09)' }, // 默认红色；每段按指数涨跌覆盖（跌=绿）
-            data: riskAreas, // 风险值上升段（升幅≥2pct，之字转折确认；段内指数跌为绿色）
+            data: riskAreas, // 风险值波动段（按 segMode 展示上升/下降/全部；段内指数跌为绿框）
           },
         },
         {
@@ -344,7 +355,7 @@ const OpportunityRiskPanel: React.FC = () => {
         },
       ],
     };
-  }, [data, range, legendSelected, board]);
+  }, [data, range, legendSelected, board, segMode]);
 
   useEffect(() => {
     if (!containerRef.current) return;
@@ -463,16 +474,16 @@ const OpportunityRiskPanel: React.FC = () => {
               sub={<>{chg(last?.under_pct, prev?.under_pct) ?? '--'} · 近一年分位 {underPctile == null ? '--' : `${underPctile.toFixed(1)}%`}</>}
             />
             <StatCard
-              label="风险上升时段占比"
+              label={segMode === 'fall' ? '风险下降时段占比' : '风险上升时段占比'}
               value={riseStats ? `${(riseStats.pct * 100).toFixed(1)}%` : '--'}
               valueColor={RISK_COLOR}
-              sub={`${pts[effStart]?.date ?? '--'} ~ ${pts[effEnd]?.date ?? '--'} · ${riseStats?.segCount ?? 0} 个上升段交易日`}
+              sub={`${pts[effStart]?.date ?? '--'} ~ ${pts[effEnd]?.date ?? '--'} · ${riseStats?.segCount ?? 0} 个${segMode === 'fall' ? '下降' : '上升'}段交易日`}
             />
             <StatCard
-              label="上升段指数累计涨幅"
+              label={segMode === 'fall' ? '下降段指数累计涨幅' : '上升段指数累计涨幅'}
               value={riseStats ? `${riseStats.cum >= 0 ? '+' : ''}${riseStats.cum.toFixed(2)}%` : '--'}
               valueColor={riseStats && riseStats.cum >= 0 ? UP : DOWN}
-              sub={`${pts[effStart]?.date ?? '--'} ~ ${pts[effEnd]?.date ?? '--'} · 各上升段指数收益（复利）`}
+              sub={`${pts[effStart]?.date ?? '--'} ~ ${pts[effEnd]?.date ?? '--'} · 各${segMode === 'fall' ? '下降' : '上升'}段指数收益（复利）`}
             />
           </div>
           {/* 板块切换 + 区间切换 */}
@@ -493,17 +504,34 @@ const OpportunityRiskPanel: React.FC = () => {
                 ))}
               </div>
             </div>
-            <div className="flex items-center gap-1 rounded-md border border-white/10 bg-black/20 p-0.5 text-xs">
-              {(['1m', '3m', '1y', '3y'] as RangeKey[]).map((k) => (
-                <button
-                  key={k}
-                  type="button"
-                  onClick={() => { setRange(k); setZoomIdx(null); }}
-                  className={`rounded px-2 py-0.5 ${range === k ? 'bg-white/15 font-medium text-foreground' : 'text-secondary-text hover:text-foreground'}`}
-                >
-                  {k === '1m' ? '1月' : k === '3m' ? '3月' : k === '1y' ? '1年' : '3年'}
-                </button>
-              ))}
+            <div className="flex items-center gap-2">
+              {/* 段展示模式：控制背景框 + 统计卡口径 */}
+              <div className="flex items-center gap-1 rounded-md border border-white/10 bg-black/20 p-0.5 text-xs">
+                <span className="px-1 text-tertiary-text">风险</span>
+                {([['rise', '上升'], ['fall', '下降']] as const).map(([k, label]) => (
+                  <button
+                    key={k}
+                    type="button"
+                    onClick={() => setSegMode(k)}
+                    className={`rounded px-2 py-0.5 ${segMode === k ? 'bg-white/15 font-medium text-foreground' : 'text-secondary-text hover:text-foreground'}`}
+                    title={k === 'rise' ? '统计/展示风险上升段' : '统计/展示风险下降段'}
+                  >
+                    {label}
+                  </button>
+                ))}
+              </div>
+              <div className="flex items-center gap-1 rounded-md border border-white/10 bg-black/20 p-0.5 text-xs">
+                {(['1m', '3m', '1y', '3y'] as RangeKey[]).map((k) => (
+                  <button
+                    key={k}
+                    type="button"
+                    onClick={() => { setRange(k); setZoomIdx(null); }}
+                    className={`rounded px-2 py-0.5 ${range === k ? 'bg-white/15 font-medium text-foreground' : 'text-secondary-text hover:text-foreground'}`}
+                  >
+                    {k === '1m' ? '1月' : k === '3m' ? '3月' : k === '1y' ? '1年' : '3年'}
+                  </button>
+                ))}
+              </div>
             </div>
           </div>
         </>
@@ -513,7 +541,7 @@ const OpportunityRiskPanel: React.FC = () => {
       {data && (
         <>
           <div className="mt-1 text-[10px] text-tertiary-text">
-            {data.note} · 默认展示 1 年，可切换区间 · {meta.indexName}为右轴 · 曲线经 3 日移动平均平滑显示（悬浮数值为当日真实值） · 金钉=当日综合评分 &gt;80 的交易日（钉在风险曲线上，相邻连续只标评分最高的一日） · 背景框=风险值上升段（升幅 ≥2 个百分点，之字转折确认；段内指数上涨红色、下跌绿色）
+            {data.note} · 默认展示 1 年，可切换区间 · {meta.indexName}为右轴 · 曲线经 3 日移动平均平滑显示（悬浮数值为当日真实值） · 金钉=当日综合评分 &gt;80 的交易日（钉在风险曲线上，相邻连续只标评分最高的一日） · 背景框=风险值波动段（升幅/跌幅 ≥2 个百分点，之字转折确认；按「风险」开关切换上升/下降；段内指数上涨红色、下跌绿色）
           </div>
           {/* 智能策略解读 */}
           <div className="mt-3 rounded-lg border border-white/10 bg-black/20 p-3">
