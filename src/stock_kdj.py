@@ -233,3 +233,73 @@ def market_state_of(risk_pct: float | None) -> str:
     if risk_pct <= 20:
         return "偏冷"
     return "中性"
+
+
+# ── 推荐快照（stock_kdj_recommend_daily）──────────────────────────────────
+# 每个基准日只存第一次生成的推荐列表（INSERT OR IGNORE 冻结），
+# 历史回看直接读快照，保证"当时推荐了什么"不被后续重算改写
+# （股票名称/ST 状态以推荐当日解析结果为准）。
+
+_RECOMMEND_TABLE_DDL = """
+CREATE TABLE IF NOT EXISTS stock_kdj_recommend_daily(
+    trade_date TEXT NOT NULL,
+    code TEXT NOT NULL,
+    name TEXT,
+    industry TEXT,
+    score INTEGER NOT NULL,
+    rating TEXT,
+    risk_pct REAL,
+    opp_pct REAL,
+    risk_chg REAL,
+    opp_chg REAL,
+    close_rec REAL,
+    created_at TEXT,
+    PRIMARY KEY (trade_date, code)
+)
+"""
+
+_RECOMMEND_COLS = ["trade_date", "code", "name", "industry", "score", "rating",
+                   "risk_pct", "opp_pct", "risk_chg", "opp_chg", "close_rec"]
+
+
+def ensure_recommend_table(connection) -> None:
+    connection.execute(text(_RECOMMEND_TABLE_DDL))
+
+
+def save_recommend_snapshot(connection, trade_date: str, items: list[dict]) -> int:
+    """写入某基准日的推荐快照（INSERT OR IGNORE，已有快照的日期不会被覆盖）。
+
+    items 为字典列表，键对应 _RECOMMEND_COLS 去掉 trade_date。
+    返回实际新写入行数（0 = 该日快照已存在，保持冻结）。
+    """
+    ensure_recommend_table(connection)
+    if not items:
+        return 0
+    from datetime import datetime as _dt
+    now = _dt.now().strftime("%Y-%m-%d %H:%M:%S")
+    sql = text(f"""
+        INSERT OR IGNORE INTO stock_kdj_recommend_daily ({','.join(_RECOMMEND_COLS)}, created_at)
+        VALUES ({','.join('?' for _ in _RECOMMEND_COLS)}, ?)
+    """)
+    buf = []
+    for it in items:
+        # trade_date 来自函数参数（item 字典不含该键），其余列按 _RECOMMEND_COLS[1:] 取
+        vals = [trade_date] + [it.get(c) for c in _RECOMMEND_COLS[1:]]
+        if vals[4] is not None:  # score → int
+            vals[4] = int(vals[4])
+        buf.append(tuple(vals) + (now,))
+    connection.exec_driver_sql(sql.text, buf)
+    return len(buf)
+
+
+def load_recommend_snapshot(connection, trade_date: str) -> list[dict]:
+    """读取某基准日的推荐快照（按评分降序）。无快照返回空列表。"""
+    ensure_recommend_table(connection)
+    rows = connection.execute(text(
+        "SELECT code, name, industry, score, rating, risk_pct, opp_pct, "
+        "risk_chg, opp_chg, close_rec FROM stock_kdj_recommend_daily "
+        "WHERE trade_date = :d ORDER BY score DESC, code"
+    ), {"d": trade_date}).fetchall()
+    keys = ["code", "name", "industry", "score", "rating",
+            "risk_pct", "opp_pct", "risk_chg", "opp_chg", "close_rec"]
+    return [dict(zip(keys, r)) for r in rows]

@@ -785,3 +785,4 @@ class StockKdjRecommendResponse(BaseModel):
     latest_date: str  # 最新交易日（效果统计截至日）
     total: int  # 满足条件的推荐个股数
     items: List[StockKdjRecommendItem]
+    from_snapshot: bool = False  # True=读取已冻结的当日快照；False=实时计算（并已落快照）

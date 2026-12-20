@@ -2064,43 +2064,20 @@ def get_stock_kdj_scores_latest() -> StockKdjLatestResponse:
 _STOCK_KDJ_RECOMMEND_CACHE: dict = {}  # key: latest → (时间戳, StockKdjRecommendResponse)
 
 
-@router.get(
-    "/stock-kdj-recommend",
-    response_model=StockKdjRecommendResponse,
-    responses={500: {"model": ErrorResponse}},
-    summary="当日个股推荐：评级积极参与 + 风险值环比上升 + 机会值环比下降；支持历史日期回看效果",
-)
-def get_stock_kdj_recommend(
-    date: str | None = Query(None, description="回看基准日 YYYY-MM-DD（默认=最新交易日）"),
-    limit: int = Query(50, ge=1, le=200),
-) -> StockKdjRecommendResponse:
-    """行业仓位「个股推荐」：多信号评分 ≥70（积极参与），且风险值较上一交易日上升、
-    机会值较上一交易日下降（超卖修复 + 右侧资金进场特征）。按评分降序，缓存 30 分钟。
+def _compute_stock_kdj_recommend(db, anchor: str, latest_str: str, name_resolver) -> tuple[str, str, list]:
+    """推荐核心计算（接口与每日快照脚本共用）：返回 (anchor_eff, latest_str, 全量 items 评分降序)。
 
-    传 date 时以该日为基准回看历史推荐，并对每只个股计算推荐日后的效果
-    （次日 / 第 5 交易日 / 至今累计涨跌幅，相对推荐日收盘）。
+    - 分位窗口：每股近 _STOCK_KDJ_PCT_WINDOW 交易日自身历史分位
+    - 范围：仅基金持仓（public_fund_portfolio 最新报告期，与行业仓位面板同口径）
+    - 筛选：score ≥70 且 风险环比↑ 机会环比↓；名称含 ST 排除（解析失败保留）
+    - 效果统计：close_rec / pct_1d / pct_5d / pct_since（anchor=最新交易日时为 None）
     """
-    import time as _time
-
     import pandas as _pd
 
     from datetime import date as _dt_date
     from datetime import timedelta as _timedelta
 
     from src.stock_kdj import rating_of
-    from src.storage import DatabaseManager
-
-    db = DatabaseManager()
-    latest_str = _stock_kdj_incremental(db)
-    anchor = date or latest_str
-    try:
-        _dt_date.fromisoformat(anchor)
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail={"error": "bad_request", "message": f"日期格式应为 YYYY-MM-DD: {anchor}"}) from exc
-
-    cached = _STOCK_KDJ_RECOMMEND_CACHE.get(anchor)
-    if cached is not None and _time.time() - cached[0] < _STOCK_KDJ_CACHE_TTL:
-        return cached[1]
 
     cutoff = (_dt_date.fromisoformat(anchor) - _timedelta(days=430)).isoformat()
 
@@ -2118,6 +2095,12 @@ def get_stock_kdj_recommend(
             text("SELECT stock_code, industry_name FROM ths_industry_map"),
             conn,
         )
+        # 基金持仓股票集合（最新报告期，与行业仓位面板同口径；symbol 去交易所后缀）
+        held_rows = conn.execute(text("""
+            SELECT DISTINCT substr(symbol, 1, instr(symbol || '.', '.') - 1) AS code
+            FROM public_fund_portfolio
+            WHERE report_date = (SELECT MAX(report_date) FROM public_fund_portfolio)
+        """)).fetchall()
         session.commit()
     if df.empty:
         raise HTTPException(status_code=500, detail={"error": "internal_error", "message": "stock_kdj_daily 无数据"})
@@ -2125,6 +2108,8 @@ def get_stock_kdj_recommend(
     ind_map: dict[str, str] = {}
     for r in ind_df.itertuples(index=False):
         ind_map.setdefault(str(r.stock_code), str(r.industry_name))
+
+    held_codes = {str(r[0]).strip() for r in held_rows if r[0]}
 
     df["date"] = df["date"].astype(str).str.slice(0, 10)
     # 基准日必须落在数据范围内：非交易日/未来日期回退到 <= anchor 的最近交易日
@@ -2165,8 +2150,6 @@ def get_stock_kdj_recommend(
         if seq:
             seq_map[str(code)] = seq
 
-    from api.v1.endpoints.public_fund import _resolve_stock_name
-
     # 效果统计：基准日及之后的收盘序列（df 覆盖全窗口，含基准日之后的交易日）
     fwd: dict[str, list[tuple[str, float]]] = {}
     if anchor_eff != latest_str:
@@ -2182,8 +2165,11 @@ def get_stock_kdj_recommend(
         score = int(max(0, min(100, round(50 + (opp_t - risk_t) / 2))))
         if score < 70 or not (risk_t > risk_p and opp_t < opp_p):
             continue
+        # 仅基金持仓（最新报告期）：不在持仓池的个股不推荐
+        if code not in held_codes:
+            continue
         # 排除 ST（风险警示）个股：按名称判断，解析失败（None）时保留
-        name = _resolve_stock_name(code)
+        name = name_resolver(code)
         if name and 'ST' in name.upper():
             continue
 
@@ -2211,9 +2197,136 @@ def get_stock_kdj_recommend(
             pct_since=pct_since,
         ))
     items.sort(key=lambda x: x.score, reverse=True)
-    items = items[:limit]
+    return anchor_eff, latest_str, items
 
-    resp = StockKdjRecommendResponse(anchor_date=anchor_eff, latest_date=latest_str, total=len(items), items=items)
+
+def _recommend_resp_from_snapshot(db, anchor: str, rows: list[dict], limit: int) -> StockKdjRecommendResponse:
+    """由快照行构建回看响应：推荐列表冻结自快照（名称/行业/评分取推荐当日值），
+    效果统计（pct_1d / pct_5d / pct_since）仍按 stock_kdj_daily 最新数据实时计算。
+    """
+    from src.stock_kdj import rating_of
+
+    with db.get_session() as session:
+        conn = session.connection()
+        latest_str = conn.execute(text("SELECT MAX(date) FROM stock_kdj_daily")).scalar()
+        fdf = _pd_read_closes(conn, anchor)
+        session.commit()
+    latest_str = str(latest_str) if latest_str else anchor
+
+    fwd: dict[str, list[tuple[str, float]]] = {}
+    if latest_str != anchor and not fdf.empty:
+        for code, grp in fdf.groupby("code", sort=False):
+            fwd[str(code)] = [(str(r.date), float(r.close)) for r in grp.itertuples(index=False)]
+
+    items: list[StockKdjRecommendItem] = []
+    for row in rows:
+        code = str(row["code"])
+        close_rec = row.get("close_rec")
+        fw = fwd.get(code)
+        if close_rec is None and fw and fw[0][0] == anchor:
+            close_rec = fw[0][1]  # 当日快照未存 close（推荐时即最新日），按行情补
+        pct_1d = pct_5d = pct_since = None
+        if close_rec is not None and fw and fw[0][0] == anchor and len(fw) >= 2:
+            pct_1d = round((fw[1][1] / close_rec - 1) * 100, 2)
+            pct_5d = round((fw[min(5, len(fw) - 1)][1] / close_rec - 1) * 100, 2)
+            pct_since = round((fw[-1][1] / close_rec - 1) * 100, 2)
+        score = int(row["score"])
+        items.append(StockKdjRecommendItem(
+            code=code,
+            name=row.get("name"),
+            industry=row.get("industry"),
+            score=score,
+            rating=row.get("rating") or rating_of(score),
+            risk_pct=row["risk_pct"],
+            opp_pct=row["opp_pct"],
+            risk_chg=row["risk_chg"],
+            opp_chg=row["opp_chg"],
+            close_rec=close_rec,
+            pct_1d=pct_1d,
+            pct_5d=pct_5d,
+            pct_since=pct_since,
+        ))
+    items.sort(key=lambda x: x.score, reverse=True)
+    shown = items[:limit]
+    return StockKdjRecommendResponse(
+        anchor_date=anchor, latest_date=latest_str, total=len(shown), items=shown, from_snapshot=True,
+    )
+
+
+def _pd_read_closes(conn, anchor: str):
+    """读取 >= anchor 的收盘序列（快照路径效果统计用，比全窗口查询轻量得多）。"""
+    import pandas as _pd
+
+    fdf = _pd.read_sql(
+        text("SELECT code, date, close FROM stock_kdj_daily WHERE date >= :a ORDER BY code, date"),
+        conn,
+        params={"a": anchor},
+    )
+    if not fdf.empty:
+        fdf["date"] = fdf["date"].astype(str).str.slice(0, 10)
+    return fdf
+
+
+@router.get(
+    "/stock-kdj-recommend",
+    response_model=StockKdjRecommendResponse,
+    responses={500: {"model": ErrorResponse}},
+    summary="当日个股推荐：评级积极参与 + 风险值环比上升 + 机会值环比下降（仅基金持仓）；支持历史日期回看效果",
+)
+def get_stock_kdj_recommend(
+    date: str | None = Query(None, description="回看基准日 YYYY-MM-DD（默认=最新交易日）"),
+    limit: int = Query(50, ge=1, le=200),
+) -> StockKdjRecommendResponse:
+    """行业仓位「个股推荐」：范围=基金持仓（最新报告期，与行业仓位面板同口径），
+    多信号评分 ≥70（积极参与），且风险值较上一交易日上升、
+    机会值较上一交易日下降（超卖修复 + 右侧资金进场特征）。按评分降序，缓存 30 分钟。
+
+    快照机制：每个基准日的推荐列表首次生成后写入 stock_kdj_recommend_daily 冻结
+    （INSERT OR IGNORE），之后回看该日直接读快照——"当时推荐了什么"不被重算改写
+    （名称/ST 过滤以推荐当日为准）。效果统计始终按最新行情实时计算。
+    传 date 时以该日为基准回看历史推荐，并对每只个股计算推荐日后的效果
+    （次日 / 第 5 交易日 / 至今累计涨跌幅，相对推荐日收盘）。
+    """
+    import time as _time
+
+    from api.v1.endpoints.public_fund import _resolve_stock_name
+    from datetime import date as _dt_date
+
+    from src.stock_kdj import ensure_recommend_table, load_recommend_snapshot, save_recommend_snapshot
+    from src.storage import DatabaseManager
+
+    db = DatabaseManager()
+    latest_str = _stock_kdj_incremental(db)
+    anchor = date or latest_str
+    try:
+        _dt_date.fromisoformat(anchor)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail={"error": "bad_request", "message": f"日期格式应为 YYYY-MM-DD: {anchor}"}) from exc
+
+    cached = _STOCK_KDJ_RECOMMEND_CACHE.get(anchor)
+    if cached is not None and _time.time() - cached[0] < _STOCK_KDJ_CACHE_TTL:
+        return cached[1]
+
+    # 快照优先：已冻结的推荐直接读表（含懒冻结——历史日期首次查询时计算并落库）
+    with db.get_session() as session:
+        conn = session.connection()
+        ensure_recommend_table(conn)
+        snap_rows = load_recommend_snapshot(conn, anchor)
+        session.commit()
+
+    if snap_rows:
+        resp = _recommend_resp_from_snapshot(db, anchor, snap_rows, limit)
+    else:
+        anchor_eff, latest_str_c, items_full = _compute_stock_kdj_recommend(db, anchor, latest_str, _resolve_stock_name)
+        with db.get_session() as session:
+            conn = session.connection()
+            save_recommend_snapshot(conn, anchor_eff, [it.model_dump() for it in items_full])
+            session.commit()
+        items = items_full[:limit]
+        resp = StockKdjRecommendResponse(
+            anchor_date=anchor_eff, latest_date=latest_str_c, total=len(items), items=items, from_snapshot=False,
+        )
+
     if len(_STOCK_KDJ_RECOMMEND_CACHE) > 30:
         _STOCK_KDJ_RECOMMEND_CACHE.clear()
     _STOCK_KDJ_RECOMMEND_CACHE[anchor] = (_time.time(), resp)

@@ -702,6 +702,7 @@ export type StockKdjRecommendResponse = {
   latest_date: string; // 最新交易日（效果统计截至）
   total: number;
   items: StockKdjRecommendItem[];
+  from_snapshot: boolean; // true=读取当日冻结快照；false=实时计算（并已落快照）
 };
 
 export async function fetchStockKdjRecommend(date?: string): Promise<StockKdjRecommendResponse> {

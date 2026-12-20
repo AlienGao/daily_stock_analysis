@@ -5652,7 +5652,7 @@ const PublicFundPage: React.FC = () => {
                     <div className="text-sm font-medium text-foreground">
                       {isReview ? `个股推荐回看 · ${stockKdjRecommend.anchor_date}` : '今日个股推荐'}
                       <span className="ml-2 text-[11px] font-normal text-tertiary-text">
-                        评级积极参与（评分≥70）· 风险值较上一交易日上升 · 机会值较上一交易日下降
+                        评级积极参与（评分≥70）· 风险值较上一交易日上升 · 机会值较上一交易日下降 · 仅基金持仓（最新报告期）
                         {isReview && avgSince != null && (
                           <> · 推荐日 → <span className="font-mono">{stockKdjRecommend.latest_date}</span> 平均{' '}
                             <span className="font-mono font-semibold" style={{ color: avgSince >= 0 ? '#ef4444' : '#22c55e' }}>
@@ -5661,6 +5661,13 @@ const PublicFundPage: React.FC = () => {
                           </>
                         )}
                         {!isReview && <> · {stockKdjRecommend.anchor_date}</>}
+                        <span
+                          className="ml-1 rounded border border-white/10 px-1 py-px align-[1px] text-[10px]"
+                          title={stockKdjRecommend.from_snapshot ? '读取当日冻结快照（推荐结果不随重算变化）' : '实时计算，结果已存为当日快照'}
+                          style={{ color: stockKdjRecommend.from_snapshot ? '#fbbf24' : 'inherit' }}
+                        >
+                          {stockKdjRecommend.from_snapshot ? '快照' : '实时'}
+                        </span>
                       </span>
                     </div>
                     <div className="flex items-center gap-2">
