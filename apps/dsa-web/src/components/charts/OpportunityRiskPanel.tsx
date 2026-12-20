@@ -229,9 +229,18 @@ const OpportunityRiskPanel: React.FC = () => {
       flush();
     }
 
-    // 风险值上升段 → 红色背景框（识别算法见模块级 findRisingSegments，与顶部统计看板共用）
+    // 风险值上升段 → 背景框（识别算法见模块级 findRisingSegments，与顶部统计看板共用）：
+    // 段内指数上涨用红色背景，下跌用绿色背景（每段按指数涨跌分色）
     const risingSegs = findRisingSegments(overSm);
-    const riskAreas = risingSegs.map((s) => [{ xAxis: dates[s.a] }, { xAxis: dates[s.b] }]);
+    const riskAreas = risingSegs.map((s) => {
+      const c0 = pts[s.a].sh_close;
+      const c1 = pts[s.b].sh_close;
+      const down = c0 != null && c1 != null && c0 > 0 && c1 < c0;
+      return [
+        { xAxis: dates[s.a], itemStyle: { color: down ? 'rgba(34,197,94,0.09)' : 'rgba(239,68,68,0.09)' } },
+        { xAxis: dates[s.b] },
+      ];
+    });
 
     return {
       grid: { left: 56, right: 64, top: 30, bottom: 56 },
@@ -313,8 +322,8 @@ const OpportunityRiskPanel: React.FC = () => {
           },
           markArea: {
             silent: true,
-            itemStyle: { color: 'rgba(239,68,68,0.09)' },
-            data: riskAreas, // 风险值上升段（升幅≥2pct，之字转折确认）红色背景
+            itemStyle: { color: 'rgba(239,68,68,0.09)' }, // 默认红色；每段按指数涨跌覆盖（跌=绿）
+            data: riskAreas, // 风险值上升段（升幅≥2pct，之字转折确认；段内指数跌为绿色）
           },
         },
         {
@@ -504,7 +513,7 @@ const OpportunityRiskPanel: React.FC = () => {
       {data && (
         <>
           <div className="mt-1 text-[10px] text-tertiary-text">
-            {data.note} · 默认展示 1 年，可切换区间 · {meta.indexName}为右轴 · 曲线经 3 日移动平均平滑显示（悬浮数值为当日真实值） · 金钉=当日综合评分 &gt;80 的交易日（钉在风险曲线上，相邻连续只标评分最高的一日） · 红色背景=风险值上升段（升幅 ≥2 个百分点，之字转折确认）
+            {data.note} · 默认展示 1 年，可切换区间 · {meta.indexName}为右轴 · 曲线经 3 日移动平均平滑显示（悬浮数值为当日真实值） · 金钉=当日综合评分 &gt;80 的交易日（钉在风险曲线上，相邻连续只标评分最高的一日） · 背景框=风险值上升段（升幅 ≥2 个百分点，之字转折确认；段内指数上涨红色、下跌绿色）
           </div>
           {/* 智能策略解读 */}
           <div className="mt-3 rounded-lg border border-white/10 bg-black/20 p-3">
