@@ -773,6 +773,8 @@ class StockKdjRecommendItem(BaseModel):
     opp_pct: float  # 当日机会值
     risk_chg: float  # 风险值环比（当日 - 上一交易日）
     opp_chg: float  # 机会值环比
+    # 量比：anchor 日成交量 / 此前 5 个交易日均量（实时计算，不进快照；≥1.5 视为放量）
+    volume_ratio: Optional[float] = None
     # 回看效果（推荐日 = anchor；今日推荐时均为 None）
     close_rec: Optional[float] = None  # 推荐日收盘
     pct_1d: Optional[float] = None  # 推荐次日涨跌幅 %
@@ -802,3 +804,60 @@ class IndexRiskCurveResponse(BaseModel):
     risk_note: str  # 红线口径说明
     out_note: str  # 黄线口径说明
     points: List[IndexRiskCurvePoint]
+
+
+# ── 申万行业位置象限（sw_daily，滚动分位轨迹） ──────────────────────
+
+class SwQuadrantLatest(BaseModel):
+    """行业最新交易日原始指标（列表展示用）。"""
+    date: str
+    close: Optional[float] = None  # 收盘点位
+    pe: Optional[float] = None  # 市盈率
+    amount_yi: Optional[float] = None  # 成交额（亿元）
+    turnover: Optional[float] = None  # 换手率 %（成交额/流通市值）
+    pe_pct: Optional[float] = None  # 市盈率分位
+    pe_chg: Optional[float] = None  # 当前 PE 较上月末变化幅度 %（(cur-prev)/prev*100）
+    close_chg: Optional[float] = None  # 指数收盘较上月末涨跌幅 %（(cur-prev)/prev*100）
+    amt_pct: Optional[float] = None  # 成交额分位
+    tr_pct: Optional[float] = None  # 换手率分位
+    price_pct: Optional[float] = None  # 价格分位
+
+
+class SwQuadrantIndustry(BaseModel):
+    code: str  # 如 801080.SI
+    name: str  # 二级行业名，如 电子Ⅱ/半导体
+    parent_name: Optional[str] = None  # 一级父行业名，如 电子
+    latest: Optional[SwQuadrantLatest] = None
+
+
+class SwQuadrantSeries(BaseModel):
+    code: str
+    # 逐日 [date, pe分位, 成交额分位, 换手率分位, 价格分位]，值 0-100 保留 1 位小数；
+    # 预热期（样本不足）对应值为 None
+    vals: List[List[Optional[Union[str, float]]]]
+
+
+class SwQuadrantResponse(BaseModel):
+    span: str  # 1m/3m/6m/1y/3y/5y/all
+    span_days: int  # 轨迹交易日数
+    latest_date: str  # 最新交易日 YYYY-MM-DD
+    metric_note: str  # 指标口径说明
+    industries: List[SwQuadrantIndustry]
+    series: List[SwQuadrantSeries]
+
+
+class SwMemberStock(BaseModel):
+    """申万二级行业成分股（展开行展示）。"""
+    code: str  # 如 600171.SH
+    name: Optional[str] = None
+    close: Optional[float] = None  # 最新收盘
+    pct_chg: Optional[float] = None  # 最新交易日涨跌幅 %
+    date: Optional[str] = None  # 行情日期 YYYY-MM-DD
+
+
+class SwMemberResponse(BaseModel):
+    l2_code: str
+    industry_name: str
+    parent_name: Optional[str] = None
+    total: int
+    stocks: List[SwMemberStock]

@@ -2402,6 +2402,74 @@ class ThsIndustryIndexDaily(Base):
     )
 
 
+class SwIndexBasic(Base):
+    """申万行业指数分类（Tushare index_classify, SW2021 口径）。
+
+    记录一级（L1，31 个）/二级（L2，~134 个）行业及父子层级，供前端分级下拉与查询过滤。
+    """
+
+    __tablename__ = 'sw_index_basic'
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    ts_code = Column(String(20), nullable=False, unique=True)  # 如 801080.SI
+    name = Column(String(100), nullable=False)  # 行业名，如 电子
+    level = Column(String(4), nullable=False)  # L1 / L2
+    parent_code = Column(String(20))  # 二级行业的一级父代码，如 801080.SI 的父 801040.SI
+    parent_name = Column(String(100))  # 父行业名
+    created_at = Column(DateTime, default=datetime.now)
+    updated_at = Column(DateTime, default=datetime.now, onupdate=datetime.now)
+
+
+class SwIndexDaily(Base):
+    """申万行业指数日线（Tushare sw_daily）。
+
+    含 pe/pb/float_mv/total_mv（申万官方口径），换手率可由 amount/float_mv 推导。
+    按 (ts_code, trade_date) 唯一。amount/float_mv 单位均为万元。
+    """
+
+    __tablename__ = 'sw_index_daily'
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    ts_code = Column(String(20), nullable=False, index=True)  # 如 801080.SI
+    trade_date = Column(String(8), nullable=False, index=True)  # YYYYMMDD
+    name = Column(String(100))  # 行业名，如 电子
+    close = Column(Float)
+    pct_change = Column(Float)  # 当日涨跌幅 %
+    vol = Column(Float)
+    amount = Column(Float)  # 成交额（万元）
+    pe = Column(Float)  # 市盈率（申万口径）
+    pb = Column(Float)  # 市净率
+    float_mv = Column(Float)  # 流通市值（万元）
+    total_mv = Column(Float)  # 总市值（万元）
+    created_at = Column(DateTime, default=datetime.now)
+    updated_at = Column(DateTime, default=datetime.now, onupdate=datetime.now)
+
+    __table_args__ = (
+        UniqueConstraint('ts_code', 'trade_date', name='uix_sw_index_code_date'),
+    )
+
+
+class SwIndexMember(Base):
+    """申万行业指数现任成分股（Tushare index_member_all，is_new='Y'）。
+
+    按 (l2_code, ts_code) 唯一；l2_code 为申万二级行业指数代码（如 801081.SI）。
+    """
+
+    __tablename__ = 'sw_index_member'
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    l2_code = Column(String(20), nullable=False, index=True)  # 二级行业指数代码
+    ts_code = Column(String(20), nullable=False, index=True)  # 成分股代码，如 600171.SH
+    name = Column(String(60))  # 成分股名称
+    in_date = Column(String(8))  # 纳入日期 YYYYMMDD
+    created_at = Column(DateTime, default=datetime.now)
+    updated_at = Column(DateTime, default=datetime.now, onupdate=datetime.now)
+
+    __table_args__ = (
+        UniqueConstraint('l2_code', 'ts_code', name='uix_sw_member_l2_stock'),
+    )
+
+
 class IndexBasic(Base):
     """A 股指数基本信息（Tushare index_basic）。按 ts_code 唯一。"""
 

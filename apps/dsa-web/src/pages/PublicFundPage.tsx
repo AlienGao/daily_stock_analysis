@@ -10,6 +10,7 @@ import { AppPage, Button, Card, EmptyState } from '../components/common';
 import { CandlestickMiniChart } from '../components/charts/CandlestickMiniChart';
 import OpportunityRiskPanel from '../components/charts/OpportunityRiskPanel';
 import MarketRiskCurve from '../components/charts/MarketRiskCurve';
+import SwQuadrantPanel from '../components/charts/SwQuadrantPanel';
 import NavDevScatterChart from '../components/charts/NavDevScatterChart';
 import FundNavTrendChart from '../components/charts/FundNavTrendChart';
 import type { DrawLine, MiniExtraLine } from '../components/charts/CandlestickMiniChart';
@@ -256,7 +257,7 @@ const StockKdjScoreCard: React.FC<{ code: string; name?: string | null }> = ({ c
               );
             }}
           />
-          <Line yAxisId="price" type="monotone" dataKey="收盘" stroke="#38bdf8" strokeWidth={1.4} dot={false} connectNulls />
+          <Line yAxisId="price" type="monotone" dataKey="收盘" stroke="#38bdf8" strokeOpacity={0.5} strokeWidth={1} dot={false} connectNulls />
           <Line yAxisId="pct" type="monotone" dataKey="风险分位" stroke="#ef4444" strokeOpacity={0.75} strokeWidth={1.1} dot={false} connectNulls />
           <Line yAxisId="pct" type="monotone" dataKey="机会分位" stroke="#22c55e" strokeOpacity={0.75} strokeWidth={1.1} dot={false} connectNulls />
           <ReferenceLine yAxisId="pct" y={70} stroke="#22c55e" strokeDasharray="4 3" strokeOpacity={0.4} />
@@ -732,7 +733,7 @@ const navColumns: ColumnsType<PublicFundNavItem> = [
   },
 ];
 
-type ViewKey = 'oprisk' | 'mratio' | 'style' | 'funds' | 'stocks' | 'industry' | 'margin' | 'etf';
+type ViewKey = 'oprisk' | 'mratio' | 'style' | 'funds' | 'stocks' | 'industry' | 'swind' | 'margin' | 'etf';
 
 // ── 基金展开：最近 4 个报告期重仓股变化 ──────────────────────
 
@@ -5459,6 +5460,7 @@ const PublicFundPage: React.FC = () => {
                 { label: 'ETF两融', value: 'etf' },
                 { label: '行业两融', value: 'margin' },
                 { label: '行业仓位', value: 'industry' },
+                { label: '申万行业', value: 'swind' },
                 { label: '个股全量', value: 'stocks' },
                 { label: '基金全量', value: 'funds' },
               ]}
@@ -5636,6 +5638,9 @@ const PublicFundPage: React.FC = () => {
               />
             </>
           )
+        ) : view === 'swind' ? (
+          // 申万行业位置象限：二级行业四指标分位轨迹 2×2 散点图（自带加载与分级选择框）
+          <SwQuadrantPanel />
         ) : view === 'industry' ? (
           !industryData || industryData.industries.length === 0 ? (
             <EmptyState
@@ -5755,6 +5760,26 @@ const PublicFundPage: React.FC = () => {
                                         <span className="whitespace-nowrap font-medium text-foreground">{it.name ?? it.code}</span>
                                         <span className="text-[10px] text-tertiary-text">{it.code}</span>
                                       </span>
+                                      {/* 量比：当日量/5日均量，≥1.5 放量标记（橙红） */}
+                                      {it.volume_ratio != null && (
+                                        <span
+                                          className="flex shrink-0 items-center gap-0.5 whitespace-nowrap text-[10px]"
+                                          title="量比 = 当日成交量 ÷ 此前 5 个交易日均量；≥1.5 放量、≥2 剧烈放量，<0.7 缩量"
+                                        >
+                                          {it.volume_ratio >= 1.5 && (
+                                            <span className="rounded px-0.5" style={{ background: 'rgba(249,115,22,0.18)', color: '#f97316' }}>放量</span>
+                                          )}
+                                          <span
+                                            className="font-mono"
+                                            style={{
+                                              color: it.volume_ratio >= 1.5 ? '#f97316' : it.volume_ratio < 0.7 ? '#22c55e' : '#64748b',
+                                              fontWeight: it.volume_ratio >= 1.5 ? 600 : 400,
+                                            }}
+                                          >
+                                            {it.volume_ratio.toFixed(1)}x
+                                          </span>
+                                        </span>
+                                      )}
                                       {eff ? (
                                         <span className="flex shrink-0 items-center gap-1.5 whitespace-nowrap text-[10px] text-tertiary-text">
                                           <span>5日</span>

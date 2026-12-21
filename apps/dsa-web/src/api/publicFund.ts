@@ -715,6 +715,8 @@ export type StockKdjRecommendItem = {
   opp_pct: number;
   risk_chg: number;
   opp_chg: number;
+  // 量比：anchor 日成交量 ÷ 此前 5 个交易日均量（实时计算不进快照；≥1.5 放量、≥2 剧烈放量，null=数据不足）
+  volume_ratio: number | null;
   // 回看效果（推荐日 = anchor_date；今日推荐时均为 null）
   close_rec: number | null;
   pct_1d: number | null;
@@ -758,6 +760,76 @@ export type IndexRiskCurveResponse = {
 export async function fetchIndexRiskCurve(): Promise<IndexRiskCurveResponse> {
   const resp = await apiClient.get<IndexRiskCurveResponse>('/api/v1/market/index-risk-curve', {
     timeout: 120_000, // 冷缓存首次计算约 10-20 秒（stock_daily 百万行级）
+  });
+  return resp.data;
+}
+
+// ── 申万行业位置象限（sw_daily 滚动分位轨迹） ──────────────────────
+
+export type SwQuadrantLatest = {
+  date: string; // YYYYMMDD
+  close: number | null; // 收盘点位
+  pe: number | null; // 市盈率
+  amount_yi: number | null; // 成交额（亿元）
+  turnover: number | null; // 换手率 %（成交额/流通市值）
+  pe_pct: number | null; // 市盈率分位
+  pe_chg: number | null; // 当前 PE 较上月末变化幅度 %（(cur-prev)/prev*100）
+  close_chg: number | null; // 指数收盘较上月末涨跌幅 %（(cur-prev)/prev*100）
+  amt_pct: number | null; // 成交额分位
+  tr_pct: number | null; // 换手率分位
+  price_pct: number | null; // 价格分位
+};
+
+export type SwQuadrantIndustry = {
+  code: string; // 如 801081.SI
+  name: string; // 二级行业名，如 半导体
+  parent_name: string | null; // 一级父行业名，如 电子
+  latest: SwQuadrantLatest | null;
+};
+
+export type SwQuadrantSeries = {
+  code: string;
+  // 逐日 [date(YYYYMMDD), 市盈率分位, 成交额分位, 换手率分位, 价格分位]，值 0-100，预热期可为 null
+  vals: [string, number | null, number | null, number | null, number | null][];
+};
+
+export type SwQuadrantResponse = {
+  span: string;
+  span_days: number;
+  latest_date: string;
+  metric_note: string;
+  industries: SwQuadrantIndustry[];
+  series: SwQuadrantSeries[];
+};
+
+export type SwQuadrantSpan = '1m' | '3m' | '6m' | '1y' | '3y' | '5y' | 'all';
+
+export async function fetchSwQuadrant(span: SwQuadrantSpan = '3y'): Promise<SwQuadrantResponse> {
+  const resp = await apiClient.get<SwQuadrantResponse>('/api/v1/market/sw-quadrant', {
+    params: { span },
+  });
+  return resp.data;
+}
+
+export type SwMemberStock = {
+  code: string;
+  name: string | null;
+  close: number | null;
+  pct_chg: number | null;
+  date: string | null;
+};
+
+export type SwMemberResponse = {
+  l2_code: string;
+  industry_name: string;
+  parent_name: string | null;
+  total: number;
+  stocks: SwMemberStock[];
+};
+
+export async function fetchSwQuadrantMembers(code: string): Promise<SwMemberResponse> {
+  const resp = await apiClient.get<SwMemberResponse>('/api/v1/market/sw-quadrant-members', {
+    params: { code },
   });
   return resp.data;
 }

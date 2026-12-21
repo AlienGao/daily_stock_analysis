@@ -62,6 +62,12 @@ from api.v1.schemas.market import (
     RiskBreadthResponse,
     IndexRiskCurvePoint,
     IndexRiskCurveResponse,
+    SwMemberResponse,
+    SwMemberStock,
+    SwQuadrantIndustry,
+    SwQuadrantLatest,
+    SwQuadrantResponse,
+    SwQuadrantSeries,
     IndexPeBasicItem,
     IndexPeBasicResponse,
     IndexPeSeriesItem,
@@ -2269,6 +2275,47 @@ def _pd_read_closes(conn, anchor: str):
     return fdf
 
 
+def _volume_ratio_map(db, anchor: str, codes: list[str], window: int = 5) -> dict[str, float]:
+    """量比 = anchor 日成交量 / 此前 window 个交易日均量（stock_daily 实时计算）。
+
+    说明：stock_daily 预计算的 volume_ratio 字段仅零星个股有值，不可用，故此处按代码批量现算。
+    历史不足 3 日或当日停牌无量的个股不在返回 map 中（前端显示 --）。
+    """
+    import pandas as _pd
+
+    from datetime import date as _dt_date
+    from datetime import timedelta as _timedelta
+
+    codes = [c for c in dict.fromkeys(codes) if c]
+    if not codes:
+        return {}
+    since = (_dt_date.fromisoformat(anchor) - _timedelta(days=window * 3 + 10)).isoformat()
+    ph = ",".join(f":c{i}" for i in range(len(codes)))
+    params: dict = {"since": since, "anchor": anchor}
+    params.update({f"c{i}": c for i, c in enumerate(codes)})
+    with db.get_session() as session:
+        df = _pd.read_sql(
+            text(f"SELECT code, date, volume FROM stock_daily "
+                 f"WHERE code IN ({ph}) AND date >= :since AND date <= :anchor AND volume IS NOT NULL "
+                 f"ORDER BY code, date"),
+            session.connection(),
+            params=params,
+        )
+        session.commit()
+    out: dict[str, float] = {}
+    if df.empty:
+        return out
+    df["date"] = df["date"].astype(str).str.slice(0, 10)
+    for code, grp in df.groupby("code", sort=False):
+        vols = grp.sort_values("date")["volume"].astype(float).tolist()
+        if not vols or vols[-1] <= 0:
+            continue
+        hist = [v for v in vols[-1 - window:-1] if v > 0] if len(vols) >= window + 1 else [v for v in vols[:-1] if v > 0]
+        if len(hist) >= 3:
+            out[str(code)] = round(vols[-1] / (sum(hist) / len(hist)), 2)
+    return out
+
+
 @router.get(
     "/stock-kdj-recommend",
     response_model=StockKdjRecommendResponse,
@@ -2331,6 +2378,16 @@ def get_stock_kdj_recommend(
 
     if len(_STOCK_KDJ_RECOMMEND_CACHE) > 30:
         _STOCK_KDJ_RECOMMEND_CACHE.clear()
+
+    # 量比实时补算（不进快照；两条构建路径统一在此后处理，历史回看同样准确）
+    try:
+        vmap = _volume_ratio_map(db, resp.anchor_date, [it.code for it in resp.items])
+        for it in resp.items:
+            it.volume_ratio = vmap.get(it.code)
+    except Exception as _e:  # 量比失败不影响主推荐响应
+        import logging as _logging
+        _logging.getLogger(__name__).warning("volume_ratio 补算失败: %r", _e)
+
     _STOCK_KDJ_RECOMMEND_CACHE[anchor] = (_time.time(), resp)
     return resp
 
@@ -2603,4 +2660,256 @@ def get_index_risk_curve() -> IndexRiskCurveResponse:
     for k in [k for k in _IRC_CACHE if k != latest_str]:
         _IRC_CACHE.pop(k, None)
     _IRC_CACHE[latest_str] = (_time.time(), resp)
+    return resp
+
+
+# ---------- 申万行业位置象限（sw_daily 四指标滚动分位轨迹） ----------
+
+_SW_QUADRANT_CACHE: dict = {}  # key: span → (时间戳, SwQuadrantResponse)
+_SW_QUADRANT_SPANS = {"1m": 22, "3m": 66, "6m": 132, "1y": 250, "3y": 750, "5y": 1250}
+_SW_QUADRANT_NOTE = (
+    "申万二级行业（SW2021），指标均为申万官方口径：市盈率=pe、成交额=amount、"
+    "换手率=成交额/流通市值、价格=收盘价。分位=当日值在过去 span 个交易日（含当日）"
+    "窗口内的历史分位（0-100，样本不足窗口 1/4 时为空）。"
+)
+
+
+@router.get("/sw-quadrant", response_model=SwQuadrantResponse,
+            summary="申万二级行业位置象限：市盈率/成交额/换手率/价格 滚动分位轨迹")
+def get_sw_quadrant(
+    span: str = Query("3y", description="轨迹时间间段：1m/3m/6m/1y/3y/5y/all"),
+):
+    """每个二级行业在所选跨度内逐日的四指标分位轨迹，供 2×2 散点象限图使用。"""
+    import time as _time
+
+    import pandas as _pd
+    from datetime import date as _dt_date, timedelta as _dt_timedelta
+
+    from src.storage import DatabaseManager, SwIndexBasic, SwIndexDaily
+
+    span = span.lower().strip()
+    span_days = _SW_QUADRANT_SPANS.get(span)
+    if span_days is None and span != "all":
+        raise HTTPException(status_code=400, detail={"error": "bad_request",
+            "message": f"span 仅支持 {_SW_QUADRANT_SPANS} 或 all"})
+
+    cached = _SW_QUADRANT_CACHE.get(span)
+    if cached and _time.time() - cached[0] < 1800:
+        return cached[1]
+
+    db = DatabaseManager()
+    with db.get_session() as session:
+        conn = session.connection()
+        basic = _pd.read_sql(
+            text("SELECT ts_code, name, parent_name FROM sw_index_basic WHERE level='L2'"), conn)
+        if span == "all":
+            df = _pd.read_sql(text(
+                "SELECT ts_code, trade_date, close, amount, pe, float_mv FROM sw_index_daily "
+                "ORDER BY trade_date"), conn)
+        else:
+            # 多取一倍窗口做百分位预热，展示时截掉
+            calendar_days = int(span_days * 2 * 1.5)
+            cutoff = (_dt_date.today() - _dt_timedelta(days=calendar_days)).strftime("%Y%m%d")
+            df = _pd.read_sql(text(
+                "SELECT ts_code, trade_date, close, amount, pe, float_mv FROM sw_index_daily "
+                "WHERE trade_date >= :c ORDER BY trade_date"), conn, params={"c": cutoff})
+        session.commit()
+
+    if df.empty:
+        raise HTTPException(status_code=503, detail={"error": "no_data",
+            "message": "sw_index_daily 无数据，请先运行 scripts/backfill_sw_index_daily.py"})
+
+    basic_map = {r.ts_code: (str(r.name).strip(), r.parent_name) for r in basic.itertuples()}
+
+    df["date"] = df["trade_date"].astype(str)
+    df["tr"] = _pd.NA
+    ok_mv = df["float_mv"].fillna(0) > 0
+    df.loc[ok_mv, "tr"] = df.loc[ok_mv, "amount"] / df.loc[ok_mv, "float_mv"] * 100.0
+
+    wide = {}
+    for metric, col in (("pe", "pe"), ("amt", "amount"), ("tr", "tr"), ("price", "close")):
+        w = df.dropna(subset=[col]).pivot_table(index="date", columns="ts_code", values=col, aggfunc="last")
+        wide[metric] = w
+
+    # 统一日期轴（并集，各指标缺失处 NaN）
+    all_dates = sorted(set().union(*[set(w.index) for w in wide.values()]))
+    for k in wide:
+        wide[k] = wide[k].reindex(all_dates)
+
+    w = span_days if span_days else len(all_dates)
+    min_p = max(10, w // 4)
+    pct = {}
+    for k, wdf in wide.items():
+        pct[k] = wdf.rolling(w, min_periods=min_p).rank(pct=True) * 100.0
+
+    # 仅展示最后 span_days 个交易日（all 展示全部）
+    show_dates = all_dates[-span_days:] if span_days else all_dates
+    idx_map = {d: i for i, d in enumerate(all_dates)}
+    start_i = idx_map[show_dates[0]]
+
+    industries: list[SwQuadrantIndustry] = []
+    series: list[SwQuadrantSeries] = []
+
+    # 最新交易日原始指标（列表展示用）：每列取各自最后一个非空值（单位：amount 千元、float_mv 万元）
+    _last_valid_df = df.dropna(how="all", subset=["close", "pe", "amount", "tr"])
+    latest_raw = _last_valid_df.groupby("ts_code", sort=False).last()  # 每列组内最后非空值
+
+    # 各行业上月末（上一自然月最后一个交易日）PE/收盘点位，用于计算较上月末变化幅度
+    import calendar as _calendar
+    _latest_dt = str(all_dates[-1])
+    _ly, _lm = int(_latest_dt[:4]), int(_latest_dt[4:6])
+    if _lm == 1:
+        _py, _pm = _ly - 1, 12
+    else:
+        _py, _pm = _ly, _lm - 1
+    _month_end = f"{_py}{_pm:02d}{_calendar.monthrange(_py, _pm)[1]:02d}"
+
+    def _month_end_chg_map(col: str) -> dict[str, float]:
+        _sub = df.dropna(subset=[col])[["ts_code", "date", col]]
+        _me = (_sub[_sub["date"] <= _month_end]
+               .sort_values("date").groupby("ts_code").last()[col])
+        _cur = _sub.sort_values("date").groupby("ts_code").last()[col]
+        _out: dict[str, float] = {}
+        for _c in _cur.index:
+            try:
+                _cur_v, _prev = float(_cur[_c]), float(_me.get(_c, float("nan")))
+            except (TypeError, ValueError):
+                continue
+            if _prev == _prev and _prev > 0 and _cur_v == _cur_v:
+                _out[_c] = round((_cur_v - _prev) / _prev * 100.0, 2)
+        return _out
+
+    _pe_chg_map = _month_end_chg_map("pe")
+    _close_chg_map = _month_end_chg_map("close")
+
+    codes_present = set(df["ts_code"].unique())
+    for code in sorted(codes_present):
+        nm, parent = basic_map.get(code, (code, None))
+
+        def _col(metric):
+            s = pct[metric][code] if code in pct[metric].columns else None
+            return s
+
+        pe_s, amt_s, tr_s, pr_s = _col("pe"), _col("amt"), _col("tr"), _col("price")
+
+        def _last_pct(s):
+            if s is None:
+                return None
+            v = s.dropna()
+            return round(float(v.iloc[-1]), 1) if len(v) else None
+
+        latest_obj = None
+        if code in latest_raw.index:
+            row = latest_raw.loc[code]
+
+            def _num(v):
+                return round(float(v), 2) if v is not None and v == v else None
+
+            latest_obj = SwQuadrantLatest(
+                date=str(row.get("trade_date", "")),
+                close=_num(row.get("close")),
+                pe=_num(row.get("pe")),
+                amount_yi=round(float(row["amount"]) / 1e5, 1) if row.get("amount") is not None and row["amount"] == row["amount"] else None,
+                turnover=round(float(row["amount"]) / float(row["float_mv"]) * 10, 2) if row.get("amount") is not None and row["amount"] == row["amount"] and row.get("float_mv") is not None and row["float_mv"] == row["float_mv"] and row["float_mv"] > 0 else None,
+                pe_pct=_last_pct(pe_s),
+                pe_chg=_pe_chg_map.get(code),
+                close_chg=_close_chg_map.get(code),
+                amt_pct=_last_pct(amt_s),
+                tr_pct=_last_pct(tr_s),
+                price_pct=_last_pct(pr_s),
+            )
+
+        industries.append(SwQuadrantIndustry(code=code, name=nm, parent_name=parent, latest=latest_obj))
+
+        vals: list[list] = []
+        for i, d in enumerate(show_dates):
+            gi = start_i + i
+
+            def _v(s):
+                if s is None or gi >= len(s):
+                    return None
+                v = s.iloc[gi]
+                return round(float(v), 1) if v == v else None
+
+            vals.append([d, _v(pe_s), _v(amt_s), _v(tr_s), _v(pr_s)])
+        series.append(SwQuadrantSeries(code=code, vals=vals))
+
+    latest_str = show_dates[-1]
+    resp = SwQuadrantResponse(
+        span=span,
+        span_days=len(show_dates),
+        latest_date=f"{latest_str[:4]}-{latest_str[4:6]}-{latest_str[6:]}",
+        metric_note=_SW_QUADRANT_NOTE,
+        industries=industries,
+        series=series,
+    )
+    for k in [k for k in _SW_QUADRANT_CACHE if k != span]:
+        _SW_QUADRANT_CACHE.pop(k, None)
+    _SW_QUADRANT_CACHE[span] = (_time.time(), resp)
+    return resp
+
+
+# ---------- 申万二级行业成分股（展开行） ----------
+
+_SW_MEMBER_CACHE: dict = {}  # key: l2_code → (时间戳, SwMemberResponse)
+
+
+@router.get("/sw-quadrant-members", response_model=SwMemberResponse,
+            summary="申万二级行业现任成分股（含最新收盘与涨跌幅）")
+def get_sw_quadrant_members(
+    code: str = Query(..., description="二级行业指数代码，如 801081.SI"),
+):
+    """返回该二级行业的现任成分股列表，行情取 stock_daily 最新交易日。"""
+    import time as _time
+
+    import pandas as _pd
+
+    from src.storage import DatabaseManager, SwIndexBasic, SwIndexMember
+
+    code = code.strip()
+    cached = _SW_MEMBER_CACHE.get(code)
+    if cached and _time.time() - cached[0] < 1800:
+        return cached[1]
+
+    db = DatabaseManager()
+    with db.get_session() as session:
+        conn = session.connection()
+        basic = session.query(SwIndexBasic).filter(SwIndexBasic.ts_code == code).first()
+        members = session.query(SwIndexMember).filter(SwIndexMember.l2_code == code).all()
+        if not members:
+            raise HTTPException(status_code=404, detail={"error": "no_data",
+                "message": f"{code} 无成分股数据，请运行 scripts/backfill_sw_index_daily.py --members"})
+
+        # stock_daily.code 为 6 位裸代码，成分 ts_code（600171.SH）需去后缀匹配
+        bare = {m.ts_code: m.ts_code.split(".")[0] for m in members}
+        member_df = _pd.DataFrame(
+            [{"ts_code": m.ts_code, "bare": bare[m.ts_code], "name": m.name} for m in members])
+        latest = _pd.read_sql(text(
+            "SELECT sd.code, sd.close, sd.pct_chg, sd.date FROM stock_daily sd "
+            "JOIN (SELECT code, MAX(date) AS max_date FROM stock_daily GROUP BY code) t "
+            "ON sd.code = t.code AND sd.date = t.max_date "
+            f"WHERE sd.code IN ({','.join(chr(39) + b + chr(39) for b in set(bare.values()))})"), conn)
+    session.commit()
+
+    price_map = {r.code: (float(r.close), float(r.pct_chg), str(r.date))
+                 for r in latest.itertuples() if r.close is not None}
+
+    stocks: list[SwMemberStock] = []
+    for r in member_df.itertuples():
+        close = pct = date_s = None
+        if r.bare in price_map:
+            close, pct, date_s = price_map[r.bare]
+            date_s = f"{date_s[:4]}-{date_s[4:6]}-{date_s[6:]}" if date_s and len(date_s) == 8 else date_s
+        stocks.append(SwMemberStock(code=r.ts_code, name=r.name, close=close, pct_chg=pct, date=date_s))
+
+    resp = SwMemberResponse(
+        l2_code=code,
+        industry_name=str(basic.name).strip() if basic else code,
+        parent_name=basic.parent_name if basic else None,
+        total=len(stocks),
+        stocks=stocks,
+    )
+    for k in [k for k in _SW_MEMBER_CACHE if k != code]:
+        _SW_MEMBER_CACHE.pop(k, None)
+    _SW_MEMBER_CACHE[code] = (_time.time(), resp)
     return resp

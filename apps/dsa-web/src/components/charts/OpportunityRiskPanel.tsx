@@ -243,9 +243,22 @@ const OpportunityRiskPanel: React.FC = () => {
     const riskAreas = activeSegs.map((s) => {
       const c0 = pts[s.a].sh_close;
       const c1 = pts[s.b].sh_close;
-      const down = c0 != null && c1 != null && c0 > 0 && c1 < c0;
+      const chgPct = c0 != null && c1 != null && c0 > 0 ? (c1 / c0 - 1) * 100 : null;
+      const down = chgPct != null && chgPct < 0;
       return [
-        { xAxis: dates[s.a], itemStyle: { color: down ? 'rgba(34,197,94,0.09)' : 'rgba(239,68,68,0.09)' } },
+        {
+          xAxis: dates[s.a],
+          itemStyle: { color: down ? 'rgba(34,197,94,0.09)' : 'rgba(239,68,68,0.09)' },
+          // 框顶标注：段内指数涨跌幅（涨红/跌绿，同市场风控曲线阶段涨跌样式）
+          label: {
+            show: chgPct != null,
+            formatter: chgPct == null ? '' : `${chgPct >= 0 ? '+' : ''}${chgPct.toFixed(1)}%`,
+            color: chgPct != null && chgPct >= 0 ? UP : DOWN,
+            fontSize: 10,
+            position: 'insideTop' as const,
+            distance: 3,
+          },
+        },
         { xAxis: dates[s.b] },
       ];
     });
@@ -537,11 +550,22 @@ const OpportunityRiskPanel: React.FC = () => {
         </>
       )}
       {/* 常驻挂载：init effect 只跑一次，条件渲染会让 ref 拿不到导致图表空白 */}
-      <div ref={containerRef} className="mt-1 h-[420px] w-full" />
+      <div className="relative mt-1 h-[420px] w-full">
+        <div ref={containerRef} className="h-full w-full" />
+        {/* 板块切换/刷新加载蒙层：有旧数据在展示时（切换创业板/科创板首查）盖在曲线上 */}
+        {loading && data && (
+          <div className="absolute inset-0 z-10 flex items-center justify-center bg-black/45" style={{ backdropFilter: 'blur(1px)' }}>
+            <div className="flex items-center gap-2 rounded-md border border-white/10 bg-[#12141c]/95 px-4 py-2.5 text-xs text-secondary-text shadow-lg">
+              <Spin size="small" className="mr-1" />
+              {BOARD_META[board].label}曲线数据计算中（首查可能触发增量统计，约 10-30 秒）…
+            </div>
+          </div>
+        )}
+      </div>
       {data && (
         <>
           <div className="mt-1 text-[10px] text-tertiary-text">
-            {data.note} · 默认展示 1 年，可切换区间 · {meta.indexName}为右轴 · 曲线经 3 日移动平均平滑显示（悬浮数值为当日真实值） · 金钉=当日综合评分 &gt;80 的交易日（钉在风险曲线上，相邻连续只标评分最高的一日） · 背景框=风险值波动段（升幅/跌幅 ≥2 个百分点，之字转折确认；按「风险」开关切换上升/下降；段内指数上涨红色、下跌绿色）
+            {data.note} · 默认展示 1 年，可切换区间 · {meta.indexName}为右轴 · 曲线经 3 日移动平均平滑显示（悬浮数值为当日真实值） · 金钉=当日综合评分 &gt;80 的交易日（钉在风险曲线上，相邻连续只标评分最高的一日） · 背景框=风险值波动段（升幅/跌幅 ≥2 个百分点，之字转折确认；按「风险」开关切换上升/下降；段内指数上涨红色、下跌绿色，框顶标注=段内{meta.indexName}涨跌幅）
           </div>
           {/* 智能策略解读 */}
           <div className="mt-3 rounded-lg border border-white/10 bg-black/20 p-3">

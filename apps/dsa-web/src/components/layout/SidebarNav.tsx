@@ -29,11 +29,11 @@ type NavItem = {
 
 const NAV_ITEMS: NavItem[] = [
   { key: 'home', labelKey: 'layout.nav.home', to: '/', icon: Home, exact: true },
-  { key: 'discovery', label: '寻股', to: '/discovery', icon: Compass, exact: true },
   { key: 'hk-monitor', label: '港股', to: '/hk-monitor', icon: Globe2 },
-  { key: 'simple-factor-backtest', label: '快测', to: '/simple-factor-backtest', icon: BarChart3 },
   { key: 'public-fund', label: '公募', to: '/public-fund', icon: Landmark },
+  { key: 'simple-factor-backtest', label: '快测', to: '/simple-factor-backtest', icon: BarChart3 },
   { key: 'broker-recommend', label: '金股', to: '/broker-recommend', icon: TrendingUp },
+  { key: 'discovery', label: '寻股', to: '/discovery', icon: Compass, exact: true },
   { key: 'etf-new-highs', label: 'ETF', to: '/etf-new-highs', icon: PieChart },
   { key: 'new-highs', label: '新高', to: '/new-highs', icon: ArrowUpRight },
   // { key: 'factor-backtest', label: '因子', to: '/factor-backtest', icon: Activity },
