@@ -273,6 +273,17 @@ const MarketRiskCurve: React.FC = () => {
               ];
             }),
           } : undefined,
+          // 参考线：低风险 20%（绿）/ 机会 30%（黄）/ 高风险 80%（红）
+          markLine: {
+            silent: true,
+            symbol: 'none',
+            animation: false,
+            data: [
+              { yAxis: 20, lineStyle: { color: '#22c55e', type: 'dashed', width: 1, opacity: 0.7 }, label: { show: true, position: 'end', distance: 2, formatter: '低风险 20', color: '#4ade80', fontSize: 10, backgroundColor: 'rgba(15,23,42,0.75)', padding: [1, 3], borderRadius: 2 } },
+              { yAxis: 30, lineStyle: { color: '#eab308', type: 'dashed', width: 1, opacity: 0.7 }, label: { show: true, position: 'end', distance: 2, formatter: '机会 30', color: '#facc15', fontSize: 10, backgroundColor: 'rgba(15,23,42,0.75)', padding: [1, 3], borderRadius: 2 } },
+              { yAxis: 80, lineStyle: { color: '#ef4444', type: 'dashed', width: 1, opacity: 0.7 }, label: { show: true, position: 'end', distance: 2, formatter: '高风险 80', color: '#f87171', fontSize: 10, backgroundColor: 'rgba(15,23,42,0.75)', padding: [1, 3], borderRadius: 2 } },
+            ],
+          },
         },
         {
           name: '跑赢市场家数占比',

@@ -157,8 +157,10 @@ const OpportunityRiskPanel: React.FC = () => {
   const pts = data?.points ?? [];
 
   // 显示层平滑：3 日居中移动平均（tooltip/统计卡仍显示当日真实值）
+  // 末尾 2 点无法构成完整居中窗口，直接用真实值，避免截断窗口把最新一天的拐点抹平
   const smooth3 = (arr: (number | null)[]): (number | null)[] =>
     arr.map((v, i) => {
+      if (i >= arr.length - 2) return v;
       const win = [arr[i - 1], v, arr[i + 1]].filter((x): x is number => x != null);
       return win.length ? win.reduce((a, b) => a + b, 0) / win.length : v;
     });
