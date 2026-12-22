@@ -3685,7 +3685,6 @@ const StyleRatioPanel: React.FC<StyleRatioPanelProps> = ({
       <div className="mb-1 flex flex-col gap-0.5">
         <div className="flex flex-wrap items-baseline justify-between gap-2">
           <span className="text-xs font-medium text-foreground">
-            风格比值 ·{' '}
             <span style={{ color: lineColor }}>
               {title}
             </span>
@@ -4612,17 +4611,17 @@ const MarginRatioPanel: React.FC = () => {
     };
   }, [points, channel]);
 
-  // 可见窗口（dataZoom 缩放联动）：null 表示默认窗口（近 3 年，与图表 initialStart 一致）
+  // 可见窗口（dataZoom 缩放联动）：null 表示默认窗口（近 1.5 年，与图表 initialStart 一致）
   const [visible, setVisible] = useState<[number, number] | null>(null);
   const onVisibleRangeChange = useCallback((s: number, e: number) => {
     setVisible((prev) => (prev && prev[0] === s && prev[1] === e ? prev : [s, e]));
   }, []);
 
-  // 默认可见窗口起点 = 近 3 年（最近交易日往前推 3 年的首个交易日下标）
+  // 默认可见窗口起点 = 近 1.5 年（最近交易日往前推 18 个月的首个交易日下标）
   const defaultStartIdx = useMemo(() => {
     if (!points?.length) return 0;
     const from = new Date(points[points.length - 1].date);
-    from.setFullYear(from.getFullYear() - 3);
+    from.setMonth(from.getMonth() - 18);
     const fromStr = from.toISOString().slice(0, 10);
     const idx = points.findIndex((p) => p.date >= fromStr);
     return idx >= 0 ? idx : 0;
@@ -4945,7 +4944,7 @@ const MarginRatioPanel: React.FC = () => {
         安全缓冲越厚，越低说明担保品对债务的覆盖趋紧；130% 为平仓警戒线（历史最低 208.8%，2013-06 钱荒）。趋势线 = 全史线性回归；上轨 =
         趋势线 + 残差 97% 分位，下轨 = 趋势线 + 残差 1% 分位。偏离为负且贴近下轨代表杠杆情绪过冷，反之过热。
         右轴黄色曲线叠加上证指数（右轴 1000 起步进 1000），观察杠杆与行情的领先/滞后关系。绿色背景 = 升破上轨（过热），红色背景 = 跌破下轨（过冷）。
-        默认展示近 3 年，可拖动缩放查看 2012 年至今全量。
+        默认展示近 1.5 年，可拖动缩放查看 2012 年至今全量。
       </p>
     </Card>
   );

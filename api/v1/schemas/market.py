@@ -872,10 +872,20 @@ class EtfFlowBoardRow(BaseModel):
     vals: List[Optional[float]] = []  # 与 cols 一一对应：当日规模−前一日规模（亿元）
 
 
+class EtfFlowCostItem(BaseModel):
+    """宽基分类的区间买入成本（以指数点位计，VWAP 口径）。"""
+    cost: Optional[float] = None  # 买入成本（指数点位）= 区间累计净流入 / 累计"指数份额"
+    current: Optional[float] = None  # 最新指数收盘价
+    pl_pct: Optional[float] = None  # 浮盈 %（现价相对成本）
+    inflow: Optional[float] = None  # 区间累计净流入（亿元，含赎回日）
+    days: int = 0  # 参与定价的净流入交易日数
+
+
 class EtfFlowBoardResponse(BaseModel):
     cols: List[str]  # 宽基列名
     rows: List[EtfFlowBoardRow]
     note: str
+    cost: Optional[Dict[str, EtfFlowCostItem]] = None  # 分类名 → 买入成本（仅宽基）
 
 
 class EtfFlowRankItem(BaseModel):

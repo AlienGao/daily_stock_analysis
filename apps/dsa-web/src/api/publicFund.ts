@@ -845,10 +845,19 @@ export type EtfFlowBoardRow = {
   vals: (number | null)[]; // 与 cols 一一对应：当日规模−前一日规模（亿元）
 };
 
+export type EtfFlowCostItem = {
+  cost: number | null; // 买入成本（指数点位）
+  current: number | null; // 最新指数收盘价
+  pl_pct: number | null; // 浮盈 %（现价相对成本）
+  inflow: number | null; // 区间累计净流入（亿元）
+  days: number; // 参与计算的交易日数
+};
+
 export type EtfFlowBoardResponse = {
   cols: string[];
   rows: EtfFlowBoardRow[];
   note: string;
+  cost?: Record<string, EtfFlowCostItem> | null; // 分类名 → 买入成本（仅宽基）
 };
 
 export async function fetchEtfFlowBoard(days = 20): Promise<EtfFlowBoardResponse> {

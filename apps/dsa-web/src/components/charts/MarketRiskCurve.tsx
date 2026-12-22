@@ -86,8 +86,9 @@ const MarketRiskCurve: React.FC = () => {
     return { start: si < 0 ? pts[0].date : pts[si].date, end: lastDate };
   }, [pts, range]);
 
-  // 有效值统计（红线/黄线在预热期外才有值）
-  const validPts = useMemo(() => pts.filter((p) => p.risk != null && p.outperform != null), [pts]);
+  // 顶部「最新」取风控值最新的点：跑赢占比可能因个股数据晚同步而暂时缺失（显示 —），
+  // 不能要求两者同时有值，否则曲线已画到最新日而顶部文字停在旧日期
+  const validPts = useMemo(() => pts.filter((p) => p.risk != null), [pts]);
   const last = validPts.length ? validPts[validPts.length - 1] : null;
   const lastIdx = last ? pts.indexOf(last) : -1;
   const riskColor = last?.risk != null
@@ -159,6 +160,40 @@ const MarketRiskCurve: React.FC = () => {
     return { riskRank, outRank };
   }, [pts]);
 
+  // 与上一交易日比较的差值：风控值（分）、跑赢占比（百分点）
+  // 向前找最近一个有值的点（跑赢占比可能因数据晚同步出现 null，跳过后再比）
+  const dayDelta = useMemo(() => {
+    const n = pts.length;
+    const riskDelta: (number | null)[] = new Array<number | null>(n).fill(null);
+    const outDelta: (number | null)[] = new Array<number | null>(n).fill(null);
+    for (let i = 1; i < n; i++) {
+      if (pts[i].risk != null) {
+        for (let j = i - 1; j >= 0; j--) {
+          if (pts[j].risk != null) {
+            riskDelta[i] = (pts[i].risk as number) - (pts[j].risk as number);
+            break;
+          }
+        }
+      }
+      if (pts[i].outperform != null) {
+        for (let j = i - 1; j >= 0; j--) {
+          if (pts[j].outperform != null) {
+            outDelta[i] = (pts[i].outperform as number) - (pts[j].outperform as number);
+            break;
+          }
+        }
+      }
+    }
+    return { riskDelta, outDelta };
+  }, [pts]);
+
+  // 差值展示：+2.31 / -1.05（涨红跌绿），无值返回空串
+  const deltaStr = (d: number | null | undefined, digits = 2) => {
+    if (d == null) return '';
+    return `${d >= 0 ? '+' : ''}${d.toFixed(digits)}`;
+  };
+  const deltaColor = (d: number | null | undefined) => (d == null ? '' : d >= 0 ? '#f87171' : '#4ade80');
+
   // 括号内仅展示分位百分数（如 87%），无文字说明
   const rankStr = (r: number | null | undefined) => (r != null ? `${Math.round(r)}%` : '—');
 
@@ -187,12 +222,18 @@ const MarketRiskCurve: React.FC = () => {
           const p = pts[idx];
           const rr = idx >= 0 ? pctRank.riskRank[idx] : null;
           const oo = idx >= 0 ? pctRank.outRank[idx] : null;
+          const dR = idx >= 0 ? dayDelta.riskDelta[idx] : null;
+          const dO = idx >= 0 ? dayDelta.outDelta[idx] : null;
           const row = (name: string, color: string, val: string) =>
             `<div>${name} <span style="color:${color};font-weight:600">${val}</span></div>`;
+          const deltaHtml = (d: number | null, unit: string) =>
+            d == null
+              ? ''
+              : `，<span style="color:${deltaColor(d)}" title="与上一交易日比较">较上日 ${deltaStr(d)}${unit}</span>`;
           let html = `<div style="font-weight:600;margin-bottom:4px">${arr[0]?.name ?? ''}</div>`;
           for (const q of arr) {
-            if (q.seriesName === '风控值') html += row('风控值', RISK_COLOR, `${q.value!.toFixed(2)}（${rankStr(rr)}）`);
-            else if (q.seriesName === '跑赢市场家数占比') html += row('跑赢市场家数占比', OUT_COLOR, `${q.value!.toFixed(2)}%（${rankStr(oo)}）`);
+            if (q.seriesName === '风控值') html += row('风控值', RISK_COLOR, `${q.value!.toFixed(2)}（${rankStr(rr)}${deltaHtml(dR, ' 分')}）`);
+            else if (q.seriesName === '跑赢市场家数占比') html += row('跑赢市场家数占比', OUT_COLOR, `${q.value!.toFixed(2)}%（${rankStr(oo)}${deltaHtml(dO, '%')}）`);
             else if (q.seriesName === '上证指数') {
               const pct = p?.sh_pct;
               const pctHtml = pct != null
@@ -309,7 +350,7 @@ const MarketRiskCurve: React.FC = () => {
         },
       ],
     };
-  }, [pts, rangeWindow, showPhases, rallyPhases, pctRank]);
+  }, [pts, rangeWindow, showPhases, rallyPhases, pctRank, dayDelta]);
 
   useEffect(() => {
     if (!containerRef.current) return;
@@ -359,10 +400,36 @@ const MarketRiskCurve: React.FC = () => {
               <span className="text-xs text-secondary-text">
                 最新（{last.date}）：风控值{' '}
                 <span className="font-mono font-bold" style={{ color: riskColor }}>{last.risk?.toFixed(1)}</span>
-                （{rankStr(lastIdx >= 0 ? pctRank.riskRank[lastIdx] : null)}）
+                （{rankStr(lastIdx >= 0 ? pctRank.riskRank[lastIdx] : null)}
+                {lastIdx >= 0 && dayDelta.riskDelta[lastIdx] != null && (
+                  <span
+                    className="font-mono text-[10px]"
+                    style={{ color: deltaColor(dayDelta.riskDelta[lastIdx]) }}
+                    title="与上一交易日比较（单位：分）"
+                  >
+                    ，较上日 {deltaStr(dayDelta.riskDelta[lastIdx])} 分
+                  </span>
+                )}
+                ）
                 {' '}· 跑赢占比{' '}
-                <span className="font-mono font-bold" style={{ color: OUT_COLOR }}>{last.outperform?.toFixed(1)}%</span>
-                （{rankStr(lastIdx >= 0 ? pctRank.outRank[lastIdx] : null)}）
+                {last.outperform != null ? (
+                  <>
+                    <span className="font-mono font-bold" style={{ color: OUT_COLOR }}>{last.outperform.toFixed(1)}%</span>
+                    （{rankStr(lastIdx >= 0 ? pctRank.outRank[lastIdx] : null)}
+                    {lastIdx >= 0 && dayDelta.outDelta[lastIdx] != null && (
+                      <span
+                        className="font-mono text-[10px]"
+                        style={{ color: deltaColor(dayDelta.outDelta[lastIdx]) }}
+                        title="与上一交易日比较（单位：百分点）"
+                      >
+                        ，较上日 {deltaStr(dayDelta.outDelta[lastIdx])}%
+                      </span>
+                    )}
+                    ）
+                  </>
+                ) : (
+                  <span title="个股 20 日收益数据尚未同步到最新交易日，稍后自动补上">—</span>
+                )}
                 {last.sh_close != null && (
                   <>
                     {' '}· 上证{' '}

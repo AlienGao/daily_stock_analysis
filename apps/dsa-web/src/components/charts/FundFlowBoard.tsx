@@ -69,6 +69,11 @@ const FundFlowBoard: React.FC<{ kind?: 'base' | 'theme' }> = ({ kind = 'base' })
     [colSums],
   );
 
+  // 成本线/浮盈行（仅宽基）：后端返回 cost 字段时展示
+  const hasCostRows = !!(data && !isTheme && data.cost && Object.keys(data.cost).length > 0);
+  // 底部固定行高（px），用于 sticky bottom 偏移：浮盈在最底(0)、成本线(38)、汇总(76)
+  const FOOT_H = 38;
+
   const load = (d: number = days) => {
     setLoading(true);
     setErr(null);
@@ -201,6 +206,7 @@ const FundFlowBoard: React.FC<{ kind?: 'base' | 'theme' }> = ({ kind = 'base' })
           加载失败：{err}
         </div>
       ) : data && data.rows.length > 0 ? (
+        <div className="relative">
         <div className="max-h-[68vh] overflow-auto rounded-lg border border-white/10 bg-black/20">
           <table
             className="w-full table-fixed text-[13px]"
@@ -264,8 +270,8 @@ const FundFlowBoard: React.FC<{ kind?: 'base' | 'theme' }> = ({ kind = 'base' })
               <tfoot>
                 <tr>
                   <th
-                    className="sticky bottom-0 left-0 z-30 border-r border-white/10 bg-[#12141c] px-2 py-2 text-left font-medium text-secondary-text"
-                    style={{ borderTop: '2px solid rgba(255,255,255,0.18)' }}
+                    className="sticky left-0 z-30 h-[38px] border-r border-white/10 bg-[#12141c] px-2 py-2 text-left font-medium text-secondary-text"
+                    style={{ bottom: hasCostRows ? FOOT_H * 2 : 0, borderTop: '2px solid rgba(255,255,255,0.18)' }}
                     title={`${RANGE_OPTIONS.find((o) => o.value === range)?.label}各分类累计净流入（亿元）`}
                   >
                     汇总
@@ -277,8 +283,9 @@ const FundFlowBoard: React.FC<{ kind?: 'base' | 'theme' }> = ({ kind = 'base' })
                     return (
                       <th
                         key={i}
-                        className={`sticky bottom-0 border-white/10 px-2 py-2 text-center font-mono tabular-nums font-semibold ${isSum && isTheme ? 'right-0 z-30' : 'z-20'}`}
+                        className={`sticky h-[38px] border-white/10 px-2 py-2 text-center font-mono tabular-nums font-semibold ${isSum && isTheme ? 'right-0 z-30' : 'z-20'}`}
                         style={{
+                          bottom: hasCostRows ? FOOT_H * 2 : 0,
                           borderTop: '2px solid rgba(255,255,255,0.18)',
                           background: bg
                             ? `linear-gradient(0deg, ${bg}, ${bg}), #12141c`
@@ -292,9 +299,96 @@ const FundFlowBoard: React.FC<{ kind?: 'base' | 'theme' }> = ({ kind = 'base' })
                     );
                   })}
                 </tr>
+                {hasCostRows && (
+                <tr>
+                  <th
+                    className="sticky left-0 z-30 h-[38px] border-r border-white/10 bg-[#12141c] px-2 py-2 text-left font-medium text-secondary-text"
+                    style={{ bottom: FOOT_H, borderTop: '1px solid rgba(255,255,255,0.10)' }}
+                    title="区间买入成本（指数点位）：仅取净流入日，每日买入份额 = 当日净流入 ÷ 当日指数收盘价，成本 = 累计净买入 ÷ 累计份额（VWAP 口径）。悬浮各列查看现价与净流入"
+                  >
+                    成本线
+                  </th>
+                  {data.cols.map((c, i) => {
+                    const isSum = i === data.cols.length - 1;
+                    const it = data.cost?.[c];
+                    // 成本值颜色跟随盈亏：浮盈红 / 浮亏绿（中国惯例）
+                    const color =
+                      it?.pl_pct == null
+                        ? 'var(--text-tertiary, #64748b)'
+                        : it.pl_pct > 0
+                          ? '#f87171'
+                          : it.pl_pct < 0
+                            ? '#4ade80'
+                            : '#e2e8f0';
+                    const tip = it?.cost == null
+                      ? undefined
+                      : `成本 ${it.cost} · 现价 ${it.current ?? '--'} · 浮盈 ${it.pl_pct > 0 ? '+' : ''}${it.pl_pct ?? '--'}% · 区间净流入 ${it.inflow > 0 ? '+' : ''}${it.inflow ?? '--'} 亿 · ${it.days} 个净流入交易日`;
+                    return (
+                      <th
+                        key={c}
+                        title={tip}
+                        className={`sticky h-[38px] border-white/10 bg-[#12141c] px-2 py-2 text-center font-mono tabular-nums text-[12px] font-semibold ${isSum && isTheme ? 'right-0 z-30' : 'z-20'}`}
+                        style={{
+                          bottom: FOOT_H,
+                          borderTop: '1px solid rgba(255,255,255,0.10)',
+                          color,
+                          borderLeft: isSum ? '2px solid rgba(255,255,255,0.18)' : undefined,
+                        }}
+                      >
+                        {it?.cost != null ? it.cost.toFixed(1) : '--'}
+                      </th>
+                    );
+                  })}
+                </tr>
+                )}
+                {hasCostRows && (
+                <tr>
+                  <th
+                    className="sticky bottom-0 left-0 z-30 h-[38px] border-r border-white/10 bg-[#12141c] px-2 py-2 text-left font-medium text-secondary-text"
+                    style={{ borderTop: '1px solid rgba(255,255,255,0.10)' }}
+                    title="现价相对区间买入成本的涨跌幅：正为浮盈（红），负为浮亏（绿）"
+                  >
+                    浮盈
+                  </th>
+                  {data.cols.map((c, i) => {
+                    const isSum = i === data.cols.length - 1;
+                    const it = data.cost?.[c];
+                    // 浮盈红 / 浮亏绿（中国惯例）
+                    const color =
+                      it?.pl_pct == null
+                        ? 'var(--text-tertiary, #64748b)'
+                        : it.pl_pct > 0
+                          ? '#f87171'
+                          : it.pl_pct < 0
+                            ? '#4ade80'
+                            : '#e2e8f0';
+                    return (
+                      <th
+                        key={c}
+                        title={it?.pl_pct == null ? undefined : `${c} 浮盈 ${it.pl_pct > 0 ? '+' : ''}${it.pl_pct}%（现价 ${it.current ?? '--'} vs 成本 ${it.cost ?? '--'}）`}
+                        className={`sticky bottom-0 h-[38px] border-white/10 bg-[#12141c] px-2 py-2 text-center font-mono tabular-nums text-[12px] font-semibold ${isSum && isTheme ? 'right-0 z-30' : 'z-20'}`}
+                        style={{
+                          borderTop: '1px solid rgba(255,255,255,0.10)',
+                          color,
+                          borderLeft: isSum ? '2px solid rgba(255,255,255,0.18)' : undefined,
+                        }}
+                      >
+                        {it?.pl_pct != null ? `${it.pl_pct > 0 ? '+' : ''}${it.pl_pct.toFixed(2)}%` : '--'}
+                      </th>
+                    );
+                  })}
+                </tr>
+                )}
               </tfoot>
             )}
           </table>
+        </div>
+        {loading && (
+          <div className="absolute inset-0 z-40 flex items-center justify-center rounded-lg bg-black/45">
+            <Loader2 className="mr-2 h-5 w-5 animate-spin text-secondary-text" />
+            <span className="text-sm text-secondary-text">数据加载中…</span>
+          </div>
+        )}
         </div>
       ) : (
         <div className="text-sm text-tertiary-text">暂无数据</div>

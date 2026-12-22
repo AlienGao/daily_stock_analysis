@@ -65,6 +65,7 @@ from api.v1.schemas.market import (
     SwMemberResponse,
     SwMemberStock,
     EtfFlowBoardResponse,
+    EtfFlowCostItem,
     EtfFlowRankItem,
     EtfFlowRankResponse,
     EtfFlowBoardRow,
@@ -2519,7 +2520,13 @@ def get_index_risk_curve() -> IndexRiskCurveResponse:
     d_raw = idx["td"].astype(str)
     idx["date"] = d_raw.str.slice(0, 4) + "-" + d_raw.str.slice(4, 6) + "-" + d_raw.str.slice(6, 8)
     latest_str = idx["date"].iloc[-1]
-    cached = _IRC_CACHE.get(latest_str)
+    # 缓存 key 同时含指数最新日与个股最新日：个股行情比指数晚同步时（outperform 缺最新日），
+    # 个股补上后 key 变化立即重建，避免最长 10 分钟返回缺最新跑赢占比的旧响应
+    with db.get_session() as session:
+        conn = session.connection()
+        smax_key = str(conn.execute(text("SELECT MAX(date) FROM stock_daily")).scalar() or "")
+        session.commit()
+    cached = _IRC_CACHE.get(f"{latest_str}:{smax_key}")
     if cached is not None and _time.time() - cached[0] < _IRC_CACHE_TTL:
         return cached[1]
 
@@ -2663,7 +2670,10 @@ def get_index_risk_curve() -> IndexRiskCurveResponse:
     # 清理过期日期缓存（保留最新交易日条目）
     for k in [k for k in _IRC_CACHE if k != latest_str]:
         _IRC_CACHE.pop(k, None)
-    _IRC_CACHE[latest_str] = (_time.time(), resp)
+    _IRC_CACHE[f"{latest_str}:{smax_key}"] = (_time.time(), resp)
+    # 清理旧 key，避免长期运行后字典膨胀
+    for k in [k for k in _IRC_CACHE if k != f"{latest_str}:{smax_key}"]:
+        _IRC_CACHE.pop(k, None)
     return resp
 
 
@@ -2932,6 +2942,25 @@ _ETF_FLOW_COLS = [
     "深证100", "中证800", "上证180",
 ]
 
+# 宽基分类 → 代表性宽基指数（用于买入成本计算：以指数点位计的 VWAP）
+_ETF_FLOW_INDEX: dict[str, str] = {
+    "沪深300": "000300.SH",
+    "中证A500": "000510.SH",
+    "科创板": "000688.SH",  # 科创板综合未有日线，用科创50 代表
+    "创业板": "399006.SZ",
+    "科创50": "000688.SH",
+    "创业板50": "399673.SZ",
+    "中证500": "000905.SH",
+    "中证1000": "000852.SH",
+    "中证2000": "932000.CSI",
+    "红利": "000922.CSI",  # 中证红利
+    "上证50": "000016.SH",
+    "科创100": "000698.SH",
+    "深证100": "399330.SZ",
+    "中证800": "000906.SH",
+    "上证180": "000010.SH",
+}
+
 # 行业/主题/债券/货币关键词：命中则不算宽基
 _ETF_FLOW_EXCLUDE = [
     "半导体", "芯片", "集成电路", "存储", "人工智能", "AI", "机器人", "算力", "大数据", "云计算",
@@ -3121,27 +3150,30 @@ def get_etf_flow_board(
     # 列序固定（用户指定顺序），不再按成交额动态排序
     cols_sorted = _ETF_FLOW_COLS
 
+    # 逐日分类差值（基金级配对，与展示行同口径）；未完整日不计入
+    day_cat_diff: dict[str, dict[str, float]] = {}
+    for d in date_list:
+        prev_d = cal_asc[cal_asc.index(d) - 1] if cal_asc.index(d) > 0 else None
+        if d in _inc or prev_d is None or prev_d in _inc:
+            continue
+        diffs: dict[str, float] = {}
+        for code, cat in fund_cat.items():
+            a = fund_sz.get(code, {}).get(prev_d)
+            b = fund_sz.get(code, {}).get(d)
+            if a is not None and b is not None:
+                diffs[cat] = diffs.get(cat, 0.0) + (b - a)
+        day_cat_diff[d] = diffs
+
     out_rows: list[EtfFlowBoardRow] = []
     for d in reversed(date_list):
         prev_d = cal_asc[cal_asc.index(d) - 1] if cal_asc.index(d) > 0 else None
         cur = size_yi.get(d, {})
-        prev = size_yi.get(prev_d, {}) if prev_d else {}
         if d in _inc or prev_d is None or prev_d in _inc:
             # 当日或前一日数据未完整：差值留空避免误导，规模合计仍展示
             vals: list[float | None] = [None] * len(cols_sorted)
         else:
-            vals = []
-            for c in cols_sorted:
-                # 基金级配对差值：仅统计前后两日都有值的基金，避免缺数日产生假流出
-                diff = 0.0
-                for code, cat in fund_cat.items():
-                    if cat != c:
-                        continue
-                    a = fund_sz.get(code, {}).get(prev_d)
-                    b = fund_sz.get(code, {}).get(d)
-                    if a is not None and b is not None:
-                        diff += b - a
-                vals.append(round(diff, 1))
+            diffs = day_cat_diff.get(d, {})
+            vals = [round(diffs.get(c, 0.0), 1) for c in cols_sorted]
         # 汇总列：该日已展示分类差值之和（缺失日不计）
         valid = [v for v in vals if v is not None]
         vals.append(round(sum(valid), 1) if valid else None)
@@ -3151,10 +3183,98 @@ def get_etf_flow_board(
             vals=vals,
         ))
 
+    # 买入成本：以「净买入额 ÷ 当日指数收盘价」为每日买入的指数份额，
+    # 区间成本 = 累计净流入 ÷ 累计份额（VWAP 口径，单位为指数点位）
+    idx_codes = sorted({c for c in _ETF_FLOW_INDEX.values()})
+    idx_close: dict[str, dict[str, float]] = {c: {} for c in idx_codes}
+    with db.get_session() as session:
+        conn = session.connection()
+        for c in idx_codes:
+            for r in conn.execute(text(
+                "SELECT trade_date, close FROM index_daily "
+                "WHERE ts_code = :c AND trade_date >= :d AND close IS NOT NULL"),
+                {"c": c, "d": win_start}).fetchall():
+                idx_close[c][str(r.trade_date)] = float(r.close)
+        session.commit()
+    # 缺数据的指数（如中证红利）从 Tushare 懒补并落库
+    latest_d = show_dates[-1] if show_dates else win_start
+    api_ = api
+    for c in idx_codes:
+        if idx_close[c] or api_ is None:
+            continue
+        try:
+            df = api_.index_daily(ts_code=c, start_date=win_start, end_date=latest_d)
+        except Exception:  # noqa: BLE001
+            continue
+        if df is None or df.empty:
+            continue
+        irows = []
+        for r in df.itertuples():
+            d = str(getattr(r, "trade_date", ""))
+            cl = getattr(r, "close", None)
+            if not d or cl is None:
+                continue
+            idx_close[c][d] = float(cl)
+            irows.append({"ts_code": c, "trade_date": d, "close": float(cl),
+                          "open": getattr(r, "open", None), "high": getattr(r, "high", None),
+                          "low": getattr(r, "low", None), "pre_close": getattr(r, "pre_close", None),
+                          "pct_chg": getattr(r, "pct_chg", None),
+                          "vol": getattr(r, "vol", None), "amount": getattr(r, "amount", None)})
+        if irows:
+            with db.get_session() as session:
+                conn = session.connection()
+                conn.execute(text("""
+                    INSERT INTO index_daily (ts_code, trade_date, open, high, low, close,
+                        pre_close, pct_chg, vol, amount)
+                    VALUES (:ts_code, :trade_date, :open, :high, :low, :close,
+                        :pre_close, :pct_chg, :vol, :amount)
+                    ON CONFLICT(ts_code, trade_date) DO UPDATE SET
+                        close=excluded.close, open=excluded.open, high=excluded.high,
+                        low=excluded.low, pre_close=excluded.pre_close, pct_chg=excluded.pct_chg,
+                        vol=excluded.vol, amount=excluded.amount, updated_at=CURRENT_TIMESTAMP
+                """), irows)
+                session.commit()
+
+    cost_map: dict[str, EtfFlowCostItem] = {}
+    for cat, ic in _ETF_FLOW_INDEX.items():
+        if cat not in cols_sorted:
+            continue
+        closes = idx_close.get(ic, {})
+        if not closes:
+            continue
+        inflow = 0.0  # 区间累计净流入（含赎回）
+        buy_amt = 0.0  # 净流入日的累计净买入额
+        buy_units = 0.0  # 净流入日累计买入份额（亿元 ÷ 指数点位）
+        days_n = 0
+        for d, diffs in day_cat_diff.items():
+            v = diffs.get(cat)
+            cl = closes.get(d)
+            if v is None or cl is None or cl <= 0:
+                continue
+            inflow += v
+            # 仅净流入日参与买入成本：赎回日不定价，避免买卖相抵后成本失真
+            if v > 0:
+                buy_amt += v
+                buy_units += v / cl
+                days_n += 1
+        cost = buy_amt / buy_units if days_n > 0 and buy_units > 1e-9 else None
+        cur = closes.get(max(closes))  # 窗口内最新收盘价
+        pl = None
+        if cost is not None and cur is not None and cost > 0:
+            pl = round((cur / cost - 1) * 100, 2)
+        cost_map[cat] = EtfFlowCostItem(
+            cost=round(cost, 1) if cost is not None else None,
+            current=round(cur, 2) if cur is not None else None,
+            pl_pct=pl,
+            inflow=round(inflow, 1) if days_n > 0 else None,
+            days=days_n,
+        )
+
     resp = EtfFlowBoardResponse(
         cols=cols_sorted + ["汇总"],
         rows=out_rows,
         note="宽基 ETF 按名称聚合，单元格=当日总规模−前一交易日总规模（亿元）；列按最新交易日成交额降序；红=净流入，绿=净流出",
+        cost=cost_map or None,
     )
     _ETF_FLOW_CACHE.clear()
     _ETF_FLOW_CACHE[days] = (_time.time(), resp)
