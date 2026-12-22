@@ -263,6 +263,9 @@ export type PublicFundNavItem = {
   chg_6m?: number | null; // 近 6 月涨跌幅 %
   chg_1y?: number | null; // 近 1 年涨跌幅 %
   chg_ytd?: number | null; // 今年来涨跌幅 %
+  drift2_cnt?: number | null; // 近一年收益漂移 |实际−估算|>2% 的天数（后台统计中为 null）
+  drift_days?: number | null; // 近一年参与漂移统计的天数
+  score?: number | null; // 综合评分 0-100：近1年收益分位×60% + 无漂移分位×40%
 };
 
 export type PublicFundNavResponse = {
@@ -830,6 +833,61 @@ export type SwMemberResponse = {
 export async function fetchSwQuadrantMembers(code: string): Promise<SwMemberResponse> {
   const resp = await apiClient.get<SwMemberResponse>('/api/v1/market/sw-quadrant-members', {
     params: { code },
+  });
+  return resp.data;
+}
+
+// ── 资金看板（宽基 ETF 分类聚合规模日差值） ──────────────────────
+
+export type EtfFlowBoardRow = {
+  date: string; // YYYY-MM-DD
+  total: number | null; // 该日宽基合计规模（亿元）
+  vals: (number | null)[]; // 与 cols 一一对应：当日规模−前一日规模（亿元）
+};
+
+export type EtfFlowBoardResponse = {
+  cols: string[];
+  rows: EtfFlowBoardRow[];
+  note: string;
+};
+
+export async function fetchEtfFlowBoard(days = 20): Promise<EtfFlowBoardResponse> {
+  const resp = await apiClient.get<EtfFlowBoardResponse>('/api/v1/market/etf-flow-board', {
+    params: { days },
+  });
+  return resp.data;
+}
+
+export type EtfFlowRankItem = {
+  name: string;
+  value: number | null; // 区间累计净流入（亿元），降序
+};
+
+export type EtfFlowRankResponse = {
+  period: '5d' | '21d' | 'ytd';
+  end_date: string;
+  items: EtfFlowRankItem[];
+};
+
+export async function fetchEtfFlowRank(period: '5d' | '21d' | 'ytd'): Promise<EtfFlowRankResponse> {
+  const resp = await apiClient.get<EtfFlowRankResponse>('/api/v1/market/etf-flow-rank', {
+    params: { period },
+  });
+  return resp.data;
+}
+
+// ── 资金看板·行业主题（与宽基同构，分类不同） ──────────────────────
+
+export async function fetchEtfThemeBoard(days = 20): Promise<EtfFlowBoardResponse> {
+  const resp = await apiClient.get<EtfFlowBoardResponse>('/api/v1/market/etf-theme-board', {
+    params: { days },
+  });
+  return resp.data;
+}
+
+export async function fetchEtfThemeRank(period: '5d' | '21d' | 'ytd'): Promise<EtfFlowRankResponse> {
+  const resp = await apiClient.get<EtfFlowRankResponse>('/api/v1/market/etf-theme-rank', {
+    params: { period },
   });
   return resp.data;
 }

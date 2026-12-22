@@ -11,6 +11,8 @@ import { CandlestickMiniChart } from '../components/charts/CandlestickMiniChart'
 import OpportunityRiskPanel from '../components/charts/OpportunityRiskPanel';
 import MarketRiskCurve from '../components/charts/MarketRiskCurve';
 import SwQuadrantPanel from '../components/charts/SwQuadrantPanel';
+import FundFlowBoard from '../components/charts/FundFlowBoard';
+import DailyFlowStack from '../components/charts/DailyFlowStack';
 import NavDevScatterChart from '../components/charts/NavDevScatterChart';
 import FundNavTrendChart from '../components/charts/FundNavTrendChart';
 import type { DrawLine, MiniExtraLine } from '../components/charts/CandlestickMiniChart';
@@ -650,14 +652,14 @@ const navColumns: ColumnsType<PublicFundNavItem> = [
       <span className="font-medium text-foreground" title={row.ts_code}>{name || row.ts_code}</span>
     ),
   },
-  {
-    title: '基金类型',
-    dataIndex: 'fund_type',
-    key: 'fund_type',
-    width: 85,
-    render: (t: string | null | undefined) =>
-      t ? <span className="text-sm text-secondary-text">{t}</span> : <span className="text-xs text-tertiary-text">--</span>,
-  },
+  // {
+  //   title: '基金类型',
+  //   dataIndex: 'fund_type',
+  //   key: 'fund_type',
+  //   width: 85,
+  //   render: (t: string | null | undefined) =>
+  //     t ? <span className="text-sm text-secondary-text">{t}</span> : <span className="text-xs text-tertiary-text">--</span>,
+  // },
   {
     title: '最新净值',
     dataIndex: 'unit_nav',
@@ -671,7 +673,7 @@ const navColumns: ColumnsType<PublicFundNavItem> = [
     title: '净值日期',
     dataIndex: 'nav_date',
     key: 'nav_date',
-    width: 105,
+    width: 90,
     render: (d: string | null | undefined) => (
       <span className="font-mono text-xs text-secondary-text">{d || '--'}</span>
     ),
@@ -680,7 +682,7 @@ const navColumns: ColumnsType<PublicFundNavItem> = [
     title: '近一周',
     dataIndex: 'chg_1w',
     key: 'chg_1w',
-    width: 90,
+    width: 80,
     align: 'right',
     ...chgSorter,
     render: (v?: number | null) => <ChangeText value={v} />,
@@ -689,7 +691,7 @@ const navColumns: ColumnsType<PublicFundNavItem> = [
     title: '近1月',
     dataIndex: 'chg_1m',
     key: 'chg_1m',
-    width: 90,
+    width: 80,
     align: 'right',
     ...chgSorter,
     render: (v?: number | null) => <ChangeText value={v} />,
@@ -698,7 +700,7 @@ const navColumns: ColumnsType<PublicFundNavItem> = [
     title: '近3月',
     dataIndex: 'chg_3m',
     key: 'chg_3m',
-    width: 90,
+    width: 80,
     align: 'right',
     ...chgSorter,
     render: (v?: number | null) => <ChangeText value={v} />,
@@ -707,7 +709,7 @@ const navColumns: ColumnsType<PublicFundNavItem> = [
     title: '近6月',
     dataIndex: 'chg_6m',
     key: 'chg_6m',
-    width: 90,
+    width: 80,
     align: 'right',
     ...chgSorter,
     render: (v?: number | null) => <ChangeText value={v} />,
@@ -716,7 +718,7 @@ const navColumns: ColumnsType<PublicFundNavItem> = [
     title: '近1年',
     dataIndex: 'chg_1y',
     key: 'chg_1y',
-    width: 90,
+    width: 85,
     align: 'right',
     ...chgSorter,
     render: (v?: number | null) => <ChangeText value={v} />,
@@ -725,15 +727,63 @@ const navColumns: ColumnsType<PublicFundNavItem> = [
     title: '今年来',
     dataIndex: 'chg_ytd',
     key: 'chg_ytd',
-    width: 90,
+    width: 85,
     align: 'right',
     ...chgSorter,
     defaultSortOrder: 'descend',
     render: (v?: number | null) => <ChangeText value={v} />,
   },
+  {
+    title: (
+      <span
+        title="近一年内 |当日实际收益 − 持仓估算收益| > 2% 的交易日天数（口径与偏移散点一致）；参与统计天数见悬浮提示"
+      >
+        漂移&gt;2%次数
+      </span>
+    ),
+    dataIndex: 'drift2_cnt',
+    key: 'drift2_cnt',
+    width: 120,
+    align: 'right',
+    ...chgSorter,
+    render: (v: number | null | undefined, row) => {
+      if (v == null) return <span className="text-xs text-tertiary-text">--</span>;
+      // 次数越多漂移越频繁：≥60 红、≥30 橙、≥15 黄，其余常规
+      const c = v >= 60 ? '#ef4444' : v >= 30 ? '#f97316' : v >= 15 ? '#eab308' : undefined;
+      return (
+        <span
+          className={`font-mono text-sm font-semibold ${c ? '' : 'text-foreground'}`}
+          style={c ? { color: c } : undefined}
+          title={`近一年 ${row.drift_days ?? '--'} 个交易日参与统计（当日净值已披露且持仓行情覆盖率 ≥50%）`}
+        >
+          {v}
+        </span>
+      );
+    },
+  },
+  {
+    title: (
+      <span
+        title="综合评分 = 近一年收益分位 ×60% + (100 − 漂移>2%次数分位) ×40%，0-100（分位在全量基金内计算）；漂移次数越多分数越低、收益越高分数越高；近一年参与漂移统计 <120 天的基金不给分"
+      >
+        综合评分
+      </span>
+    ),
+    dataIndex: 'score',
+    key: 'score',
+    width: 90,
+    align: 'right',
+    ...chgSorter,
+    render: (v: number | null | undefined) => {
+      if (v == null) return <span className="text-xs text-tertiary-text">--</span>;
+      // 配色与 KDJ 评分列一致：≥70 绿、50-70 黄、30-50 橙、<30 红
+      const c = v >= 70 ? '#22c55e' : v >= 50 ? '#eab308' : v >= 30 ? '#f97316' : '#ef4444';
+      return <span className="font-mono text-sm font-bold" style={{ color: c }}>{v.toFixed(1)}</span>;
+    },
+  },
 ];
 
-type ViewKey = 'oprisk' | 'mratio' | 'style' | 'funds' | 'stocks' | 'industry' | 'swind' | 'margin' | 'etf';
+type ViewKey = 'oprisk' | 'mratio' | 'style' | 'flow' | 'funds' | 'stocks' | 'industry' | 'swind' | 'margin' | 'etf';
 
 // ── 基金展开：最近 4 个报告期重仓股变化 ──────────────────────
 
@@ -2805,6 +2855,7 @@ type MarginSignal = {
   ma3DiffPct: number | null; // 最新 MA3 较前一日 MA3 变化（%）
   latestDate: string;
   ma3Dir: 'up' | 'down' | 'flat';
+  prevMa3Dir: 'up' | 'down' | 'flat'; // 前一日 MA3 方向（用于判断「转」）
   consec: number; // 连续同方向天数，正=连续上升，负=连续下降
 };
 
@@ -2817,7 +2868,9 @@ const analyzeMarginSeries = (series: number[]) => {
   const ma3 = (i: number) => (series[i] + series[i - 1] + series[i - 2]) / 3;
   const a = ma3(n - 1);
   const b = ma3(n - 2);
+  const c = ma3(n - 3);
   const ma3Dir: MarginSignal['ma3Dir'] = a < b ? 'down' : a > b ? 'up' : 'flat';
+  const prevMa3Dir: MarginSignal['ma3Dir'] = b < c ? 'down' : b > c ? 'up' : 'flat';
   let consec = 0;
   for (let i = n - 1; i > 0; i--) {
     const dv = series[i] - series[i - 1];
@@ -2834,6 +2887,7 @@ const analyzeMarginSeries = (series: number[]) => {
     ma3Diff: a - b,
     ma3DiffPct: b > 0 ? ((a / b - 1) * 100) : null,
     ma3Dir,
+    prevMa3Dir,
     consec,
   };
 };
@@ -2958,6 +3012,7 @@ const MarginSignalCard: React.FC<{
 
 // 信号看板（通用）：MA3 转降/转升 + 连续 3 日下降/上升 四象限
 // redWhen：卡片边框的红色方向（行业正相关→'up' 余额升看多；ETF 负相关→'down' 余额降逆势看多）
+// freshOnly：只展示新发信号——MA3 今日转方向（前一日方向不同）、连续升降恰满 3 日
 const MarginSignalBoard: React.FC<{
   title: string;
   countLabel: string;
@@ -2966,11 +3021,12 @@ const MarginSignalBoard: React.FC<{
   redWhen: 'up' | 'down';
   corrNote: string;
   onChipClick?: (s: MarginSignal) => void;
-}> = ({ title, countLabel, signals, latestDate, redWhen, corrNote, onChipClick }) => {
-  const ma3Down = signals.filter((s) => s.ma3Dir === 'down');
-  const ma3Up = signals.filter((s) => s.ma3Dir === 'up');
-  const consecDown = signals.filter((s) => s.consec <= -3);
-  const consecUp = signals.filter((s) => s.consec >= 3);
+  freshOnly?: boolean;
+}> = ({ title, countLabel, signals, latestDate, redWhen, corrNote, onChipClick, freshOnly }) => {
+  const ma3Down = signals.filter((s) => s.ma3Dir === 'down' && (!freshOnly || s.prevMa3Dir !== 'down'));
+  const ma3Up = signals.filter((s) => s.ma3Dir === 'up' && (!freshOnly || s.prevMa3Dir !== 'up'));
+  const consecDown = freshOnly ? signals.filter((s) => s.consec === -3) : signals.filter((s) => s.consec <= -3);
+  const consecUp = freshOnly ? signals.filter((s) => s.consec === 3) : signals.filter((s) => s.consec >= 3);
   const borderOf = (dir: 'up' | 'down') =>
     dir === redWhen ? 'border-red-500/50' : 'border-emerald-500/50';
   return (
@@ -2987,10 +3043,10 @@ const MarginSignalBoard: React.FC<{
         </span>
       </div>
       <div className="grid grid-cols-1 gap-2 md:grid-cols-2">
-        <MarginSignalCard title="MA3 转降" hint="3 日平均余额向下 · 数字为 MA3 日差" list={ma3Down} tone="down" metric="ma3" borderClass={borderOf('down')} onChipClick={onChipClick} flipColor={redWhen === 'down'} />
-        <MarginSignalCard title="连续 3 日下降" hint="原始余额连降 ≥3 天" list={consecDown} tone="down" metric="daily" borderClass={borderOf('down')} onChipClick={onChipClick} flipColor={redWhen === 'down'} />
-        <MarginSignalCard title="MA3 转升" hint="3 日平均余额向上 · 数字为 MA3 日差" list={ma3Up} tone="up" metric="ma3" borderClass={borderOf('up')} onChipClick={onChipClick} flipColor={redWhen === 'down'} />
-        <MarginSignalCard title="连续 3 日上升" hint="原始余额连升 ≥3 天" list={consecUp} tone="up" metric="daily" borderClass={borderOf('up')} onChipClick={onChipClick} flipColor={redWhen === 'down'} />
+        <MarginSignalCard title="MA3 转降" hint={freshOnly ? 'MA3 今日由升/平转降 · 数字为 MA3 日差' : '3 日平均余额向下 · 数字为 MA3 日差'} list={ma3Down} tone="down" metric="ma3" borderClass={borderOf('down')} onChipClick={onChipClick} flipColor={redWhen === 'down'} />
+        <MarginSignalCard title="连续 3 日下降" hint={freshOnly ? '原始余额连降恰满 3 天' : '原始余额连降 ≥3 天'} list={consecDown} tone="down" metric="daily" borderClass={borderOf('down')} onChipClick={onChipClick} flipColor={redWhen === 'down'} />
+        <MarginSignalCard title="MA3 转升" hint={freshOnly ? 'MA3 今日由降/平转升 · 数字为 MA3 日差' : '3 日平均余额向上 · 数字为 MA3 日差'} list={ma3Up} tone="up" metric="ma3" borderClass={borderOf('up')} onChipClick={onChipClick} flipColor={redWhen === 'down'} />
+        <MarginSignalCard title="连续 3 日上升" hint={freshOnly ? '原始余额连升恰满 3 天' : '原始余额连升 ≥3 天'} list={consecUp} tone="up" metric="daily" borderClass={borderOf('up')} onChipClick={onChipClick} flipColor={redWhen === 'down'} />
       </div>
     </div>
   );
@@ -4113,7 +4169,17 @@ const IndustryMarginSignalPanel: React.FC<{
   data: PublicFundIndustryMarginResponse;
   onLocate?: (industry: string) => void;
 }> = ({ data, onLocate }) => {
-  const signals = useMemo(() => computeIndustryMarginSignals(data), [data]);
+  // 行业卡片只展示新发信号：MA3 今日转降/转升，或连续升降恰满 3 日
+  const signals = useMemo(() => {
+    const all = computeIndustryMarginSignals(data);
+    return all.filter(
+      (s) =>
+        (s.ma3Dir === 'down' && s.prevMa3Dir !== 'down') ||
+        (s.ma3Dir === 'up' && s.prevMa3Dir !== 'up') ||
+        s.consec === -3 ||
+        s.consec === 3,
+    );
+  }, [data]);
   if (signals.length === 0) return null;
   return (
     <MarginSignalBoard
@@ -4124,6 +4190,7 @@ const IndustryMarginSignalPanel: React.FC<{
       redWhen="up"
       corrNote="行业两融与行业指数正相关：余额上升 = 顺势看多确认，余额下降 = 资金离场"
       onChipClick={onLocate ? (s) => onLocate(s.name) : undefined}
+      freshOnly
     />
   );
 };
@@ -4967,7 +5034,7 @@ const STYLE_PANELS: StylePanelConfig[] = [
     codeA: '931239.CSI',
     codeB: 'DXY.ECB',
     quantileLevels: [0.1, 0.9] as [number, number],
-    lineColor: '#facc15',
+    lineColor: '#e879f9', // 原与伦敦金同为 #facc15，曲线难以区分；改为亮紫红
   },
   {
     key: 'H30533.CSI|DXY.ECB',
@@ -5007,8 +5074,12 @@ const STYLE_PANELS: StylePanelConfig[] = [
   },
 ];
 
+// 侧边栏切换到其他页面会卸载本组件，搜索词与当前 Tab 随之丢失；
+// 用模块级变量保留最近一次状态，返回本页时恢复（刷新浏览器不保留）
+const lastPageState: { view: ViewKey | null; searchText: string } = { view: null, searchText: '' };
+
 const PublicFundPage: React.FC = () => {
-  const [view, setView] = useState<ViewKey>('style');
+  const [view, setView] = useState<ViewKey>(() => lastPageState.view ?? 'style');
   const [data, setData] = useState<PublicFundPortfolioTopResponse | null>(null);
   const [industryData, setIndustryData] = useState<PublicFundIndustryResponse | null>(null);
   // 全行业 KDJ 评分（批量端点一次拉齐，列表评分列 + 展开行卡片共用）
@@ -5072,7 +5143,7 @@ const PublicFundPage: React.FC = () => {
   const [selectedDevPoint, setSelectedDevPoint] = useState<PublicFundNavDevScatterPoint | null>(null);
   // 模糊搜索（所有视图共用一个输入框）：searchText 即时回显，keyword 防抖后生效
   // 个股全量/基金全量走服务端过滤；行业仓位/行业两融数据全量在内存，前端过滤
-  const [searchText, setSearchText] = useState('');
+  const [searchText, setSearchText] = useState(() => lastPageState.searchText);
   const [keyword, setKeyword] = useState('');
   // 行业两融/ETF 数据最近拉取时间（ref 不触发渲染；切回 Tab 超 5 分钟自动重拉）
   const marginFetchedAtRef = useRef(0);
@@ -5109,6 +5180,28 @@ const PublicFundPage: React.FC = () => {
     }, 400);
     return () => clearTimeout(timer);
   }, [searchText]);
+
+  // 切换 Tab 时自动清空搜索框；首次挂载恢复的搜索词不清；
+  // 个股跳转（行业仓位点个股 → 个股全量）需要保留填入的代码，跳过清空
+  const firstViewRef = useRef(true);
+  const skipClearSearchRef = useRef(false);
+  useEffect(() => {
+    if (firstViewRef.current) {
+      firstViewRef.current = false;
+      return;
+    }
+    if (skipClearSearchRef.current) {
+      skipClearSearchRef.current = false;
+      return;
+    }
+    setSearchText('');
+  }, [view]);
+
+  // 记录最近一次视图与搜索词：侧边栏切走再切回时恢复，避免搜索框被清空
+  useEffect(() => {
+    lastPageState.view = view;
+    lastPageState.searchText = searchText;
+  }, [view, searchText]);
 
   const load = useCallback(async () => {
     setIsLoading(true);
@@ -5217,6 +5310,24 @@ const PublicFundPage: React.FC = () => {
       locateHintTimerRef.current = setTimeout(() => setLocateHint(null), 5000);
     }, 900);
   }, []);
+
+  // 行业仓位展开行点击个股：跳转「个股全量」tab 并以 6 位代码服务端过滤定位该股
+  const [stockJump, setStockJump] = useState<{ code: string; ts: number } | null>(null);
+  const handleStockJump = useCallback((code: string) => {
+    skipClearSearchRef.current = true; // 跳转填入的代码不随切 Tab 清空
+    setStockJump({ code, ts: Date.now() });
+    setView('stocks');
+    setSearchText(code); // 400ms 防抖后作为 keyword 触发服务端过滤，锁定该股
+  }, []);
+
+  // 跳转后等个股全量表格（含 keyword 过滤请求）渲染完成，滚动到目标行
+  useEffect(() => {
+    if (!stockJump) return;
+    const t = setTimeout(() => {
+      document.querySelector('.stock-jump-target')?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    }, 900);
+    return () => clearTimeout(t);
+  }, [stockJump, data]);
 
   // 行业 → KDJ 评分数据映射；列表加「评分/评级」两列（批量数据就绪前显示 --）
   const industryKdjMap = useMemo(() => {
@@ -5456,11 +5567,12 @@ const PublicFundPage: React.FC = () => {
               options={[
                 { label: '风格比值', value: 'style' },
                 { label: '机会风险', value: 'oprisk' },
-                { label: '担保比例', value: 'mratio' },
+                { label: '资金看板', value: 'flow' },
                 { label: 'ETF两融', value: 'etf' },
+                { label: '担保比例', value: 'mratio' },
                 { label: '行业两融', value: 'margin' },
-                { label: '行业仓位', value: 'industry' },
                 { label: '申万行业', value: 'swind' },
+                { label: '行业仓位', value: 'industry' },
                 { label: '个股全量', value: 'stocks' },
                 { label: '基金全量', value: 'funds' },
               ]}
@@ -5520,6 +5632,14 @@ const PublicFundPage: React.FC = () => {
             <Loader2 className="mr-2 h-4 w-4 animate-spin" />
             加载中…
           </div>
+        ) : view === 'flow' ? (
+          // 资金看板：堆积图置于各自热力表上方（宽基 / 行业主题），自带数据加载
+          <>
+            <DailyFlowStack />
+            <FundFlowBoard />
+            <DailyFlowStack kind="theme" />
+            <FundFlowBoard kind="theme" />
+          </>
         ) : view === 'funds' ? (
           navLoading && !navData ? (
             <div className="flex items-center justify-center py-16 text-secondary-text">
@@ -5818,7 +5938,7 @@ const PublicFundPage: React.FC = () => {
                   <>{industryData.industries.length} 个行业</>
                 )} ·
                 行业分类：同花顺（已映射 {industryData.mapped_symbols.toLocaleString('zh-CN')} 只，
-                未分类 {industryData.unmapped_symbols.toLocaleString('zh-CN')} 只）· 点击行首箭头展开重仓个股
+                未分类 {industryData.unmapped_symbols.toLocaleString('zh-CN')} 只）· 点击行首箭头展开重仓个股，点击展开后的个股行跳转「个股全量」定位
                 {industryData.prev_report_date ? (
                   <> · 环比对比报告期 <span className="font-mono">{industryData.prev_report_date}</span></>
                 ) : (
@@ -5860,6 +5980,10 @@ const PublicFundPage: React.FC = () => {
                         size="small"
                         pagination={false}
                         scroll={{ y: 360 }}
+                        onRow={(r) => ({
+                          onClick: () => handleStockJump(String(r.symbol).split('.')[0]),
+                          style: { cursor: 'pointer' },
+                        })}
                         rowClassName={(r) =>
                           highlightSymbol != null && String(r.symbol).split('.')[0] === highlightSymbol
                             ? 'stock-rec-target'
@@ -5981,6 +6105,11 @@ const PublicFundPage: React.FC = () => {
                 ),
                 rowExpandable: () => true,
               }}
+              rowClassName={(r) =>
+                stockJump != null && String(r.symbol).split('.')[0] === stockJump.code
+                  ? 'stock-jump-target'
+                  : ''
+              }
               scroll={{ y: 'calc(100vh - 300px)' }}
               pagination={{
                 current: data.page,
@@ -6007,6 +6136,8 @@ const PublicFundPage: React.FC = () => {
                 }
               }}
             />
+            {/* 行业仓位跳转个股定位高亮样式 */}
+            <style>{'.stock-jump-target > td { background: rgba(234,179,8,0.16) !important; }'}</style>
           </>
         )}
       </div>

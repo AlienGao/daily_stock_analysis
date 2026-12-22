@@ -82,6 +82,9 @@ const NavDevScatterChart: React.FC<Props> = ({ points, onSelectPoint, selectedCo
       tooltip: {
         trigger: 'item',
         confine: true,
+        backgroundColor: 'rgba(15,20,30,0.95)',
+        borderColor: 'rgba(255,255,255,0.15)',
+        textStyle: { color: '#e2e8f0', fontSize: 12 },
         formatter: (params: { value: [number, number, string, string, string, number, number] }) => {
           const [, , name, code, type, d, cov] = params.value;
           const fmt = (v: number | undefined | null) =>

@@ -861,3 +861,30 @@ class SwMemberResponse(BaseModel):
     parent_name: Optional[str] = None
     total: int
     stocks: List[SwMemberStock]
+
+
+# ── 资金看板（宽基 ETF 分类聚合规模日差值） ──────────────────────
+
+class EtfFlowBoardRow(BaseModel):
+    """一个交易日的差值行。"""
+    date: str  # YYYY-MM-DD
+    total: Optional[float] = None  # 该日宽基合计规模（亿元）
+    vals: List[Optional[float]] = []  # 与 cols 一一对应：当日规模−前一日规模（亿元）
+
+
+class EtfFlowBoardResponse(BaseModel):
+    cols: List[str]  # 宽基列名
+    rows: List[EtfFlowBoardRow]
+    note: str
+
+
+class EtfFlowRankItem(BaseModel):
+    """一个宽基分类在区间内的累计净流入（亿元）。"""
+    name: str
+    value: Optional[float] = None
+
+
+class EtfFlowRankResponse(BaseModel):
+    period: str  # 5d / 21d / ytd
+    end_date: str
+    items: List[EtfFlowRankItem]  # 已按 value 降序

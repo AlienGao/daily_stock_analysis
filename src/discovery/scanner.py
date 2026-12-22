@@ -1113,6 +1113,77 @@ def refresh_daily_basic_postmarket(tushare_fetcher) -> int:
         return 0
 
 
+def refresh_sw_index_daily_postmarket(tushare_fetcher) -> int:
+    """盘后增量同步申万行业指数日线（sw_index_daily，SW2021 L2）。
+
+    复用 scripts/backfill_sw_index_daily.py 的增量逻辑（按表内各指数最新日期续拉），
+    返回落库行数；分类表每次顺带刷新（L1+L2 全存，前端层级下拉依赖）。
+
+    Returns:
+        落库行数，失败返回 0
+    """
+    try:
+        import sys as _sys
+        from pathlib import Path as _Path
+
+        root = _Path(__file__).resolve().parent.parent
+        if str(root) not in _sys.path:
+            _sys.path.insert(0, str(root))
+        from scripts.backfill_sw_index_daily import (
+            fetch_sw_classify,
+            fetch_sw_daily,
+            upsert_basic,
+            upsert_rows,
+        )
+
+        from src.storage import DatabaseManager, SwIndexDaily
+
+        db = DatabaseManager()
+        end_date = date.today().strftime("%Y-%m-%d")
+
+        cls = fetch_sw_classify(tushare_fetcher)
+        upsert_basic(db, cls)
+        codes = [(r["ts_code"], r["name"]) for r in cls if r["level"] == "L2"]
+
+        with db.get_session() as session:
+            last_dates: dict[str, str] = {}
+            for ts_code, _ in codes:
+                row = (
+                    session.query(SwIndexDaily.trade_date)
+                    .filter(SwIndexDaily.ts_code == ts_code)
+                    .order_by(SwIndexDaily.trade_date.desc())
+                    .first()
+                )
+                if row:
+                    last_dates[ts_code] = row[0]
+            session.commit()
+
+        total = 0
+        for ts_code, name in codes:
+            if ts_code in last_dates:
+                d = datetime.strptime(last_dates[ts_code], "%Y%m%d")
+                start = (d + timedelta(days=1)).strftime("%Y-%m-%d")
+                if start > end_date:
+                    continue
+            else:
+                start = (date.today() - timedelta(days=30)).strftime("%Y-%m-%d")
+            try:
+                df = fetch_sw_daily(tushare_fetcher, ts_code, start, end_date)
+            except Exception:
+                time.sleep(0.3)
+                continue
+            if df is None or df.empty:
+                time.sleep(0.15)
+                continue
+            total += upsert_rows(db, ts_code, name, df)
+
+        logger.info("[Scanner] 盘后 sw_index_daily 增量同步: %d 条", total)
+        return total
+    except Exception as e:
+        logger.warning("[Scanner] 盘后 sw_index_daily 同步失败: %s", e)
+        return 0
+
+
 def refresh_hm_detail_postmarket(tushare_fetcher, start: Optional[str] = None) -> int:
     """盘后用 Tushare hm_detail 刷新游资明细表。
 
@@ -2077,6 +2148,7 @@ def ensure_postmarket_scan(
         ("adj_factor", lambda: refresh_adj_factor_postmarket(tushare_fetcher)),
         ("institution_survey", lambda: refresh_institution_survey_postmarket()),
         ("broker_recommend", lambda: refresh_broker_recommend_postmarket(tushare_fetcher)),
+        ("sw_index_daily", lambda: refresh_sw_index_daily_postmarket(tushare_fetcher)),
         ("hk_ggt_components", lambda: refresh_hk_ggt_components_postmarket(akshare_fetcher)),
     ]
     refresher_counts: Dict[str, int] = {}

@@ -64,6 +64,10 @@ from api.v1.schemas.market import (
     IndexRiskCurveResponse,
     SwMemberResponse,
     SwMemberStock,
+    EtfFlowBoardResponse,
+    EtfFlowRankItem,
+    EtfFlowRankResponse,
+    EtfFlowBoardRow,
     SwQuadrantIndustry,
     SwQuadrantLatest,
     SwQuadrantResponse,
@@ -2912,4 +2916,837 @@ def get_sw_quadrant_members(
     for k in [k for k in _SW_MEMBER_CACHE if k != code]:
         _SW_MEMBER_CACHE.pop(k, None)
     _SW_MEMBER_CACHE[code] = (_time.time(), resp)
+    return resp
+
+
+# ---------- 资金看板：宽基 ETF 分类聚合规模日差值 ----------
+
+_ETF_FLOW_CACHE: dict = {}  # key: days → (时间戳, EtfFlowBoardResponse)
+_ETF_FLOW_TTL = 600  # 秒
+
+
+# 看板列（固定顺序）
+_ETF_FLOW_COLS = [
+    "沪深300", "中证A500", "科创板", "创业板", "科创50", "创业板50",
+    "中证500", "中证1000", "中证2000", "红利", "上证50", "科创100",
+    "深证100", "中证800", "上证180",
+]
+
+# 行业/主题/债券/货币关键词：命中则不算宽基
+_ETF_FLOW_EXCLUDE = [
+    "半导体", "芯片", "集成电路", "存储", "人工智能", "AI", "机器人", "算力", "大数据", "云计算",
+    "数据中心", "卫星", "低空", "无人机", "信创", "网络安全", "物联网", "5G", "通信", "游戏",
+    "动漫", "影视", "传媒", "元宇宙", "数字经济", "数据要素",
+    "医药", "医疗", "卫生", "创新药", "生物", "疫苗", "中药", "健康",
+    "食品", "饮料", "白酒", "消费", "饮食", "旅游", "酒店", "免税", "养殖", "畜牧", "农业", "饲料",
+    "军工", "国防", "证券", "券商", "银行", "保险", "金融",
+    "房地产", "地产", "基建", "建材", "一带一路", "工程",
+    "光伏", "新能源", "新能车", "电池", "锂电", "充电", "汽车", "智能汽车",
+    "有色", "稀土", "小金属", "铜", "铝", "黄金", "白银", "煤炭", "钢铁", "化工", "化纤",
+    "石化", "石油", "油气", "能源", "原油", "豆粕", "商品",
+    "电子", "科技", "信息技术", "计算机", "软件", "机械", "工业", "电力", "公用", "绿色电力",
+    "环保", "交通", "运输", "物流", "港股", "恒生", "中概", "纳斯达克", "纳指", "标普",
+    "美国", "日经", "日本", "德国", "法国", "亚太", "海外", "全球", "东南亚", "沙特", " QDII",
+    "央企", "国企", "龙头", "价值", "质量", "治理", "低波", "基本面", "自由现金流", "责任",
+    "可持续", "共赢", "Z世代", "云", "市值管理",
+    "债", "货币", "现金", "增利", "同业存单",
+]
+
+
+def _etf_flow_classify(name: str | None) -> str | None:
+    """按基金名称归入宽基列，非宽基返回 None。"""
+    if not name:
+        return None
+    if "A500" in name:
+        return "中证A500"
+    if "红利" in name:
+        return "红利"
+    for k in _ETF_FLOW_EXCLUDE:
+        if k in name:
+            return None
+    if "沪深300" in name or "300ETF" in name:
+        return "沪深300"
+    if "上证50" in name:
+        return "上证50"
+    if "上证180" in name:
+        return "上证180"
+    if "中证500" in name:
+        return "中证500"
+    if "中证800" in name:
+        return "中证800"
+    if "中证1000" in name:
+        return "中证1000"
+    if "中证2000" in name:
+        return "中证2000"
+    if "创业板50" in name:
+        return "创业板50"
+    if "创业板" in name:
+        return "创业板"
+    if "科创50" in name or "科创板50" in name:
+        return "科创50"
+    if "科创100" in name or "科创板100" in name:
+        return "科创100"
+    if "科创板" in name or "科创综" in name:
+        return "科创板"
+    if "北证50" in name:
+        return "北证50"
+    if "深证100" in name:
+        return "深证100"
+    if "双创" in name:
+        return "双创"
+    return None
+
+
+@router.get(
+    "/etf-flow-board",
+    response_model=EtfFlowBoardResponse,
+    responses={500: {"model": ErrorResponse}},
+    summary="资金看板：宽基 ETF 按类型聚合的日规模差值热力表（红正绿负）",
+)
+def get_etf_flow_board(
+    days: int = Query(20, ge=5, le=260, description="展示最近 N 个交易日（含差值需多取一天），最大近一年"),
+) -> EtfFlowBoardResponse:
+    """从本地 etf_share_size_daily 读最近 N 交易日，宽基按名称分类聚合规模（万元→亿元），
+    当日与前一交易日合计规模差值为单元格值；缺失交易日自动从 Tushare 增量补拉。"""
+    import time as _time
+
+    from data_provider.tushare_fetcher import TushareFetcher
+
+    from src.storage import DatabaseManager
+
+    cached = _ETF_FLOW_CACHE.get(days)
+    if cached and _time.time() - cached[0] < _ETF_FLOW_TTL:
+        return cached[1]
+
+    db = DatabaseManager()
+    with db.get_session() as session:
+        conn = session.connection()
+        conn.execute(text("""
+            CREATE TABLE IF NOT EXISTS etf_share_size_daily(
+                ts_code TEXT NOT NULL, trade_date TEXT NOT NULL,
+                etf_name TEXT, total_share REAL, total_size REAL, exchange TEXT,
+                PRIMARY KEY (ts_code, trade_date)
+            )
+        """))
+        have = {str(r.date) for r in conn.execute(
+            text("SELECT DISTINCT trade_date AS date FROM etf_share_size_daily")).fetchall()}
+        # 交易日历（上证），取近 3 倍窗口供补拉
+        cal = [str(r.d) for r in conn.execute(text(
+            "SELECT DISTINCT trade_date AS d FROM index_daily WHERE ts_code='000001.SH' "
+            "ORDER BY trade_date DESC LIMIT :n"), {"n": days * 3 + 30}).fetchall()]
+        session.commit()
+    cal_desc = cal  # 新→旧
+    cal_set = set(cal_desc)
+
+    # 懒补缺失交易日（只补日历内且不早于最早展示日的日期；单次最多 8 个，避免大范围补拉拖慢请求）
+    api = TushareFetcher.get_instance()._api
+    need = [d for d in cal_desc if d not in have]
+    if need and api is not None:
+        import pandas as _pd0
+        for d in need[:8]:
+            try:
+                df = api.etf_share_size(trade_date=d)
+            except Exception:  # noqa: BLE001
+                df = None
+            if df is None or df.empty:
+                continue
+            rows = []
+            for r in df.itertuples():
+                nm = getattr(r, "etf_name", None)
+                sz = getattr(r, "total_size", None)
+                rows.append({
+                    "ts_code": str(r.ts_code), "trade_date": str(r.trade_date),
+                    "etf_name": str(nm) if nm else None,
+                    "total_size": float(sz) if sz is not None and sz == sz else None,
+                    "exchange": str(getattr(r, "exchange", "") or ""),
+                })
+            with db.get_session() as session:
+                conn = session.connection()
+                conn.execute(text("""
+                    INSERT INTO etf_share_size_daily (ts_code, trade_date, etf_name, total_size, exchange)
+                    VALUES (:ts_code, :trade_date, :etf_name, :total_size, :exchange)
+                    ON CONFLICT(ts_code, trade_date) DO UPDATE SET
+                        etf_name=excluded.etf_name, total_size=excluded.total_size, exchange=excluded.exchange
+                """), rows)
+                session.commit()
+
+    # 读最近 N+1 个交易日（差值需前一日）
+    cal_asc = sorted(cal_desc, reverse=False)
+    if len(cal_asc) < 2:
+        raise HTTPException(status_code=503, detail={"error": "no_data", "message": "交易日历不足"})
+    show_dates = cal_asc[-days:]
+    win_start = cal_asc[-days - 1] if len(cal_asc) > days else cal_asc[0]
+
+    with db.get_session() as session:
+        conn = session.connection()
+        rows = conn.execute(text(
+            "SELECT ts_code, trade_date, etf_name, total_size FROM etf_share_size_daily "
+            "WHERE trade_date >= :d"), {"d": win_start}).fetchall()
+        session.commit()
+    if not rows:
+        raise HTTPException(status_code=503, detail={"error": "no_data",
+            "message": "etf_share_size_daily 无数据，请先运行 scripts/backfill_etf_share_size.py"})
+
+    # 数据未完整日（etf_share_size 分批入库）重新拉取，待 Tushare 更新后恢复完整显示
+    _inc = _etf_incomplete_dates(rows)
+    _refetch = [d for d in cal_desc if d in _inc][:3]  # 最近优先，单次最多 3 个
+    for d in _refetch:
+        _etf_fetch_day(db, api, d)
+    if _refetch:
+        with db.get_session() as session:
+            conn = session.connection()
+            rows = conn.execute(text(
+                "SELECT ts_code, trade_date, etf_name, total_size FROM etf_share_size_daily "
+                "WHERE trade_date >= :d"), {"d": win_start}).fetchall()
+            session.commit()
+        _inc = _etf_incomplete_dates(rows)
+
+    size_yi: dict[str, dict[str, float]] = {d: {} for d in cal_asc if d >= win_start}  # date → cat → 亿
+    fund_cat: dict[str, str] = {}               # ts_code → 分类
+    fund_sz: dict[str, dict[str, float]] = {}   # ts_code → date → 亿
+    for r in rows:
+        cat = _etf_flow_classify(r.etf_name)
+        if cat is None or r.total_size is None:
+            continue
+        d = str(r.trade_date)
+        sz_yi = float(r.total_size) / 1e4
+        fund_cat[str(r.ts_code)] = cat
+        fund_sz.setdefault(str(r.ts_code), {})[d] = sz_yi
+        size_yi.setdefault(d, {})
+        size_yi[d][cat] = size_yi[d].get(cat, 0.0) + sz_yi
+
+    # 差值矩阵：当日 - 前一交易日（时间倒序展示，最新在最上）；未完整日整行保留但差值留空
+    date_list = [d for d in show_dates if d in size_yi]
+
+    # 列序固定（用户指定顺序），不再按成交额动态排序
+    cols_sorted = _ETF_FLOW_COLS
+
+    out_rows: list[EtfFlowBoardRow] = []
+    for d in reversed(date_list):
+        prev_d = cal_asc[cal_asc.index(d) - 1] if cal_asc.index(d) > 0 else None
+        cur = size_yi.get(d, {})
+        prev = size_yi.get(prev_d, {}) if prev_d else {}
+        if d in _inc or prev_d is None or prev_d in _inc:
+            # 当日或前一日数据未完整：差值留空避免误导，规模合计仍展示
+            vals: list[float | None] = [None] * len(cols_sorted)
+        else:
+            vals = []
+            for c in cols_sorted:
+                # 基金级配对差值：仅统计前后两日都有值的基金，避免缺数日产生假流出
+                diff = 0.0
+                for code, cat in fund_cat.items():
+                    if cat != c:
+                        continue
+                    a = fund_sz.get(code, {}).get(prev_d)
+                    b = fund_sz.get(code, {}).get(d)
+                    if a is not None and b is not None:
+                        diff += b - a
+                vals.append(round(diff, 1))
+        # 汇总列：该日已展示分类差值之和（缺失日不计）
+        valid = [v for v in vals if v is not None]
+        vals.append(round(sum(valid), 1) if valid else None)
+        out_rows.append(EtfFlowBoardRow(
+            date=f"{d[:4]}-{d[4:6]}-{d[6:]}",
+            total=round(sum(cur.get(c, 0.0) for c in cols_sorted), 0),
+            vals=vals,
+        ))
+
+    resp = EtfFlowBoardResponse(
+        cols=cols_sorted + ["汇总"],
+        rows=out_rows,
+        note="宽基 ETF 按名称聚合，单元格=当日总规模−前一交易日总规模（亿元）；列按最新交易日成交额降序；红=净流入，绿=净流出",
+    )
+    _ETF_FLOW_CACHE.clear()
+    _ETF_FLOW_CACHE[days] = (_time.time(), resp)
+    return resp
+
+
+_ETF_FLOW_RANK_CACHE: dict = {}  # period → (时间戳, EtfFlowRankResponse)
+_ETF_FLOW_RANK_TTL = 600  # 秒
+
+
+@router.get(
+    "/etf-flow-rank",
+    response_model=EtfFlowRankResponse,
+    responses={500: {"model": ErrorResponse}},
+    summary="资金看板排行：宽基 ETF 各分类区间累计净流入（亿元），降序",
+)
+def get_etf_flow_rank(
+    period: str = Query("21d", pattern="^(5d|21d|ytd)$", description="5d=近5日 / 21d=近21日 / ytd=今年以来"),
+) -> EtfFlowRankResponse:
+    """区间累计净流入 = 期末分类合计规模 − 期初分类合计规模（等价于逐日差值求和）。"""
+    import time as _time
+
+    from src.storage import DatabaseManager
+    from data_provider.tushare_fetcher import TushareFetcher
+
+    cached = _ETF_FLOW_RANK_CACHE.get(period)
+    if cached and _time.time() - cached[0] < _ETF_FLOW_RANK_TTL:
+        return cached[1]
+
+    db = DatabaseManager()
+    with db.get_session() as session:
+        conn = session.connection()
+        cal = [str(r.d) for r in conn.execute(text(
+            "SELECT DISTINCT trade_date AS d FROM index_daily WHERE ts_code='000001.SH' "
+            "ORDER BY trade_date DESC LIMIT 300")).fetchall()]
+        session.commit()
+    if len(cal) < 6:
+        raise HTTPException(status_code=503, detail={"error": "no_data", "message": "交易日历不足"})
+
+    api = TushareFetcher.get_instance()._api
+
+    def _fetch_day(d: str) -> None:
+        if api is None:
+            return
+        try:
+            df = api.etf_share_size(trade_date=d)
+        except Exception:  # noqa: BLE001
+            return
+        if df is None or df.empty:
+            return
+        vals = []
+        for r in df.itertuples():
+            nm = getattr(r, "etf_name", None)
+            sz = getattr(r, "total_size", None)
+            vals.append({
+                "ts_code": str(r.ts_code), "trade_date": str(r.trade_date),
+                "etf_name": str(nm) if nm else None,
+                "total_size": float(sz) if sz is not None and sz == sz else None,
+                "exchange": str(getattr(r, "exchange", "") or ""),
+            })
+        with db.get_session() as session:
+            conn = session.connection()
+            conn.execute(text("""
+                INSERT INTO etf_share_size_daily (ts_code, trade_date, etf_name, total_size, exchange)
+                VALUES (:ts_code, :trade_date, :etf_name, :total_size, :exchange)
+                ON CONFLICT(ts_code, trade_date) DO UPDATE SET
+                    etf_name=excluded.etf_name, total_size=excluded.total_size, exchange=excluded.exchange
+            """), vals)
+            session.commit()
+
+    # 期末/基准日选择 + 数据完整性防护（etf_share_size 分批入库，最新日可能不完整）
+    end_cand = cal[0]
+    year = end_cand[:4]
+    if period == "5d":
+        target = cal[5] if len(cal) > 5 else cal[-1]
+    elif period == "21d":
+        target = cal[21] if len(cal) > 21 else cal[-1]
+    else:
+        target = next((d for d in cal if d < f"{year}0101"), cal[-1])
+
+    with db.get_session() as session:
+        conn = session.connection()
+        have = {str(r.date) for r in conn.execute(
+            text("SELECT DISTINCT trade_date AS date FROM etf_share_size_daily "
+                 "WHERE trade_date IN (:a, :b)"), {"a": target, "b": end_cand}).fetchall()}
+        session.commit()
+    for need_d in (end_cand, target):
+        if need_d not in have:
+            _fetch_day(need_d)
+
+    with db.get_session() as session:
+        conn = session.connection()
+        cnts = {str(r.trade_date): int(r.n) for r in conn.execute(text(
+            "SELECT trade_date, COUNT(total_size) AS n FROM etf_share_size_daily GROUP BY trade_date"
+        )).fetchall()}
+        session.commit()
+
+    # 偏少交易日重新拉取，待 Tushare 更新后恢复完整（用于期末/基准日选择）
+    _inc_days = sorted(_etf_incomplete_counts(cnts), reverse=True)[:3]
+    for d in _inc_days:
+        _etf_fetch_day(db, api, d)
+    if _inc_days:
+        with db.get_session() as session:
+            conn = session.connection()
+            cnts = {str(r.trade_date): int(r.n) for r in conn.execute(text(
+                "SELECT trade_date, COUNT(total_size) AS n FROM etf_share_size_daily GROUP BY trade_date"
+            )).fetchall()}
+            session.commit()
+
+    # 区间累计净流入 = 逐日基金级配对差值之和（与资金看板热力表逐行口径一致）
+    # 缺数基金自动跳过：某日缺值不产生该日差值，待 Tushare 补数后自动修正
+    end_d = next((d for d in cal if d in cnts), None)
+    if end_d is None:
+        raise HTTPException(status_code=503, detail={"error": "no_data", "message": "无数据日"})
+    end_idx = cal.index(end_d)
+
+    if period == "5d":
+        n_seg = 5
+    elif period == "21d":
+        n_seg = 21
+    else:
+        last_year_idx = next((i for i, d in enumerate(cal) if d < f"{end_d[:4]}0101"), len(cal) - 1)
+        n_seg = max(last_year_idx - end_idx, 1)
+    n_seg = min(n_seg, len(cal) - end_idx - 1)
+
+    with db.get_session() as session:
+        conn = session.connection()
+        rows = conn.execute(text(
+            "SELECT ts_code, etf_name, trade_date, total_size FROM etf_share_size_daily "
+            "WHERE trade_date >= :d"), {"d": cal[end_idx + n_seg]}).fetchall()
+        session.commit()
+
+    fund_cat: dict[str, str] = {}               # ts_code → 分类
+    fund_sz: dict[str, dict[str, float]] = {}   # ts_code → date → 亿
+    for r in rows:
+        cat = _etf_flow_classify(r.etf_name)
+        if cat is None or r.total_size is None:
+            continue
+        code = str(r.ts_code)
+        fund_cat[code] = cat
+        fund_sz.setdefault(code, {})[str(r.trade_date)] = float(r.total_size) / 1e4
+
+    # 逐日配对差值累加（每段对应热力表一行）
+    diff_sum: dict[str, float] = {}
+    seg_dates = cal[end_idx:end_idx + n_seg + 1]
+    for i in range(len(seg_dates) - 1):
+        d, pd = seg_dates[i], seg_dates[i + 1]
+        for code, c in fund_cat.items():
+            a = fund_sz.get(code, {}).get(pd)
+            b = fund_sz.get(code, {}).get(d)
+            if a is not None and b is not None:
+                diff_sum[c] = diff_sum.get(c, 0.0) + b - a
+
+    items = [EtfFlowRankItem(name=c, value=round(diff_sum[c], 1))
+             for c in _ETF_FLOW_COLS if c in diff_sum]
+    items.sort(key=lambda it: it.value, reverse=True)
+
+    resp = EtfFlowRankResponse(
+        period=period,
+        end_date=f"{end_d[:4]}-{end_d[4:6]}-{end_d[6:]}",
+        items=items,
+    )
+    _ETF_FLOW_RANK_CACHE.clear()
+    _ETF_FLOW_RANK_CACHE[period] = (_time.time(), resp)
+    return resp
+
+
+# ---------- 资金看板：行业主题 ETF 分类聚合 ----------
+
+_ETF_THEME_KW: dict[str, list[str]] = {
+    "港股": ["港股", "恒生", "中概", "纳斯达克", "纳指", "标普", "日经", "海外", "全球", "东南亚", "沙特", "亚太", "美国", "德国", "法国"],
+    "半导体": ["半导体", "芯片", "集成电路", "存储"],
+    "人工智能": ["人工智能", "AI", "机器人", "算力", "大数据", "云计算", "数据中心", "数字经济", "数据要素"],
+    "软件": ["软件", "计算机", "信息技术", "信创", "网络安全", "国产化"],
+    "通信": ["通信", "5G", "物联网", "卫星", "低空"],
+    "医药医疗": ["医药", "医疗", "卫生", "创新药", "生物", "疫苗", "中药", "健康"],
+    "有色": ["有色", "黄金", "稀土", "小金属", "铜", "铝", "白银", "锂矿", "钴"],
+    "银行": ["银行"],
+    "证券": ["证券", "券商"],
+    "游戏传媒": ["游戏", "传媒", "动漫", "影视", "文化"],
+    "白酒消费": ["白酒", "酒ETF", "食品", "饮料", "消费", "饮食", "旅游", "酒店", "免税"],
+    "煤炭钢铁化工": ["煤炭", "钢铁", "化工", "化纤", "石化", "石油", "油气", "能源", "原油"],
+    "汽车": ["新能车", "新能源车", "智能汽车", "汽车", "电池", "锂电", "充电"],
+    "军工": ["军工", "国防", "航天", "航空"],
+    "光伏": ["光伏", "新能源", "风电"],
+    "农业": ["农业", "养殖", "畜牧", "饲料", "渔业", "种业"],
+    "电力": ["电力", "公用", "绿色电力", "环保", "水务", "燃气"],
+    "机械": ["机械", "工业", "智能制造", "机床", "重工"],
+    "电子": ["电子", "消费电子", "面板", "光学", "元器件", "智能穿戴", "VR", "苹果"],
+    "地产": ["房地产", "地产", "基建", "建材", "一带一路", "工程"],
+    "家电": ["家电", "家用电器", "小家电"],
+    "交通物流": ["交通", "运输", "物流", "交运", "航空机场", "港口"],
+    "保险": ["保险"],
+}
+
+_ETF_THEME_EXCLUDE = [
+    "债", "国债", "政金", "信用", "可转债", "城投", "地方债", "同业存单",
+    "货币", "现金", "增利",
+    "红利", "股息", "央企", "国企", "龙头", "价值", "质量", "治理", "低波",
+    "基本面", "自由现金流", "责任", "可持续", "共赢", "市值管理",
+]
+
+
+def _etf_theme_classify(name: str | None) -> str | None:
+    """按基金名称归入行业主题分类，非行业主题（宽基/债/货币/策略）返回 None。"""
+    if not name:
+        return None
+    if any(k in name for k in _ETF_THEME_EXCLUDE):
+        return None
+    for cat, kws in _ETF_THEME_KW.items():
+        if any(k in name for k in kws):
+            return cat
+    return None
+
+
+def _etf_incomplete_counts(cnts: dict[str, int]) -> set[str]:
+    """按相邻交易日判定不完整日：当日有效条数较前一日骤降视为不完整。
+
+    ETF 数量随年份缓增（2025 年末 ~1380 只 → 2026 年末 ~1750 只），
+    不能与全局最大值比较，否则旧日期全被误判；相邻对比只抓分批入库造成的突降。
+    """
+    dates = sorted(cnts)
+    inc: set[str] = set()
+    for i, d in enumerate(dates):
+        if i > 0:
+            ref = cnts[dates[i - 1]]
+        elif len(dates) > 1:
+            ref = cnts[dates[1]]
+        else:
+            continue
+        if ref and cnts[d] < ref * 0.95:
+            inc.add(d)
+    return inc
+
+
+def _etf_incomplete_dates(rows) -> set:
+    """etf_share_size 分批入库：当日有效规模条数较相邻交易日明显偏少视为未完整（QDII 更新更慢）。"""
+    cnt: dict[str, int] = {}
+    for r in rows:
+        d = str(r.trade_date)
+        if r.total_size is not None:
+            cnt[d] = cnt.get(d, 0) + 1
+    if not cnt:
+        return set()
+    return _etf_incomplete_counts(cnt)
+
+
+def _etf_fetch_day(db, api, d: str) -> None:
+    """从 Tushare 拉取单日 etf_share_size 并 upsert 到本地表（用于懒补与偏少日重拉）。"""
+    if api is None:
+        return
+    try:
+        df = api.etf_share_size(trade_date=d)
+    except Exception:  # noqa: BLE001
+        return
+    if df is None or df.empty:
+        return
+    vals = []
+    for r in df.itertuples():
+        nm = getattr(r, "etf_name", None)
+        sz = getattr(r, "total_size", None)
+        vals.append({
+            "ts_code": str(r.ts_code), "trade_date": str(r.trade_date),
+            "etf_name": str(nm) if nm else None,
+            "total_size": float(sz) if sz is not None and sz == sz else None,
+            "exchange": str(getattr(r, "exchange", "") or ""),
+        })
+    with db.get_session() as session:
+        conn = session.connection()
+        conn.execute(text("""
+            INSERT INTO etf_share_size_daily (ts_code, trade_date, etf_name, total_size, exchange)
+            VALUES (:ts_code, :trade_date, :etf_name, :total_size, :exchange)
+            ON CONFLICT(ts_code, trade_date) DO UPDATE SET
+                etf_name=excluded.etf_name, total_size=excluded.total_size, exchange=excluded.exchange
+        """), vals)
+        session.commit()
+
+
+
+
+def _etf_theme_cols_by_turnover(rows, latest_d: str) -> list[str]:
+    """主题列序固定（用户指定顺序），与成交额无关。"""
+    return [c for c in _ETF_THEME_KW]
+
+
+_ETF_THEME_BOARD_CACHE: dict = {}  # days → (时间戳, EtfFlowBoardResponse)
+
+
+@router.get(
+    "/etf-theme-board",
+    response_model=EtfFlowBoardResponse,
+    responses={500: {"model": ErrorResponse}},
+    summary="资金看板：行业主题 ETF 按分类聚合的日规模差值热力表（红正绿负）",
+)
+def get_etf_theme_board(
+    days: int = Query(20, ge=5, le=260, description="展示最近 N 个交易日"),
+) -> EtfFlowBoardResponse:
+    import time as _time
+
+    from src.storage import DatabaseManager
+    from data_provider.tushare_fetcher import TushareFetcher
+
+    cached = _ETF_THEME_BOARD_CACHE.get(days)
+    if cached and _time.time() - cached[0] < _ETF_FLOW_TTL:
+        return cached[1]
+
+    db = DatabaseManager()
+    with db.get_session() as session:
+        conn = session.connection()
+        have = {str(r.date) for r in conn.execute(
+            text("SELECT DISTINCT trade_date AS date FROM etf_share_size_daily")).fetchall()}
+        cal = [str(r.d) for r in conn.execute(text(
+            "SELECT DISTINCT trade_date AS d FROM index_daily WHERE ts_code='000001.SH' "
+            "ORDER BY trade_date DESC LIMIT :n"), {"n": days * 3 + 30}).fetchall()]
+        session.commit()
+    cal_desc = cal
+    cal_asc = sorted(cal_desc, reverse=False)
+    if len(cal_asc) < 2:
+        raise HTTPException(status_code=503, detail={"error": "no_data", "message": "交易日历不足"})
+    show_dates = cal_asc[-days:]
+    win_start = cal_asc[-days - 1] if len(cal_asc) > days else cal_asc[0]
+
+    api = TushareFetcher.get_instance()._api
+    need = [d for d in cal_desc if d not in have]
+    if need and api is not None:
+        for d in need[:8]:
+            try:
+                df = api.etf_share_size(trade_date=d)
+            except Exception:  # noqa: BLE001
+                df = None
+            if df is None or df.empty:
+                continue
+            vals = []
+            for r in df.itertuples():
+                nm = getattr(r, "etf_name", None)
+                sz = getattr(r, "total_size", None)
+                vals.append({
+                    "ts_code": str(r.ts_code), "trade_date": str(r.trade_date),
+                    "etf_name": str(nm) if nm else None,
+                    "total_size": float(sz) if sz is not None and sz == sz else None,
+                    "exchange": str(getattr(r, "exchange", "") or ""),
+                })
+            with db.get_session() as session:
+                conn = session.connection()
+                conn.execute(text("""
+                    INSERT INTO etf_share_size_daily (ts_code, trade_date, etf_name, total_size, exchange)
+                    VALUES (:ts_code, :trade_date, :etf_name, :total_size, :exchange)
+                    ON CONFLICT(ts_code, trade_date) DO UPDATE SET
+                        etf_name=excluded.etf_name, total_size=excluded.total_size, exchange=excluded.exchange
+                """), vals)
+                session.commit()
+
+    with db.get_session() as session:
+        conn = session.connection()
+        rows = conn.execute(text(
+            "SELECT ts_code, trade_date, etf_name, total_size FROM etf_share_size_daily "
+            "WHERE trade_date >= :d"), {"d": win_start}).fetchall()
+        session.commit()
+    if not rows:
+        raise HTTPException(status_code=503, detail={"error": "no_data",
+            "message": "etf_share_size_daily 无数据，请先运行 scripts/backfill_etf_share_size.py"})
+
+    # 数据未完整日（etf_share_size 分批入库）重新拉取，待 Tushare 更新后恢复完整显示
+    _inc = _etf_incomplete_dates(rows)
+    _refetch = [d for d in cal_desc if d in _inc][:3]  # 最近优先，单次最多 3 个
+    for d in _refetch:
+        _etf_fetch_day(db, api, d)
+    if _refetch:
+        with db.get_session() as session:
+            conn = session.connection()
+            rows = conn.execute(text(
+                "SELECT ts_code, trade_date, etf_name, total_size FROM etf_share_size_daily "
+                "WHERE trade_date >= :d"), {"d": win_start}).fetchall()
+            session.commit()
+        _inc = _etf_incomplete_dates(rows)
+
+    size_yi: dict[str, dict[str, float]] = {d: {} for d in cal_asc if d >= win_start}
+    fund_cat: dict[str, str] = {}               # ts_code → 分类
+    fund_sz: dict[str, dict[str, float]] = {}   # ts_code → date → 亿
+    for r in rows:
+        cat = _etf_theme_classify(r.etf_name)
+        if cat is None or r.total_size is None:
+            continue
+        d = str(r.trade_date)
+        sz_yi = float(r.total_size) / 1e4
+        fund_cat[str(r.ts_code)] = cat
+        fund_sz.setdefault(str(r.ts_code), {})[d] = sz_yi
+        size_yi.setdefault(d, {})
+        size_yi[d][cat] = size_yi[d].get(cat, 0.0) + sz_yi
+
+    date_list = [d for d in show_dates if d in size_yi]
+    if not date_list:
+        raise HTTPException(status_code=503, detail={"error": "no_data", "message": "窗口内无数据"})
+
+    # 列：仅保留窗口内有数据的分类，按最新交易日成交额降序
+    latest_d = date_list[-1]
+    cols_sorted = _etf_theme_cols_by_turnover(rows, latest_d)
+    cols_sorted = [c for c in cols_sorted if any(c in size_yi[d] for d in date_list)]
+
+    out_rows: list[EtfFlowBoardRow] = []
+    for d in reversed(date_list):
+        prev_d = cal_asc[cal_asc.index(d) - 1] if cal_asc.index(d) > 0 else None
+        cur = size_yi.get(d, {})
+        prev = size_yi.get(prev_d, {}) if prev_d else {}
+        if d in _inc or prev_d is None or prev_d in _inc:
+            # 当日或前一日数据未完整：差值留空避免误导，规模合计仍展示
+            vals: list[float | None] = [None] * len(cols_sorted)
+        else:
+            vals = []
+            for c in cols_sorted:
+                # 基金级配对差值：仅统计前后两日都有值的基金，避免缺数日产生假流出
+                diff = 0.0
+                for code, cat in fund_cat.items():
+                    if cat != c:
+                        continue
+                    a = fund_sz.get(code, {}).get(prev_d)
+                    b = fund_sz.get(code, {}).get(d)
+                    if a is not None and b is not None:
+                        diff += b - a
+                vals.append(round(diff, 1))
+        valid = [v for v in vals if v is not None]
+        vals.append(round(sum(valid), 1) if valid else None)
+        out_rows.append(EtfFlowBoardRow(
+            date=f"{d[:4]}-{d[4:6]}-{d[6:]}",
+            total=round(sum(cur.get(c, 0.0) for c in cols_sorted), 0),
+            vals=vals,
+        ))
+
+    resp = EtfFlowBoardResponse(
+        cols=cols_sorted + ["汇总"],
+        rows=out_rows,
+        note="行业主题 ETF 按名称聚合，单元格=当日总规模−前一交易日总规模（亿元）；列按最新交易日成交额降序；红=净流入，绿=净流出",
+    )
+    _ETF_THEME_BOARD_CACHE.clear()
+    _ETF_THEME_BOARD_CACHE[days] = (_time.time(), resp)
+    return resp
+
+
+_ETF_THEME_RANK_CACHE: dict = {}  # period → (时间戳, EtfFlowRankResponse)
+
+
+@router.get(
+    "/etf-theme-rank",
+    response_model=EtfFlowRankResponse,
+    responses={500: {"model": ErrorResponse}},
+    summary="资金看板排行：行业主题 ETF 各分类区间累计净流入（亿元），降序",
+)
+def get_etf_theme_rank(
+    period: str = Query("21d", pattern="^(5d|21d|ytd)$"),
+) -> EtfFlowRankResponse:
+    import time as _time
+
+    from src.storage import DatabaseManager
+    from data_provider.tushare_fetcher import TushareFetcher
+
+    cached = _ETF_THEME_RANK_CACHE.get(period)
+    if cached and _time.time() - cached[0] < _ETF_FLOW_RANK_TTL:
+        return cached[1]
+
+    db = DatabaseManager()
+    with db.get_session() as session:
+        conn = session.connection()
+        cal = [str(r.d) for r in conn.execute(text(
+            "SELECT DISTINCT trade_date AS d FROM index_daily WHERE ts_code='000001.SH' "
+            "ORDER BY trade_date DESC LIMIT 300")).fetchall()]
+        session.commit()
+    if len(cal) < 6:
+        raise HTTPException(status_code=503, detail={"error": "no_data", "message": "交易日历不足"})
+
+    api = TushareFetcher.get_instance()._api
+
+    def _fetch_day(d: str) -> None:
+        if api is None:
+            return
+        try:
+            df = api.etf_share_size(trade_date=d)
+        except Exception:  # noqa: BLE001
+            return
+        if df is None or df.empty:
+            return
+        vals = []
+        for r in df.itertuples():
+            nm = getattr(r, "etf_name", None)
+            sz = getattr(r, "total_size", None)
+            vals.append({
+                "ts_code": str(r.ts_code), "trade_date": str(r.trade_date),
+                "etf_name": str(nm) if nm else None,
+                "total_size": float(sz) if sz is not None and sz == sz else None,
+                "exchange": str(getattr(r, "exchange", "") or ""),
+            })
+        with db.get_session() as session:
+            conn = session.connection()
+            conn.execute(text("""
+                INSERT INTO etf_share_size_daily (ts_code, trade_date, etf_name, total_size, exchange)
+                VALUES (:ts_code, :trade_date, :etf_name, :total_size, :exchange)
+                ON CONFLICT(ts_code, trade_date) DO UPDATE SET
+                    etf_name=excluded.etf_name, total_size=excluded.total_size, exchange=excluded.exchange
+            """), vals)
+            session.commit()
+
+    # 期末/基准日选择 + 数据完整性防护（etf_share_size 分批入库，最新日可能不完整）
+    end_cand = cal[0]
+    year = end_cand[:4]
+    if period == "5d":
+        target = cal[5] if len(cal) > 5 else cal[-1]
+    elif period == "21d":
+        target = cal[21] if len(cal) > 21 else cal[-1]
+    else:
+        target = next((d for d in cal if d < f"{year}0101"), cal[-1])
+
+    with db.get_session() as session:
+        conn = session.connection()
+        have = {str(r.date) for r in conn.execute(
+            text("SELECT DISTINCT trade_date AS date FROM etf_share_size_daily "
+                 "WHERE trade_date IN (:a, :b)"), {"a": target, "b": end_cand}).fetchall()}
+        session.commit()
+    for need_d in (end_cand, target):
+        if need_d not in have:
+            _fetch_day(need_d)
+
+    with db.get_session() as session:
+        conn = session.connection()
+        cnts = {str(r.trade_date): int(r.n) for r in conn.execute(text(
+            "SELECT trade_date, COUNT(total_size) AS n FROM etf_share_size_daily GROUP BY trade_date"
+        )).fetchall()}
+        session.commit()
+
+    # 偏少交易日重新拉取，待 Tushare 更新后恢复完整（用于期末/基准日选择）
+    _inc_days = sorted(_etf_incomplete_counts(cnts), reverse=True)[:3]
+    for d in _inc_days:
+        _etf_fetch_day(db, api, d)
+    if _inc_days:
+        with db.get_session() as session:
+            conn = session.connection()
+            cnts = {str(r.trade_date): int(r.n) for r in conn.execute(text(
+                "SELECT trade_date, COUNT(total_size) AS n FROM etf_share_size_daily GROUP BY trade_date"
+            )).fetchall()}
+            session.commit()
+
+    # 区间累计净流入 = 逐日基金级配对差值之和（与资金看板热力表逐行口径一致）
+    # 缺数基金自动跳过：某日缺值不产生该日差值，待 Tushare 补数后自动修正
+    end_d = next((d for d in cal if d in cnts), None)
+    if end_d is None:
+        raise HTTPException(status_code=503, detail={"error": "no_data", "message": "无数据日"})
+    end_idx = cal.index(end_d)
+
+    if period == "5d":
+        n_seg = 5
+    elif period == "21d":
+        n_seg = 21
+    else:
+        last_year_idx = next((i for i, d in enumerate(cal) if d < f"{end_d[:4]}0101"), len(cal) - 1)
+        n_seg = max(last_year_idx - end_idx, 1)
+    n_seg = min(n_seg, len(cal) - end_idx - 1)
+
+    with db.get_session() as session:
+        conn = session.connection()
+        rows = conn.execute(text(
+            "SELECT ts_code, etf_name, trade_date, total_size FROM etf_share_size_daily "
+            "WHERE trade_date >= :d"), {"d": cal[end_idx + n_seg]}).fetchall()
+        session.commit()
+
+    fund_cat: dict[str, str] = {}               # ts_code → 分类
+    fund_sz: dict[str, dict[str, float]] = {}   # ts_code → date → 亿
+    for r in rows:
+        cat = _etf_theme_classify(r.etf_name)
+        if cat is None or r.total_size is None:
+            continue
+        code = str(r.ts_code)
+        fund_cat[code] = cat
+        fund_sz.setdefault(code, {})[str(r.trade_date)] = float(r.total_size) / 1e4
+
+    # 逐日配对差值累加（每段对应热力表一行）
+    diff_sum: dict[str, float] = {}
+    seg_dates = cal[end_idx:end_idx + n_seg + 1]
+    for i in range(len(seg_dates) - 1):
+        d, pd = seg_dates[i], seg_dates[i + 1]
+        for code, c in fund_cat.items():
+            a = fund_sz.get(code, {}).get(pd)
+            b = fund_sz.get(code, {}).get(d)
+            if a is not None and b is not None:
+                diff_sum[c] = diff_sum.get(c, 0.0) + b - a
+
+    items = [EtfFlowRankItem(name=c, value=round(diff_sum[c], 1))
+             for c in _ETF_THEME_KW if c in diff_sum]
+    items.sort(key=lambda it: it.value, reverse=True)
+
+    resp = EtfFlowRankResponse(
+        period=period,
+        end_date=f"{end_d[:4]}-{end_d[4:6]}-{end_d[6:]}",
+        items=items,
+    )
+    _ETF_THEME_RANK_CACHE.clear()
+    _ETF_THEME_RANK_CACHE[period] = (_time.time(), resp)
     return resp

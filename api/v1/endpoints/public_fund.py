@@ -2155,7 +2155,12 @@ def _nav_rebuild_async(cache_key: str) -> None:
 
     threading.Thread(target=_rebuild, daemon=True, name="nav-overview-rebuild").start()
 
-_NAV_SORT_FIELDS = {"chg_1w", "chg_1m", "chg_3m", "chg_6m", "chg_1y", "chg_ytd"}
+_NAV_SORT_FIELDS = {"chg_1w", "chg_1m", "chg_3m", "chg_6m", "chg_1y", "chg_ytd", "drift2_cnt", "score"}
+
+# ── 综合评分（收益 + 低漂移） ──────────────────────────
+_NAV_SCORE_RET_WEIGHT = 0.6  # 近 1 年收益分位权重
+_NAV_SCORE_DRIFT_WEIGHT = 0.4  # 无漂移分位（100 − 漂移次数分位）权重
+_NAV_SCORE_MIN_DAYS = 120  # 近一年参与漂移统计天数低于该值的基金不给分（新基金/样本不足）
 
 # 区间 → 回看自然日数（锚点日 = 最新净值日期 - N 天，取该日或之前最近一条净值）
 _NAV_ANCHOR_OFFSETS = {
@@ -2281,6 +2286,9 @@ class PublicFundNavItem(BaseModel):
     chg_6m: Optional[float] = None  # 近 6 月涨跌幅（%）
     chg_1y: Optional[float] = None  # 近 1 年涨跌幅（%）
     chg_ytd: Optional[float] = None  # 今年来涨跌幅（%）
+    drift2_cnt: Optional[int] = None  # 近一年收益漂移 |实际−估算|>2% 的天数（后台统计中为 None）
+    drift_days: Optional[int] = None  # 近一年参与漂移统计的天数（当日净值已披露且行情覆盖率达标）
+    score: Optional[float] = None  # 综合评分 0-100：近1年收益分位×60% + 无漂移分位×40%（漂移未统计为 None）
 
 
 class PublicFundNavResponse(BaseModel):
@@ -2454,6 +2462,278 @@ def _nav_records(session) -> tuple[str, list[dict]]:
             )
         records.append(rec)
     return latest_day.strftime("%Y-%m-%d"), records
+
+
+# ── 收益漂移统计（近一年 |实际−估算|>2% 天数，基金全量列） ──────────
+
+_NAV_DRIFT_THRESHOLD = 2.0  # 单日漂移绝对值阈值（%）
+_NAV_DRIFT_CACHE: dict = {}  # key: 最新净值日 str → (时间戳, {主代码: {"cnt": n, "days": m}})
+_NAV_DRIFT_CACHE_TTL = 600  # 秒
+_NAV_DRIFT_REBUILD_LOCK = threading.Lock()
+
+# 护栏（与 /nav-deviation 单日版一致）
+_NAV_DRIFT_MAX_ACTUAL = 21.0  # 实际收益护栏：单日超 ±21% 视为净值口径异常
+_NAV_DRIFT_MAX_EST = 25.0  # 估算收益护栏：单日超 ±25% 物理上不可能
+_NAV_DRIFT_MAX_WTOTAL = 1.05  # 披露权重合计（小数）>105% 为坏数据（联接基金穿透折算等）
+_NAV_DRIFT_MIN_COVERAGE = 0.5  # 行情覆盖率（匹配权重/披露权重）低于 50% 的当日不计
+
+
+def _nav_drift_rebuild_async(cache_key: str) -> None:
+    """后台重建收益漂移统计（幂等：重建中则跳过）。"""
+    if not _NAV_DRIFT_REBUILD_LOCK.acquire(blocking=False):
+        return
+
+    def _rebuild():
+        try:
+            db = DatabaseManager()
+            with db.get_session() as session:
+                counts = _nav_drift_counts(session)
+            _NAV_DRIFT_CACHE.clear()
+            _NAV_DRIFT_CACHE[cache_key] = (time.time(), counts)
+            logger.info("基金收益漂移统计后台重建完成（%d 只，净值日 %s）", len(counts), cache_key)
+        except Exception as exc:
+            logger.warning("基金收益漂移统计后台重建失败: %s", exc)
+        finally:
+            _NAV_DRIFT_REBUILD_LOCK.release()
+
+    threading.Thread(target=_rebuild, daemon=True, name="nav-drift-rebuild").start()
+
+
+def _nav_drift_counts(session) -> dict[str, dict[str, int]]:
+    """近一年逐日「收益漂移」统计：|实际收益 − 持仓估算收益| > 阈值的天数。
+
+    口径与 /nav-deviation 单日版一致：
+    - 估算收益 = Σ 披露权重(小数) × 个股当日涨跌幅%（A 股 stock_daily、港股 hk_stock_daily）
+    - 实际收益 = 复权净值环比（缺失退化单位净值）
+    逐日滚动：每个交易日使用该日已披露的最新报告期持仓；仅统计当日净值已披露、
+    行情覆盖率 ≥50% 的基金日。用 scipy 稀疏矩阵按日批量矩阵乘，避免逐基金×逐日双重循环。
+    返回 {主代码: {"cnt": 漂移超阈值天数, "days": 参与统计天数}}。
+    """
+    import bisect
+
+    import numpy as np
+    from scipy.sparse import csr_matrix
+    from sqlalchemy import text as _text
+
+    latest_day = session.query(func.max(PublicFundNav.nav_date)).scalar()
+    if latest_day is None:
+        raise HTTPException(status_code=404, detail="public_fund_nav 表无数据，请先回填净值")
+    start = (latest_day - timedelta(days=365)).strftime("%Y-%m-%d")
+    latest_str = latest_day.strftime("%Y-%m-%d") if hasattr(latest_day, "strftime") else str(latest_day)
+
+    # 份额合并映射（A/C 任一份额持仓按主代码归并，与 nav-deviation 同款）
+    share_map: dict[str, str] = {}
+    for ts_code, share_codes in session.query(PublicFund.ts_code, PublicFund.share_codes).all():
+        main = str(ts_code).strip()
+        share_map[main] = main
+        try:
+            import json as _json
+
+            for c in (str(x).strip() for x in (_json.loads(share_codes) if share_codes else [])):
+                if c:
+                    share_map[c] = main
+        except Exception:
+            pass
+
+    # 各报告期持仓：报告日回看 190 天（覆盖窗口期初仍适用的上一期季报）
+    port_start = (latest_day - timedelta(days=365 + 190)).strftime("%Y-%m-%d")
+    port_rows = session.query(
+        PublicFundPortfolio.fund_ts_code,
+        PublicFundPortfolio.report_date,
+        PublicFundPortfolio.symbol,
+        PublicFundPortfolio.stk_mkv_ratio,
+    ).filter(PublicFundPortfolio.report_date >= port_start).all()
+    period_holdings: dict[str, dict[str, dict[str, float]]] = {}
+    for fund_code, rdate, symbol, ratio in port_rows:
+        main = share_map.get(str(fund_code).strip())
+        if main is None:
+            continue
+        w = float(ratio) if ratio is not None else 0.0
+        if w <= 0:
+            continue
+        pkey = rdate.strftime("%Y-%m-%d") if hasattr(rdate, "strftime") else str(rdate)
+        by_sym = period_holdings.setdefault(pkey, {}).setdefault(main, {})
+        sym = str(symbol).strip()
+        if w > by_sym.get(sym, 0.0):
+            by_sym[sym] = w
+    if not period_holdings:
+        return {}
+    periods = sorted(period_holdings)
+    period_dates = [datetime.strptime(p, "%Y-%m-%d").date() for p in periods]
+
+    # 基金/个股索引（列：先 A 股后港股），每报告期一张稀疏权重矩阵（w 存小数）
+    fund_idx: dict[str, int] = {}
+    a_idx: dict[str, int] = {}  # A 股 6 位代码 → 列号
+    h_idx: dict[str, int] = {}  # 港股 5 位代码 → 列号
+    for p in periods:
+        for main, by_sym in period_holdings[p].items():
+            fund_idx.setdefault(main, len(fund_idx))
+            for sym in by_sym:
+                code = sym.split(".")[0].strip()
+                idx_map = h_idx if sym.endswith(".HK") else a_idx
+                idx_map.setdefault(code, len(idx_map))
+    n_fund, n_a = len(fund_idx), len(a_idx)
+
+    period_mats: list[csr_matrix] = []
+    period_wtot: list[np.ndarray] = []
+    for p in periods:
+        rows_, cols_, data_ = [], [], []
+        wtot = np.zeros(n_fund)
+        for main, by_sym in period_holdings[p].items():
+            fi = fund_idx[main]
+            for sym, w in by_sym.items():
+                code = sym.split(".")[0].strip()
+                if sym.endswith(".HK"):
+                    ci = h_idx.get(code)
+                    col = n_a + ci if ci is not None else None
+                else:
+                    ci = a_idx.get(code)
+                    col = ci
+                if col is None:
+                    continue
+                rows_.append(fi)
+                cols_.append(col)
+                data_.append(w / 100.0)
+                wtot[fi] += w / 100.0
+        period_mats.append(
+            csr_matrix((data_, (rows_, cols_)), shape=(n_fund, n_a + len(h_idx)))
+        )
+        period_wtot.append(wtot)
+
+    # 交易日（以 A 股日历为准）
+    day_rows = session.execute(
+        _text("SELECT DISTINCT date FROM stock_daily WHERE date >= :s AND date <= :e ORDER BY date"),
+        {"s": start, "e": latest_str},
+    ).all()
+    days = [str(r[0]) for r in day_rows]
+    if not days:
+        return {}
+    day_idx_of = {d: i for i, d in enumerate(days)}
+    n_day = len(days)
+
+    def _pct_rows(sql: str, params: dict, col_index: dict[str, int], is_hk: bool):
+        """年度涨跌幅 LAG 查询 → 按日排序的 (day_idx, col, pct) 数组与每日切片边界。"""
+        raw = session.execute(_text(sql), params).all()
+        d_l, c_l, v_l = [], [], []
+        for d, code, pct in raw:
+            di = day_idx_of.get(
+                (f"{str(d)[:4]}-{str(d)[4:6]}-{str(d)[6:]}" if is_hk else str(d))
+            )
+            ci = col_index.get(str(code).strip())
+            if di is None or ci is None or pct is None:
+                continue
+            d_l.append(di)
+            c_l.append(ci)
+            v_l.append(float(pct))
+        d_arr = np.asarray(d_l, dtype=np.int32)
+        c_arr = np.asarray(c_l, dtype=np.int32)
+        v_arr = np.asarray(v_l, dtype=np.float64)
+        order = np.argsort(d_arr, kind="stable")
+        d_arr, c_arr, v_arr = d_arr[order], c_arr[order], v_arr[order]
+        bounds = np.searchsorted(d_arr, np.arange(n_day + 1))
+        return c_arr, v_arr, bounds
+
+    # LAG 窗口起点放宽 20 天，保证窗口首日有前收盘
+    pct_start_a = (latest_day - timedelta(days=385)).strftime("%Y-%m-%d")
+    a_col, a_pct, a_bounds = _pct_rows(
+        "WITH w AS ("
+        "  SELECT code, date, close, LAG(close) OVER (PARTITION BY code ORDER BY date) AS pc"
+        "  FROM stock_daily WHERE date >= :s AND close > 0"
+        ") SELECT date, code, (close / pc - 1) * 100 FROM w "
+        "WHERE pc IS NOT NULL AND pc > 0 AND date >= :s0",
+        {"s": pct_start_a, "s0": start},
+        a_idx, is_hk=False,
+    )
+    pct_start_h = (latest_day - timedelta(days=385)).strftime("%Y%m%d")
+    h_col, h_pct, h_bounds = _pct_rows(
+        "WITH w AS ("
+        "  SELECT hk_code, trade_date, close, LAG(close) OVER (PARTITION BY hk_code ORDER BY trade_date) AS pc"
+        "  FROM hk_stock_daily WHERE trade_date >= :s AND close > 0"
+        ") SELECT trade_date, hk_code, (close / pc - 1) * 100 FROM w "
+        "WHERE pc IS NOT NULL AND pc > 0 AND trade_date >= :s0",
+        {"s": pct_start_h, "s0": latest_str.replace("-", "")},
+        h_idx, is_hk=True,
+    )
+
+    # 临时表：有持仓基金集合（避免逐日 IN 大参数列表）
+    session.execute(_text("CREATE TEMP TABLE IF NOT EXISTS tmp_drift_funds (ts_code TEXT PRIMARY KEY)"))
+    session.execute(_text("DELETE FROM tmp_drift_funds"))
+    session.execute(
+        _text("INSERT INTO tmp_drift_funds (ts_code) VALUES (:c)"),
+        [{"c": c} for c in fund_idx],
+    )
+
+    # 窗口起点前各基金最后一条净值（复权退化单位净值口径），作为环比基准
+    prev_start = (latest_day - timedelta(days=365 + 60)).strftime("%Y-%m-%d")
+    prev_v: dict[str, float] = {}
+    for ts_code, _nd, v in session.execute(
+        _text(
+            "SELECT n.ts_code, MAX(n.nav_date), "
+            "CASE WHEN n.adj_nav IS NOT NULL AND n.adj_nav > 0 THEN n.adj_nav ELSE n.unit_nav END "
+            "FROM public_fund_nav n JOIN tmp_drift_funds f ON f.ts_code = n.ts_code "
+            "WHERE n.nav_date >= :s AND n.nav_date < :e GROUP BY n.ts_code"
+        ),
+        {"s": prev_start, "e": start},
+    ).all():
+        if v is not None and float(v) > 0:
+            prev_v[str(ts_code).strip()] = float(v)
+
+    cnt = np.zeros(n_fund, dtype=np.int32)
+    days_n = np.zeros(n_fund, dtype=np.int32)
+    n_stock = n_a + len(h_idx)
+    for i, d in enumerate(days):
+        p_i = bisect.bisect_right(period_dates, datetime.strptime(d, "%Y-%m-%d").date()) - 1
+        if p_i < 0:
+            continue
+        vec = np.full(n_stock, np.nan)
+        s0, e0 = int(a_bounds[i]), int(a_bounds[i + 1])
+        if e0 > s0:
+            vec[a_col[s0:e0]] = a_pct[s0:e0]
+        s1, e1 = int(h_bounds[i]), int(h_bounds[i + 1])
+        if e1 > s1:
+            vec[h_col[s1:e1]] = h_pct[s1:e1]
+        mask = ~np.isnan(vec)
+        est_pct = period_mats[p_i] @ np.where(mask, vec, 0.0)
+        matched = period_mats[p_i] @ mask.astype(np.float64)
+        wtot = period_wtot[p_i]
+        nav_rows = session.execute(
+            _text(
+                "SELECT n.ts_code, "
+                "CASE WHEN n.adj_nav IS NOT NULL AND n.adj_nav > 0 THEN n.adj_nav ELSE n.unit_nav END "
+                "FROM public_fund_nav n JOIN tmp_drift_funds f ON f.ts_code = n.ts_code "
+                "WHERE n.nav_date = :d"
+            ),
+            {"d": d},
+        ).all()
+        for ts_code, v in nav_rows:
+            code = str(ts_code).strip()
+            fi = fund_idx.get(code)
+            if fi is None or v is None or float(v) <= 0:
+                continue
+            pv = prev_v.get(code)
+            prev_v[code] = float(v)
+            if not pv or pv <= 0:
+                continue
+            wt = float(wtot[fi])
+            if wt <= 0 or wt > _NAV_DRIFT_MAX_WTOTAL:
+                continue
+            if float(matched[fi]) / wt < _NAV_DRIFT_MIN_COVERAGE:
+                continue
+            actual = (float(v) / pv - 1) * 100
+            if abs(actual) > _NAV_DRIFT_MAX_ACTUAL:
+                continue
+            est = float(est_pct[fi])
+            if abs(est) > _NAV_DRIFT_MAX_EST:
+                continue
+            days_n[fi] += 1
+            if abs(actual - est) > _NAV_DRIFT_THRESHOLD:
+                cnt[fi] += 1
+
+    return {
+        code: {"cnt": int(cnt[fi]), "days": int(days_n[fi])}
+        for code, fi in fund_idx.items()
+        if days_n[fi] > 0
+    }
 
 
 # ── 单只基金最近 4 个报告期重仓股（基金全量展开） ──────────────────
@@ -2658,12 +2938,56 @@ def get_nav_overview(
             or _kw_match_pinyin(kw, r.get("name"))
         ]
 
-    records.sort(key=lambda r: _skey(r.get(sort_key)), reverse=reverse)
+    # 收益漂移统计（近一年 |实际−估算|>2% 天数）：独立缓存 + 后台重建；
+    # 未命中时先用旧数据（如有）兜底并触发后台计算，本次该列暂空
+    drift_map: dict[str, dict[str, int]] = {}
+    drift_cached = _NAV_DRIFT_CACHE.get(cache_key)
+    if drift_cached is not None and time.time() - drift_cached[0] < _NAV_DRIFT_CACHE_TTL:
+        drift_map = drift_cached[1]
+    else:
+        if _NAV_DRIFT_CACHE:
+            drift_map = _NAV_DRIFT_CACHE[max(_NAV_DRIFT_CACHE)][1]  # key 即净值日，取最新
+        _nav_drift_rebuild_async(cache_key)
+
+    # 综合评分（0-100）：近 1 年收益分位 ×60% + (100 − 漂移次数分位) ×40%。
+    # 分位在全量基金内计算（不受关键词过滤影响）；漂移未统计或参与天数不足的基金不给分。
+    import bisect as _bisect
+
+    score_map: dict[str, float] = {}
+    sorted_1y = sorted(r["chg_1y"] for r in records if r.get("chg_1y") is not None)
+    eligible_cnt = sorted(
+        d["cnt"] for d in drift_map.values() if d.get("days", 0) >= _NAV_SCORE_MIN_DAYS
+    )
+    if sorted_1y and eligible_cnt:
+        for r in records:
+            c1y = r.get("chg_1y")
+            d = drift_map.get(r.get("ts_code")) or {}
+            if c1y is None or d.get("days", 0) < _NAV_SCORE_MIN_DAYS:
+                continue
+            ret_p = _bisect.bisect_right(sorted_1y, c1y) / len(sorted_1y) * 100
+            drift_p = _bisect.bisect_right(eligible_cnt, d["cnt"]) / len(eligible_cnt) * 100
+            score_map[r["ts_code"]] = round(
+                ret_p * _NAV_SCORE_RET_WEIGHT + (100 - drift_p) * _NAV_SCORE_DRIFT_WEIGHT, 1
+            )
+
+    if sort_key == "drift2_cnt":
+        records.sort(key=lambda r: _skey((drift_map.get(r.get("ts_code")) or {}).get("cnt")), reverse=reverse)
+    elif sort_key == "score":
+        records.sort(key=lambda r: _skey(score_map.get(r.get("ts_code"))), reverse=reverse)
+    else:
+        records.sort(key=lambda r: _skey(r.get(sort_key)), reverse=reverse)
 
     page_records = records[(page - 1) * page_size: page * page_size]
     items: List[PublicFundNavItem] = []
     for i, rec in enumerate(page_records, 1):
-        items.append(PublicFundNavItem(rank=(page - 1) * page_size + i, **rec))
+        d = drift_map.get(rec.get("ts_code")) or {}
+        items.append(PublicFundNavItem(
+            rank=(page - 1) * page_size + i,
+            drift2_cnt=d.get("cnt"),
+            drift_days=d.get("days"),
+            score=score_map.get(rec.get("ts_code")),
+            **rec,
+        ))
 
     return PublicFundNavResponse(
         nav_date=serve_date,
