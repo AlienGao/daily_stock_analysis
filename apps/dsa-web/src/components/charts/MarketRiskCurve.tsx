@@ -487,15 +487,15 @@ const MarketRiskCurve: React.FC = () => {
           <div className="text-sm font-semibold text-foreground">曲线含义与公式</div>
 
           <div className="space-y-1.5">
-            <NoteSection color={RISK_COLOR} title="红线：风控值（全市场 MACD 金叉占比）" />
+            <NoteSection color={RISK_COLOR} title="红线：风控值（A股全市场 MACD 金叉占比）" />
             <p>
-              衡量「当前市场情绪有多亢奋」，0~100，越高越危险。口径为全市场 MACD 金叉占比原始值：当日
-              DIF&gt;DEA（金叉状态、短期多头）的个股占全市场比例。普涨时个股集体金叉→冲上 80+（情绪亢奋、风险积累）；
+              衡量「当前市场情绪有多亢奋」，0~100，越高越危险。口径为 A股全市场（沪深京，不含港股）MACD 金叉占比原始值：当日
+              DIF&gt;DEA（金叉状态、短期多头）的个股占 A股个股比例。普涨时个股集体金叉→冲上 80+（情绪亢奋、风险积累）；
               连跌时集体死叉→砸到 20 以下（情绪冰点、反而常是底部区域）。经参考看板验证：全曲线相关 0.965、
               5 个 tooltip 锚点差 ≤3.2；参数扫描确认标准 (12,26,9) 最优。
             </p>
             <div className="rounded-md border border-white/10 bg-black/20 px-3 py-2 font-mono text-[11px] text-foreground">
-              风控值 = 当日 DIF&gt;DEA 个股数 / 全市场个股数 × 100（MACD 12,26,9，前复权）
+              风控值 = 当日 DIF&gt;DEA 个股数 / A股个股数 × 100（沪深京、不含港股；MACD 12,26,9，未复权收盘价）
             </div>
             <ul className="ml-4 list-disc space-y-0.5">
               <li><span className="text-foreground">&gt;80 亢奋区</span>：几乎全部个股金叉状态，普涨把情绪推至极端，历史上易出现回调</li>
@@ -508,7 +508,7 @@ const MarketRiskCurve: React.FC = () => {
           <div className="space-y-1.5">
             <NoteSection color={OUT_COLOR} title="黄线：跑赢市场家数占比（市场宽度）" />
             <p>
-              过去 20 个交易日里，累计收益跑赢上证指数的个股占全市场的百分比。比如 73.8% =
+              过去 20 个交易日里，累计收益跑赢上证指数的个股占 A股全市场（沪深京，不含港股）的百分比。比如 73.8% =
               约四分之三的股票最近 20 天涨幅超过上证指数本身（有效样本 ≥1000 只）。
             </p>
             <ul className="ml-4 list-disc space-y-0.5">

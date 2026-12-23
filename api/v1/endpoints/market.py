@@ -2484,13 +2484,13 @@ _IRC_OUT_WIN = 20      # 黄线：跑赢指数的收益窗口（交易日）
 _IRC_INDEX_START = "20190101"  # 指数历史加载起点（百分位窗口预热 → 2020 年中起红线完整）
 _IRC_STOCK_START = "2023-01-01"  # 个股数据加载起点（stock_daily 2023 起才有全市场 ≥5000 只，更早样本 <1000 无效）
 _IRC_RISK_NOTE = (
-    "风控值（市场级，0-100）= 全市场 MACD 金叉占比原始值：当日 DIF>DEA（金叉状态）个股数 / 全市场个股数 × 100"
-    "（MACD 标准参数 12,26,9，前复权）。衡量短期情绪宽度：>80 亢奋区（普涨金叉、风险积累），"
+    "风控值（市场级，0-100）= A股全市场 MACD 金叉占比原始值：当日 DIF>DEA（金叉状态）个股数 / A股个股数 × 100"
+    "（沪深京，不含港股；MACD 标准参数 12,26,9）。衡量短期情绪宽度：>80 亢奋区（普涨金叉、风险积累），"
     "<20 冰点区（集体死叉、常为底部区域）。经参考看板全曲线像素提取与 5 个 tooltip 锚点验证（corr 0.965、锚点差 ≤3.2）"
 )
 _IRC_OUT_NOTE = (
-    f"跑赢市场家数占比（%）：过去{_IRC_OUT_WIN}个交易日累计收益跑赢上证指数的个股占全市场比例"
-    "（有效样本≥1000 只）。越高=普涨行情赚钱效应好；越低=只有少数权重股拉指数"
+    f"跑赢市场家数占比（%）：过去{_IRC_OUT_WIN}个交易日累计收益跑赢上证指数的个股占A股全市场比例"
+    "（沪深京，不含港股；有效样本≥1000 只）。越高=普涨行情赚钱效应好；越低=只有少数权重股拉指数"
 )
 
 
@@ -2578,6 +2578,9 @@ def get_index_risk_curve() -> IndexRiskCurveResponse:
     d_raw = idx["td"].astype(str)
     idx["date"] = d_raw.str.slice(0, 4) + "-" + d_raw.str.slice(4, 6) + "-" + d_raw.str.slice(6, 8)
     latest_str = idx["date"].iloc[-1]
+    # 指数交易日历：用于剔除 stock_daily 中非交易日的回填残留（节假日仅个位数/几百只个股的假行），
+    # 避免污染 MACD ewm 与 20 日收益递推；不改数据库
+    cal = set(idx["date"])
     # 缓存 key 同时含指数最新日与个股最新日：个股行情比指数晚同步时（outperform 缺最新日），
     # 个股补上后 key 变化立即重建，避免最长 10 分钟返回缺最新跑赢占比的旧响应
     with db.get_session() as session:
@@ -2602,7 +2605,9 @@ def get_index_risk_curve() -> IndexRiskCurveResponse:
         with db.get_session() as session:
             conn = session.connection()
             sdf = _pd.read_sql(
-                text("SELECT code, date, close FROM stock_daily WHERE date >= :d ORDER BY code, date"),
+                text("SELECT code, date, close FROM stock_daily "
+                     "WHERE code NOT LIKE 'HK%' AND code NOT LIKE '%.HK' AND date >= :d "
+                     "ORDER BY code, date"),
                 conn,
                 params={"d": _IRC_STOCK_START},
             )
@@ -2617,6 +2622,7 @@ def get_index_risk_curve() -> IndexRiskCurveResponse:
             session.commit()
         if not sdf.empty:
             sdf["date"] = sdf["date"].astype(str).str.slice(0, 10)
+            sdf = sdf[sdf["date"].isin(cal)]  # 剔除非交易日回填残留
             if not adj.empty:
                 adj = adj.rename(columns={"trade_date": "date"})
                 adj["date"] = adj["date"].astype(str).str.slice(0, 10)
@@ -2669,6 +2675,7 @@ def get_index_risk_curve() -> IndexRiskCurveResponse:
             mdf["gold"] = (dif > dea).astype("int8")
             mdf["dpos"] = (dif > 0).astype("int8")
             mdf["date"] = mdf["date"].dt.strftime("%Y-%m-%d")
+            mdf = mdf[mdf["date"].isin(cal)]  # 剔除非交易日回填残留
             mks = _pd.DataFrame({
                 "gold_pct": mdf.groupby("date")["gold"].mean() * 100,
                 "difpos_pct": mdf.groupby("date")["dpos"].mean() * 100,
