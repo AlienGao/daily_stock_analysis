@@ -1,7 +1,7 @@
 // 市场风控曲线：市场级风控值（红线）+ 20日跑赢上证个股占比（黄线）+ 上证指数（右轴灰线）
-// 红线 = MACD金叉占比原始值分段线性(≤45/＞45两段斜率 0.47/1.19，低位不平缓、高位更陡) + ATR5波动 + DIF>0占比 + 20日动量，
-//        五类成分加权（权重经参考全曲线像素提取锚点峰谷加权 NNLS 拟合；留一检验：KDJ 与站上20日线占比无增量，已移除；
-//        MACD 参数扫描确认标准 (12,26,9) 最优，DIF>0 占比百分位窗口 150 日最优，纯 MACD 方案 8.71 明显劣于 5 成分）
+// 红线 v6 = 全市场 MACD 金叉占比原始值（当日 DIF>DEA 个股占比，标准参数 12,26,9）——短期情绪宽度温度计；
+//        经参考看板验证：2026 窗口像素提取全曲线 corr 0.965 / MAE 4.5，5 个 tooltip 零误差锚点差 ≤3.2；
+//        参数扫描 (12,26,9) 最优（更快参数锚点/全曲线均劣化）；旧 v5.3 五成分加权退役（百分位抹平极值、2025-06 前缺金叉失真）
 // 黄线 = 过去 20 个交易日累计收益跑赢上证指数的个股占比（「贝塔与阿尔法」口径，衡量赚钱效应宽度）
 import type React from 'react';
 import { useEffect, useMemo, useRef, useState } from 'react';
@@ -265,7 +265,8 @@ const MarketRiskCurve: React.FC = () => {
           type: 'value',
           name: '上证指数',
           nameTextStyle: { fontSize: 10, color: '#64748b' },
-          scale: true,
+          min: 2500,
+          max: 5000,
           axisLabel: { fontSize: 10, formatter: (v: number) => Math.round(v).toLocaleString('zh-CN') },
           splitLine: { show: false },
         },
@@ -473,7 +474,7 @@ const MarketRiskCurve: React.FC = () => {
         ) : loading && !data ? (
           <div className="flex items-center justify-center py-10 text-xs text-secondary-text">
             <Spin size="small" className="mr-2" />
-            市场风控曲线计算中（首次约 10-20 秒，之后 10 分钟缓存秒回）…
+            市场风控曲线计算中（首次约 30-60 秒，之后 10 分钟缓存秒回）…
           </div>
         ) : (
           <div ref={containerRef} className="h-[420px] w-full" />
@@ -486,22 +487,21 @@ const MarketRiskCurve: React.FC = () => {
           <div className="text-sm font-semibold text-foreground">曲线含义与公式</div>
 
           <div className="space-y-1.5">
-            <NoteSection color={RISK_COLOR} title="红线：风控值（市场级风险评分）" />
+            <NoteSection color={RISK_COLOR} title="红线：风控值（全市场 MACD 金叉占比）" />
             <p>
-              衡量「当前市场环境有多危险」，0~100，越高越危险。以全市场 MACD 金叉宽度为核心（原始值按 ≤45/＞45
-              分段线性：低位灵敏、高位陡峭，提供全量程振幅），叠加多头排列宽度与指数波动、动量，加权合成
-              （成分经留一检验逐一筛选，KDJ 与站上 20 日线占比无增量已移除）：
+              衡量「当前市场情绪有多亢奋」，0~100，越高越危险。口径为全市场 MACD 金叉占比原始值：当日
+              DIF&gt;DEA（金叉状态、短期多头）的个股占全市场比例。普涨时个股集体金叉→冲上 80+（情绪亢奋、风险积累）；
+              连跌时集体死叉→砸到 20 以下（情绪冰点、反而常是底部区域）。经参考看板验证：全曲线相关 0.965、
+              5 个 tooltip 锚点差 ≤3.2；参数扫描确认标准 (12,26,9) 最优。
             </p>
             <div className="rounded-md border border-white/10 bg-black/20 px-3 py-2 font-mono text-[11px] text-foreground">
-              风控值 = 0.47×MACD金叉占比(≤45段) + 1.19×MACD金叉占比(&gt;45段)
-              <br />
-              {' '}+ 0.15×ATR5波动 + 0.18×DIF&gt;0占比 + 0.05×20日动量
+              风控值 = 当日 DIF&gt;DEA 个股数 / 全市场个股数 × 100（MACD 12,26,9，前复权）
             </div>
             <ul className="ml-4 list-disc space-y-0.5">
-              <li><span className="text-foreground">MACD 金叉占比原始值·分段（0.47/1.19）</span>：全市场 DIF&gt;DEA（金叉状态）个股占比直接使用、在 45 处折成两段斜率——低位灵敏（磨底期也能反映改善）、高位陡峭（普涨时风险尖峰迅速抬升）。是曲线振幅的主要来源</li>
-              <li><span className="text-foreground">ATR5 波动（0.15）</span>：ATR(5)/收盘价 → 60 日百分位。短窗急涨急跌都会快速推高风险（如 5 月中旬冲高回落段）。留一检验中增量最大的成分（+0.89）</li>
-              <li><span className="text-foreground">DIF&gt;0 占比（0.18）</span>：全市场 MACD DIF 在零轴上方的个股占比 → 150 日百分位。多头排列越普遍风险越高（增量 +0.34；窗口经扫描 60-180 天，150 最优）</li>
-              <li><span className="text-foreground">20 日动量（0.05）</span>：指数近 20 天涨幅 → 60 日百分位。涨得越快越危险（弱增量 +0.07，保留）</li>
+              <li><span className="text-foreground">&gt;80 亢奋区</span>：几乎全部个股金叉状态，普涨把情绪推至极端，历史上易出现回调</li>
+              <li><span className="text-foreground">&lt;20 冰点区</span>：集体死叉、情绪冰点，反而常是底部区域</li>
+              <li><span className="text-foreground">急升/急跌</span>：情绪开关打开/关闭（少数股拉动 ↔ 全面开花 ↔ 全面退潮），转折比指数本身更灵敏</li>
+              <li><span className="text-foreground">不做平滑/百分位变换</span>：变换会抹平极值、钝化转折；原始值即情绪宽度本身</li>
             </ul>
           </div>
 
@@ -523,7 +523,7 @@ const MarketRiskCurve: React.FC = () => {
             <ul className="ml-4 list-disc space-y-0.5">
               <li>红线冲高 + 黄线急跌 → 指数虚涨，风险在积累</li>
               <li>红线回落 + 黄线急升 → 指数降温但个股普涨，健康轮动</li>
-              <li>红线 &gt;80 为三重高位区（亢奋+高波动+接近高点），历史上易出现回调；&lt;30 为冰点区，反而常是底部区域</li>
+              <li>红线 &gt;80 为情绪亢奋区（普涨金叉），历史上易出现回调；&lt;20 为冰点区（集体死叉），反而常是底部区域</li>
             </ul>
           </div>
         </div>

@@ -2472,32 +2472,21 @@ _IRC_CACHE: dict = {}  # key: 指数最新交易日 → (时间戳, IndexRiskCur
 _IRC_CACHE_TTL = 600  # 秒
 _IRC_STOCK_M: dict = {}  # 黄线中间结果缓存：key = stock_daily 最新日期 → DataFrame(date, stock_r)，与指数无关
 _IRC_MACD_KS: dict = {}  # 红线成分缓存：key = stock_daily 最新日期 → 全市场 MACD 金叉占比/DIF>0占比 DataFrame
-# 红线参数 v5.3（2026-12-20 七次微调：v5.2 基础上按需求重塑金叉占比分段形态——低位不平缓、高位更陡峭。
-# knee×斜率比网格扫描：固定斜率比后 NNLS 重拟合，knee=45/ratio=2.5 两段斜率 0.474/1.185（低位 +45%/高位 +8.5%），
-# wMAE 8.06（较自由斜率 7.98 仅 +0.08），12月峰/5月峰/12-18 贴合反而改善；knee=35/ratio=2.5 虽 wMAE 7.93 最优
-# 但高段变平（1.06），不满足需求。
-# ① MACD 参数扫描：标准 (12,26,9) 最优；② 纯 MACD 最优 8.71 明显劣于 5 成分，ATR5/动量保留；
-# ③ 留一检验：站上20日线占比无增量已移除；④ DIF>0 占比百分位窗口 150 最优。
-# 5 成分 wMAE 8.06。已知残余（响应速度/状态依赖，线性参数不可消除）：9-23 峰、2-10 谷、11-25 谷）
-_IRC_W = {
-    "mom20": 0.052,          # 指数 20 日动量 → 60 日滚动百分位
-    "atr5": 0.146,           # ATR(5)/收盘价 → 60 日滚动百分位（急涨急跌快速冲高，第二重要因子）
-    "dif_pos": 0.176,        # 全市场 DIF>0 占比 → 150 日滚动百分位
-    "gold": 0.474,           # MACD 金叉占比分段合成项权重：低段斜率 0.474，高段 = 0.474×_IRC_GOLD_RATIO
-}
-_IRC_GOLD_KNEE = 45   # 金叉占比原始值分段折点（v5.3：低位不平缓/高位更陡，扫描 20-45 × 斜率比）
-_IRC_GOLD_RATIO = 2.5  # 高段斜率 = 低段斜率 × 2.5（固定比例后单系数 NNLS 重拟合）
-_IRC_A = 1.0    # v3 起无仿射（NNLS 直接拟合到参考量纲）
-_IRC_B = 0.0
-_IRC_MACD_START = "2025-06-01"  # MACD/K-D 差聚合计算起点（ewm 收敛预热，保证 150 日百分位预热充分）
+# 红线参数 v6（2026-12-23：红线改为全市场 MACD 金叉占比原始值。
+# 依据：参考看板 5 张截图验证——2026 窗口像素提取全曲线 corr 0.965 / MAE 4.5；
+# 5 个 tooltip 零误差锚点（2025-05-09=81.7、2025-05-19=76.4、2026-12-16=90.58、
+# 2026-12-18=83.9、2026-12-21=86.65）与金叉原始值差均 ≤3.2，零滞后最优。
+# 旧 v5.3 五成分加权（NNLS 拟合）退役：百分位成分抹平极值（MAE 6.8 劣于原始 4.5），
+# 且 2025-06 前金叉缺失填 50 导致 2025 上半年红线失真（锚点处 44.6 vs 参考 81.7）。
+# 起点前推至 2023-06：ewm 预热约 100 交易日，保证 3 年展示窗口（2023-12 起）全程收敛。
+_IRC_MACD_START = "2023-06-01"  # MACD 聚合计算起点（ewm 收敛预热，覆盖 3 年展示窗口）
 _IRC_OUT_WIN = 20      # 黄线：跑赢指数的收益窗口（交易日）
 _IRC_INDEX_START = "20190101"  # 指数历史加载起点（百分位窗口预热 → 2020 年中起红线完整）
 _IRC_STOCK_START = "2023-01-01"  # 个股数据加载起点（stock_daily 2023 起才有全市场 ≥5000 只，更早样本 <1000 无效）
 _IRC_RISK_NOTE = (
-    "风控值（市场级，0-100）由 5 个成分加权合成（权重经参考全曲线像素提取锚点拟合，留一检验筛选）："
-    "MACD 金叉占比原始值分段线性（折点 45，两段斜率 0.47/1.19——低位不平缓、高位更陡峭，振幅主来源）+ "
-    "ATR(5)/收盘价 60 日百分位（0.15，急涨急跌快速冲高）+ DIF>0 个股占比 150 日百分位（0.18，多头排列宽度）+ "
-    "指数 20 日动量 60 日百分位（0.05）"
+    "风控值（市场级，0-100）= 全市场 MACD 金叉占比原始值：当日 DIF>DEA（金叉状态）个股数 / 全市场个股数 × 100"
+    "（MACD 标准参数 12,26,9，前复权）。衡量短期情绪宽度：>80 亢奋区（普涨金叉、风险积累），"
+    "<20 冰点区（集体死叉、常为底部区域）。经参考看板全曲线像素提取与 5 个 tooltip 锚点验证（corr 0.965、锚点差 ≤3.2）"
 )
 _IRC_OUT_NOTE = (
     f"跑赢市场家数占比（%）：过去{_IRC_OUT_WIN}个交易日累计收益跑赢上证指数的个股占全市场比例"
@@ -2555,15 +2544,15 @@ def _ensure_irc_index_history(db) -> None:
     "/index-risk-curve",
     response_model=IndexRiskCurveResponse,
     responses={500: {"model": ErrorResponse}},
-    summary="市场风控曲线：市场级风控值（MACD金叉分段/多头宽度/波动/动量多成分加权）+ 20日跑赢上证个股占比 + 上证指数",
+    summary="市场风控曲线：市场级风控值（全市场MACD金叉占比原始值）+ 20日跑赢上证个股占比 + 上证指数",
 )
 def get_index_risk_curve() -> IndexRiskCurveResponse:
     """市场风控两条曲线（指数级，与机会风险面板的逐股口径互补）。
 
-    红线=风控值：市场级 5 成分加权（MACD 金叉占比分段线性原始值/DIF>0 占比/ATR5 波动/20日动量），
-    权重经参考全曲线（原图像素提取 233 锚点）峰谷加权 NNLS 拟合（参数见模块常量，勿随意改动）；
+    红线=风控值：全市场 MACD 金叉占比原始值（DIF>DEA 个股占比，12,26,9），短期情绪宽度温度计；
+    经参考看板全曲线像素提取（corr 0.965）与 5 个 tooltip 零误差锚点（差 ≤3.2）验证。
     黄线=跑赢市场家数占比：过去 20 个交易日累计收益跑赢上证的个股占比（贝塔与阿尔法口径）。
-    结果缓存 10 分钟；个股部分首次计算约 10-20 秒（约 240 万行 stock_daily）。
+    结果缓存 10 分钟；个股部分首次计算约 30-60 秒（2023-06 起约 430 万行 stock_daily）。
     """
     import time as _time
 
@@ -2600,13 +2589,6 @@ def get_index_risk_curve() -> IndexRiskCurveResponse:
         return cached[1]
 
     close = idx["close"].astype(float)
-    prev = close.shift(1)
-    tr = _pd.concat(
-        [idx["high"].astype(float) - idx["low"].astype(float),
-         (idx["high"].astype(float) - prev).abs(),
-         (idx["low"].astype(float) - prev).abs()],
-        axis=1,
-    ).max(axis=1)
 
     # ── 黄线与红线共用：个股数据中间结果（stock_daily 最新日期为缓存 key） ──
     with db.get_session() as session:
@@ -2663,12 +2645,8 @@ def get_index_risk_curve() -> IndexRiskCurveResponse:
             stock_n_latest = int(n_cnt[ratio.index[-1]])
         outperform_by_date = {str(k): round(float(v), 2) for k, v in ratio.items()}
 
-    # ── 红线 v5：MACD 金叉宽度（分段线性原始值）+ DIF>0 占比 + 宽度/波动/动量（NNLS 拟合参考全曲线，权重见模块常量） ──
-    def _irc_pct(s, r: int):
-        """滚动历史百分位（0-100），min_periods=r//2 与拟合口径一致。"""
-        return s.rolling(r, min_periods=max(1, r // 2)).rank(pct=True) * 100
-
-    # 成分：全市场 MACD 金叉占比 / DIF>0 占比（v5.1：站上20日线占比经留一检验无增量已移除，KDJ 因子同理）
+    # ── 红线 v6：全市场 MACD 金叉占比原始值（DIF>DEA 个股占比，标准参数 12,26,9） ──
+    # 成分：全市场 MACD 金叉占比 / DIF>0 占比（后者保留供后续研究，红线不再使用）
     mks = _IRC_MACD_KS.get(smax_str)
     if mks is None:
         with db.get_session() as session:
@@ -2698,22 +2676,11 @@ def get_index_risk_curve() -> IndexRiskCurveResponse:
         _IRC_MACD_KS.clear()
         _IRC_MACD_KS[smax_str] = mks
 
-    ret1 = close.pct_change()
-    f_mom20 = _irc_pct(((close / close.shift(20) - 1) * 100).fillna(0), 60)
-    f_atr5 = _irc_pct((tr.rolling(5, min_periods=3).mean() / close * 100).fillna(0), 60)
+    # 红线 = 金叉占比原始值（0-100）：情绪宽度温度计，不做百分位/分段变换（变换会抹平极值）
     if len(mks):
-        gold_raw_s = mks["gold_pct"].fillna(50)
-        f_dpos = _irc_pct(mks["difpos_pct"].fillna(50), 150)
-        f_gold_lo = gold_raw_s.clip(upper=_IRC_GOLD_KNEE)                      # 低段（≤45）：斜率 = w["gold"]
-        f_gold_hi = _IRC_GOLD_RATIO * (gold_raw_s - _IRC_GOLD_KNEE).clip(lower=0)  # 高段（>45）：斜率 ×2.5 更陡
+        risk = mks["gold_pct"].fillna(50).clip(0, 100)
     else:
-        f_dpos = f_gold_lo = f_gold_hi = 0
-
-    raw = (_IRC_W["mom20"] * f_mom20
-           + _IRC_W["atr5"] * f_atr5
-           + _IRC_W["dif_pos"] * f_dpos
-           + _IRC_W["gold"] * (f_gold_lo + f_gold_hi))
-    risk = (_IRC_A * raw + _IRC_B).clip(0, 100)
+        risk = _pd.Series([50.0] * len(idx))
 
     # ── 组装（以指数交易日历为准） ──
     prev_close = close.shift(1)
