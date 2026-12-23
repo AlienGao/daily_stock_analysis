@@ -2021,6 +2021,9 @@ def start_api_server(host: str, port: int, config: Config) -> None:
     import uvicorn
 
     probe = socket.socket(socket.AF_INET6 if ":" in host else socket.AF_INET, socket.SOCK_STREAM)
+    # 允许复用 TIME_WAIT 地址，避免上一个实例刚退出时误报 EADDRINUSE；
+    # 仍有进程 LISTEN 时 bind 依然会失败（macOS 已验证）。
+    probe.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
     try:
         probe.bind((host, port))
     except OSError as exc:

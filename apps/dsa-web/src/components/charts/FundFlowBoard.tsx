@@ -9,10 +9,11 @@ import { fetchEtfFlowBoard, fetchEtfFlowRank, fetchEtfThemeBoard, fetchEtfThemeR
 echarts.use([BarChart, GridComponent, TooltipComponent, CanvasRenderer]);
 
 // 时间范围 → 交易日天数
-const RANGE_OPTIONS: { label: string; value: '1m' | '3m' | '1y'; days: number }[] = [
+const RANGE_OPTIONS: { label: string; value: '1m' | '3m' | '1y' | '3y'; days: number }[] = [
   { label: '近一个月', value: '1m', days: 22 },
   { label: '近3个月', value: '3m', days: 66 },
   { label: '近一年', value: '1y', days: 250 },
+  { label: '近3年', value: '3y', days: 730 },
 ];
 
 // 单元格背景强度：|差值| 越大越深
@@ -43,7 +44,7 @@ const FundFlowBoard: React.FC<{ kind?: 'base' | 'theme' }> = ({ kind = 'base' })
   const [data, setData] = useState<EtfFlowBoardResponse | null>(null);
   const [loading, setLoading] = useState(true);
   const [err, setErr] = useState<string | null>(null);
-  const [range, setRange] = useState<'1m' | '3m' | '1y'>('1m');
+  const [range, setRange] = useState<'1m' | '3m' | '1y' | '3y'>('1m');
   const days = RANGE_OPTIONS.find((o) => o.value === range)?.days ?? 22;
 
   // 底部汇总行：当前时间范围内各分类累计净流入（列求和，口径与排行图逐日累加一致）

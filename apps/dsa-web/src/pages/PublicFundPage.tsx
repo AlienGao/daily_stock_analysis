@@ -13,6 +13,7 @@ import MarketRiskCurve from '../components/charts/MarketRiskCurve';
 import SwQuadrantPanel from '../components/charts/SwQuadrantPanel';
 import FundFlowBoard from '../components/charts/FundFlowBoard';
 import DailyFlowStack from '../components/charts/DailyFlowStack';
+import WideBaseFlowChart from '../components/charts/WideBaseFlowChart';
 import NavDevScatterChart from '../components/charts/NavDevScatterChart';
 import FundNavTrendChart from '../components/charts/FundNavTrendChart';
 import type { DrawLine, MiniExtraLine } from '../components/charts/CandlestickMiniChart';
@@ -137,22 +138,24 @@ const marginDateLabel = (marginDate?: string | null) => {
 
 // ── 个股 KDJ 多信号评分卡片（方案 B：KDJ+乖离+阶段高低点+连涨跌，自身近1年分位） ──
 
-const stockKdjCache = new Map<string, StockKdjResponse>();
+const STOCK_KDJ_CACHE_TTL = 5 * 60_000;
+const stockKdjCache = new Map<string, { resp: StockKdjResponse; ts: number }>();
 
 const StockKdjScoreCard: React.FC<{ code: string; name?: string | null }> = ({ code, name }) => {
-  const [data, setData] = useState<StockKdjResponse | null>(stockKdjCache.get(code) ?? null);
+  const [data, setData] = useState<StockKdjResponse | null>(() => stockKdjCache.get(code)?.resp ?? null);
   const [error, setError] = useState<string | null>(null);
   const [range, setRange] = useState<'1m' | '3m' | '1y' | '3y'>('1y');
   const rangeN = range === '1m' ? 22 : range === '3m' ? 60 : range === '1y' ? 250 : 750;
 
   useEffect(() => {
-    if (stockKdjCache.has(code)) return;
+    const hit = stockKdjCache.get(code);
+    if (hit && Date.now() - hit.ts < STOCK_KDJ_CACHE_TTL) return;
     let alive = true;
-    setError(null);
     fetchStockKdjScore(code, 750)
       .then((resp) => {
         if (!alive) return;
-        stockKdjCache.set(code, resp);
+        stockKdjCache.set(code, { resp, ts: Date.now() });
+        setError(null);
         setData(resp);
       })
       .catch((err) => {
@@ -4774,6 +4777,28 @@ const MarginRatioPanel: React.FC = () => {
     return filtered.length ? filtered : undefined;
   }, [points, channel, visible, defaultStartIdx]);
 
+  // 图上标注曲线最新值（与顶部「最新担保比例」卡片同口径，取可见窗口末端点）
+  const chartMarkPoints = useMemo(() => {
+    if (!points?.length || !visibleStats) return extremePoints;
+    const latest = points[visibleStats.ei];
+    if (!latest) return extremePoints;
+    const others = (extremePoints ?? []).filter((p) => p.x !== latest.date);
+    // 贴近上缘时标签放下方，避免被画布裁剪
+    const span = visibleStats.ratioMax - visibleStats.ratioMin;
+    const nearTop = span > 0 && (visibleStats.latestRatio - visibleStats.ratioMin) / span > 0.9;
+    return [
+      ...others,
+      {
+        x: latest.date,
+        y: latest.ratio,
+        label: `${latest.ratio.toFixed(2)}%`,
+        color: '#38bdf8',
+        position: (nearTop ? 'bottom' : 'top') as 'top' | 'bottom',
+        offset: [-8, 0] as [number, number],
+      },
+    ];
+  }, [points, visibleStats, extremePoints]);
+
   // tooltip 附加行（对齐参考图数据结构）：趋势线 / 偏离趋势线 / 下轨-上轨 / 上证收盘（值+涨跌%）
   const tooltipExtra = useMemo(
     () =>
@@ -4926,7 +4951,7 @@ const MarginRatioPanel: React.FC = () => {
             lineColor="#38bdf8"
             extraLines={extraLines}
             markAreas={extremeAreas}
-            markPoints={extremePoints}
+            markPoints={chartMarkPoints}
             data={chartData}
             height={300}
             initialStart={(defaultStartIdx / Math.max(1, points.length - 1)) * 100}
@@ -5147,6 +5172,8 @@ const PublicFundPage: React.FC = () => {
   // 行业两融/ETF 数据最近拉取时间（ref 不触发渲染；切回 Tab 超 5 分钟自动重拉）
   const marginFetchedAtRef = useRef(0);
   const etfFetchedAtRef = useRef(0);
+  // 个股全量最近拉取时间（用于定时自动刷新 KDJ 评分/评级等最新数据）
+  const stocksFetchedAtRef = useRef(0);
   // 各风格比值面板最新值的分位（key=面板缓存键 → {近1年分位%, 近3年分位%}），按两者均值升序排列面板
   // 排序弃用全量分位：趋势资产的全量分位被长周期上涨的「起点效应」抬高，短滚动窗口更贴近周期位置
   const [stylePcts, setStylePcts] = useState<Record<string, { p1: number | null; p3: number | null }>>({});
@@ -5202,9 +5229,12 @@ const PublicFundPage: React.FC = () => {
     lastPageState.searchText = searchText;
   }, [view, searchText]);
 
-  const load = useCallback(async () => {
-    setIsLoading(true);
-    setError(null);
+  const load = useCallback(async (silent = false) => {
+    stocksFetchedAtRef.current = Date.now();
+    if (!silent) {
+      setIsLoading(true);
+      setError(null);
+    }
     try {
       const [topResp, indResp] = await Promise.all([
         fetchPortfolioTop(page, pageSize, sortBy, sortOrder, keyword || null),
@@ -5212,10 +5242,11 @@ const PublicFundPage: React.FC = () => {
       ]);
       setData(topResp);
       setIndustryData(indResp);
+      if (silent) setError(null);
     } catch (err) {
-      setError(err instanceof Error ? err.message : '加载失败');
+      if (!silent) setError(err instanceof Error ? err.message : '加载失败');
     } finally {
-      setIsLoading(false);
+      if (!silent) setIsLoading(false);
     }
     // industryData 仅用于判断是否已加载，避免翻页时重复请求
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -5224,6 +5255,23 @@ const PublicFundPage: React.FC = () => {
   useEffect(() => {
     void load();
   }, [load]);
+
+  // 个股全量：数据更新（如盘后 KDJ 评分）后自动静默刷新，页面不可见时跳过
+  useEffect(() => {
+    if (view !== 'stocks') return;
+    const refresh = () => {
+      if (document.visibilityState === 'visible' && Date.now() - stocksFetchedAtRef.current > 5 * 60_000) {
+        void load(true);
+      }
+    };
+    refresh();
+    const timer = setInterval(refresh, 60_000);
+    document.addEventListener('visibilitychange', refresh);
+    return () => {
+      clearInterval(timer);
+      document.removeEventListener('visibilitychange', refresh);
+    };
+  }, [view, load]);
 
   const loadFunds = useCallback(async () => {
     setNavLoading(true);
@@ -5337,10 +5385,17 @@ const PublicFundPage: React.FC = () => {
 
   const industryColumnsWithKdj = useMemo<ColumnsType<PublicFundIndustryItem>>(() => {
     const scoreCol: ColumnsType<PublicFundIndustryItem>[number] = {
-      title: 'KDJ评分',
+      title: (
+        <div className="flex flex-col items-end leading-tight">
+          <span className="whitespace-nowrap">KDJ评分</span>
+          <span className="whitespace-nowrap font-mono text-[10px] font-normal text-tertiary-text">
+            {industryKdjAll?.latest_date || '评分日'}
+          </span>
+        </div>
+      ) as React.ReactNode,
       dataIndex: 'industry',
       key: 'kdj_score',
-      width: 90,
+      width: 110,
       align: 'right',
       defaultSortOrder: 'descend' as const,
       sorter: (a, b) => (industryKdjMap.get(a.industry)?.score ?? -1) - (industryKdjMap.get(b.industry)?.score ?? -1),
@@ -5350,6 +5405,33 @@ const PublicFundPage: React.FC = () => {
         const c = it.score >= 70 ? '#22c55e' : it.score >= 50 ? '#eab308' : it.score >= 30 ? '#f97316' : '#ef4444';
         return (
           <span className="font-mono text-sm font-bold" style={{ color: c }}>{it.score}</span>
+        );
+      },
+    };
+    // 评分较前一交易日变化百分比（points 按日期升序，取末尾两点）
+    const scoreChgOf = (industry: string): number | null => {
+      const it = industryKdjMap.get(industry);
+      if (!it || it.points.length < 2) return null;
+      const lastScore = it.points[it.points.length - 1]?.score ?? it.score;
+      const prevScore = it.points[it.points.length - 2]?.score;
+      if (lastScore == null || prevScore == null || prevScore === 0) return null;
+      return ((lastScore - prevScore) / prevScore) * 100;
+    };
+    const scoreChgCol: ColumnsType<PublicFundIndustryItem>[number] = {
+      title: '评分环比',
+      dataIndex: 'industry',
+      key: 'kdj_score_chg',
+      width: 90,
+      align: 'right',
+      sorter: (a, b) => (scoreChgOf(a.industry) ?? -1e9) - (scoreChgOf(b.industry) ?? -1e9),
+      render: (_v, record) => {
+        const pct = scoreChgOf(record.industry);
+        if (pct == null) return <span className="text-xs text-tertiary-text">--</span>;
+        const c = pct > 0 ? '#ef4444' : pct < 0 ? '#10b981' : '#94a3b8';
+        return (
+          <span className="font-mono text-xs" style={{ color: c }}>
+            {pct > 0 ? '+' : ''}{pct.toFixed(1)}%
+          </span>
         );
       },
     };
@@ -5368,7 +5450,7 @@ const PublicFundPage: React.FC = () => {
       },
     };
     // 插在「行业」列之后、仓位占比之前
-    return [industryColumns[0], industryColumns[1], scoreCol, ratingCol, ...industryColumns.slice(2)];
+    return [industryColumns[0], industryColumns[1], scoreCol, scoreChgCol, ratingCol, ...industryColumns.slice(2)];
   }, [industryKdjMap]);
 
   // 个股 6 位代码 → 最新评分映射（行业展开个股列表用）
@@ -5632,8 +5714,9 @@ const PublicFundPage: React.FC = () => {
             加载中…
           </div>
         ) : view === 'flow' ? (
-          // 资金看板：堆积图置于各自热力表上方（宽基 / 行业主题），自带数据加载
+          // 资金看板：顶部宽基净买入×上证收盘，堆积图置于各自热力表上方（宽基 / 行业主题），自带数据加载
           <>
+            <WideBaseFlowChart />
             <DailyFlowStack />
             <FundFlowBoard />
             <DailyFlowStack kind="theme" />
@@ -5786,7 +5869,7 @@ const PublicFundPage: React.FC = () => {
                     <div className="text-sm font-medium text-foreground">
                       {isReview ? `个股推荐回看 · ${stockKdjRecommend.anchor_date}` : '今日个股推荐'}
                       <span className="ml-2 text-[11px] font-normal text-tertiary-text">
-                        评级积极参与（评分≥70）· 风险值较上一交易日上升 · 机会值较上一交易日下降 · 仅基金持仓（最新报告期）
+                        评级积极参与（评分≥70）· 风险值较上一交易日上升 · 机会值较上一交易日下降 · 浅红底=非基金持仓（最新报告期）
                         {isReview && avgSince != null && (
                           <> · 推荐日 → <span className="font-mono">{stockKdjRecommend.latest_date}</span> 平均{' '}
                             <span className="font-mono font-semibold" style={{ color: avgSince >= 0 ? '#ef4444' : '#22c55e' }}>
@@ -5868,8 +5951,9 @@ const PublicFundPage: React.FC = () => {
                                       type="button"
                                       onClick={() => locateRecommendStock(it)}
                                       className="flex w-full items-center justify-between rounded px-1.5 py-0.5 text-xs transition-colors hover:bg-white/10"
+                                      style={it.in_holdings === false ? { background: 'rgba(239,68,68,0.14)' } : undefined}
                                       title={
-                                        `${it.name ?? it.code}（${it.code}）· 评分 ${it.score} ${it.rating} · 风险值 ${it.risk_pct}（↑${it.risk_chg}）· 机会值 ${it.opp_pct}（↓${it.opp_chg}）`
+                                        `${it.name ?? it.code}（${it.code}）${it.in_holdings === false ? '· 非基金持仓 ' : ''}· 评分 ${it.score} ${it.rating} · 风险值 ${it.risk_pct}（↑${it.risk_chg}）· 机会值 ${it.opp_pct}（↓${it.opp_chg}）`
                                         + (eff
                                           ? `\n推荐日收盘 ${it.close_rec} · 次日 ${it.pct_1d}% · 5日 ${it.pct_5d}% · 至今 ${it.pct_since}%`
                                           : '')

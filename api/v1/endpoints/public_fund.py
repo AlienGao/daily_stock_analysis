@@ -195,6 +195,25 @@ _TOP_CACHE: dict = {}  # key: 报告期 ISO str → (时间戳, meta dict)
 _TOP_CACHE_TTL = 600  # 秒
 
 
+def _latest_stock_kdj_map() -> dict[str, tuple[int, str]]:
+    """个股最新 KDJ 评分/评级：code → (score, rating)。
+
+    每次请求现取（底层按 stock_kdj_daily 最新日期缓存，跨日自动失效），
+    不写入标的 meta 缓存，避免评分更新后列表仍显示旧值。
+    """
+    try:
+        from api.v1.endpoints.market import get_stock_kdj_scores_latest
+        from src.stock_kdj import rating_of as _rating_of
+        kdj_resp = get_stock_kdj_scores_latest()
+        return {
+            item.code: (item.score, _rating_of(item.score))
+            for item in kdj_resp.items if item.score is not None
+        }
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("个股 KDJ 评分读取失败（不影响持仓列表）: %s", exc)
+        return {}
+
+
 def _build_portfolio_top_meta(db: DatabaseManager, report_day: date) -> dict:
     """聚合指定报告期的全量个股持仓 records（重查询，约 2-3 秒，按报告期缓存）。
 
@@ -265,19 +284,6 @@ def _build_portfolio_top_meta(db: DatabaseManager, report_day: date) -> dict:
             for code, name in session.query(ThsIndustryMap.stock_code, ThsIndustryMap.industry_name).all()
         }
 
-        # 个股 KDJ 评分：复用 market 批量评分端点（30 分钟缓存；失败静默跳过）
-        kdj_map: dict[str, tuple[int, str]] = {}
-        try:
-            from api.v1.endpoints.market import get_stock_kdj_scores_latest
-            from src.stock_kdj import rating_of as _rating_of
-            kdj_resp = get_stock_kdj_scores_latest()
-            kdj_map = {
-                item.code: (item.score, _rating_of(item.score))
-                for item in kdj_resp.items if item.score is not None
-            }
-        except Exception as exc:  # noqa: BLE001
-            logger.warning("个股 KDJ 评分读取失败（不影响持仓列表）: %s", exc)
-
         margin_date, cur_margin, prev_margin = _latest_margin_maps(session)
 
     report_date_str = report_day.strftime("%Y-%m-%d") if hasattr(report_day, "strftime") else str(report_day)
@@ -305,7 +311,6 @@ def _build_portfolio_top_meta(db: DatabaseManager, report_day: date) -> dict:
         bare_code = symbol.split(".")[0].strip()
         rzye_val = cur_margin.get(bare_code)
         prev_rzye_val = prev_margin.get(bare_code)
-        kdj = kdj_map.get(bare_code)
         records.append({
             "symbol": symbol,
             "name": name,
@@ -334,8 +339,8 @@ def _build_portfolio_top_meta(db: DatabaseManager, report_day: date) -> dict:
                 if rzye_val is not None and prev_rzye_val is not None and prev_rzye_val > 0
                 else None
             ),
-            "kdj_score": kdj[0] if kdj else None,
-            "kdj_rating": kdj[1] if kdj else None,
+            "kdj_score": None,
+            "kdj_rating": None,
         })
 
     return {
@@ -396,7 +401,16 @@ def get_portfolio_top(
     margin_date = meta["margin_date"]
     total_rows = meta["total_rows"]
     total_symbols = meta["total_symbols"]
-    records = list(meta["records"])  # 拷贝，排序不污染缓存
+    # 现取最新 KDJ 评分/评级并拷贝记录（排序/过滤不污染 meta 缓存）
+    kdj_map = _latest_stock_kdj_map()
+    records = []
+    for rec in meta["records"]:
+        kdj = kdj_map.get(str(rec.get("symbol") or "").split(".")[0].strip())
+        records.append({
+            **rec,
+            "kdj_score": kdj[0] if kdj else None,
+            "kdj_rating": kdj[1] if kdj else None,
+        })
 
     def _skey(v):
         # 排序时空值始终排最后（升序/降序均如此）

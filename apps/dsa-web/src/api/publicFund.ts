@@ -718,6 +718,8 @@ export type StockKdjRecommendItem = {
   opp_pct: number;
   risk_chg: number;
   opp_chg: number;
+  // 是否属于最新报告期基金持仓（实时标记不进快照；false=非基金持仓）
+  in_holdings?: boolean;
   // 量比：anchor 日成交量 ÷ 此前 5 个交易日均量（实时计算不进快照；≥1.5 放量、≥2 剧烈放量，null=数据不足）
   volume_ratio: number | null;
   // 回看效果（推荐日 = anchor_date；今日推荐时均为 null）
@@ -853,16 +855,37 @@ export type EtfFlowCostItem = {
   days: number; // 参与计算的交易日数
 };
 
+export type EtfFlowTopItem = {
+  code: string;
+  name?: string | null;
+  category: string;
+  amount?: number | null; // 入选日成交额（亿元）
+};
+
+export type EtfFlowTopRow = {
+  date: string;
+  net_buy?: number | null; // 当日净买入额（亿元）
+};
+
+export type EtfFlowTop20 = {
+  selection_date: string;
+  items: EtfFlowTopItem[];
+  rows: EtfFlowTopRow[];
+};
+
 export type EtfFlowBoardResponse = {
   cols: string[];
   rows: EtfFlowBoardRow[];
   note: string;
   cost?: Record<string, EtfFlowCostItem> | null; // 分类名 → 买入成本（仅宽基）
+  sh_close?: Record<string, number> | null; // YYYY-MM-DD → 上证指数收盘（仅宽基）
+  top20?: EtfFlowTop20 | null; // 成交额前 20 宽基 ETF 每日净买入（仅宽基）
 };
 
 export async function fetchEtfFlowBoard(days = 20): Promise<EtfFlowBoardResponse> {
   const resp = await apiClient.get<EtfFlowBoardResponse>('/api/v1/market/etf-flow-board', {
     params: { days },
+    timeout: 120_000, // 近 3 年窗口冷查询约数秒，放宽默认 30s
   });
   return resp.data;
 }
@@ -890,6 +913,7 @@ export async function fetchEtfFlowRank(period: '5d' | '21d' | 'ytd'): Promise<Et
 export async function fetchEtfThemeBoard(days = 20): Promise<EtfFlowBoardResponse> {
   const resp = await apiClient.get<EtfFlowBoardResponse>('/api/v1/market/etf-theme-board', {
     params: { days },
+    timeout: 120_000, // 近 3 年窗口冷查询约数秒，放宽默认 30s
   });
   return resp.data;
 }

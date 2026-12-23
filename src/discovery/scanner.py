@@ -1184,6 +1184,72 @@ def refresh_sw_index_daily_postmarket(tushare_fetcher) -> int:
         return 0
 
 
+def refresh_ths_industry_index_postmarket(tushare_fetcher) -> int:
+    """盘后增量同步同花顺行业指数日线（ths_industry_index_daily，881xxx）。
+
+    复用 scripts/backfill_ths_industry_index.py 的增量逻辑（按表内各指数最新日期续拉），
+    返回落库行数。
+    """
+    try:
+        import sys as _sys
+
+        root = str(Path(__file__).resolve().parent.parent.parent)
+        if root not in _sys.path:
+            _sys.path.insert(0, root)
+
+        from scripts.backfill_ths_industry_index import (
+            fetch_881_index_list,
+            fetch_ths_daily,
+            upsert_rows,
+        )
+
+        from src.storage import DatabaseManager, ThsIndustryIndexDaily
+
+        db = DatabaseManager()
+        end_date = date.today().strftime("%Y-%m-%d")
+
+        codes = fetch_881_index_list(tushare_fetcher)
+
+        with db.get_session() as session:
+            last_dates: dict[str, str] = {}
+            for ts_code, _ in codes:
+                row = (
+                    session.query(ThsIndustryIndexDaily.trade_date)
+                    .filter(ThsIndustryIndexDaily.ts_code == ts_code)
+                    .order_by(ThsIndustryIndexDaily.trade_date.desc())
+                    .first()
+                )
+                if row:
+                    last_dates[ts_code] = row[0]
+            session.commit()
+
+        total = 0
+        for ts_code, name in codes:
+            if ts_code in last_dates:
+                d = datetime.strptime(last_dates[ts_code], "%Y%m%d")
+                start = (d + timedelta(days=1)).strftime("%Y-%m-%d")
+                if start > end_date:
+                    continue
+            else:
+                start = (date.today() - timedelta(days=30)).strftime("%Y-%m-%d")
+            try:
+                df = fetch_ths_daily(tushare_fetcher, ts_code, start, end_date)
+            except Exception:
+                time.sleep(0.3)
+                continue
+            if df is None or df.empty:
+                time.sleep(0.12)
+                continue
+            total += upsert_rows(db, ts_code, name, df)
+            time.sleep(0.12)
+
+        logger.info("[Scanner] postmarket ths_industry_index_daily synced: %d rows", total)
+        return total
+    except Exception as e:
+        logger.warning("[Scanner] postmarket ths_industry_index_daily sync failed: %s", e)
+        return 0
+
+
 def refresh_hm_detail_postmarket(tushare_fetcher, start: Optional[str] = None) -> int:
     """盘后用 Tushare hm_detail 刷新游资明细表。
 
@@ -2149,6 +2215,7 @@ def ensure_postmarket_scan(
         ("institution_survey", lambda: refresh_institution_survey_postmarket()),
         ("broker_recommend", lambda: refresh_broker_recommend_postmarket(tushare_fetcher)),
         ("sw_index_daily", lambda: refresh_sw_index_daily_postmarket(tushare_fetcher)),
+        ("ths_industry_index_daily", lambda: refresh_ths_industry_index_postmarket(tushare_fetcher)),
         ("hk_ggt_components", lambda: refresh_hk_ggt_components_postmarket(akshare_fetcher)),
     ]
     refresher_counts: Dict[str, int] = {}

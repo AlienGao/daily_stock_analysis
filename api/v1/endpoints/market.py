@@ -69,6 +69,9 @@ from api.v1.schemas.market import (
     EtfFlowRankItem,
     EtfFlowRankResponse,
     EtfFlowBoardRow,
+    EtfFlowTop20,
+    EtfFlowTopItem,
+    EtfFlowTopRow,
     SwQuadrantIndustry,
     SwQuadrantLatest,
     SwQuadrantResponse,
@@ -1871,7 +1874,11 @@ def _norm_stock_code(code: str) -> str:
 
 
 def _stock_kdj_incremental(db) -> str:
-    """确保 stock_kdj_daily 补到 stock_daily 最新交易日，返回表内最新日期。"""
+    """确保 stock_kdj_daily 补到 stock_daily 最新交易日，返回表内最新日期。
+
+    最新 KDJ 日可能因 stock_daily 分批落库被只写入部分个股；仅比较 MAX(date)
+    会把残缺日误判为已补齐，故与上一 KDJ 交易日对比缺失个股并补算。
+    """
     import time as _time
     from datetime import timedelta as _timedelta
 
@@ -1889,22 +1896,72 @@ def _stock_kdj_incremental(db) -> str:
             raise HTTPException(status_code=500, detail={"error": "internal_error", "message": "stock_daily 无数据"})
         have_str = conn.execute(text("SELECT MAX(date) FROM stock_kdj_daily")).scalar()
         session.commit()
-    if have_str is not None and str(have_str) >= str(latest_str):
-        return str(latest_str)
+    latest_str = str(latest_str)
 
-    # 缺失区间 + 预热窗口增量补算（表空时兜底算近 2 年）
+    # 表空：兜底算近 2 年
     if have_str is None:
         win_start = (date.fromisoformat(latest_str) - _timedelta(days=760)).isoformat()
-    else:
-        gap_days = (date.fromisoformat(latest_str) - date.fromisoformat(str(have_str))).days
-        win_start = (date.fromisoformat(str(have_str)) - _timedelta(days=gap_days + 130)).isoformat()
+        with db.get_session() as session:
+            conn = session.connection()
+            df = compute_stock_kdj_signals(conn, win_start, latest_str)
+            write_stock_kdj_rows(conn, df)
+            session.commit()
+        return latest_str
+
+    have_str = str(have_str)
+    if have_str > latest_str:
+        return latest_str
+
+    # 检查表内最新 KDJ 日相对上一 KDJ 交易日的缺失个股（部分写入修复）
+    missing_codes: set[str] = set()
+    with db.get_session() as session:
+        conn = session.connection()
+        prev_str = conn.execute(
+            text("SELECT MAX(date) FROM stock_kdj_daily WHERE date < :d"), {"d": have_str}
+        ).scalar()
+        if prev_str is not None:
+            rows = conn.execute(text("""
+                SELECT k.code FROM stock_kdj_daily k
+                WHERE k.date = :prev
+                  AND EXISTS (
+                      SELECT 1 FROM stock_daily d
+                      WHERE d.code = k.code AND d.date = :have AND d.code NOT LIKE '%.%'
+                  )
+                  AND NOT EXISTS (
+                      SELECT 1 FROM stock_kdj_daily k2
+                      WHERE k2.code = k.code AND k2.date = :have
+                  )
+            """), {"prev": str(prev_str), "have": have_str}).fetchall()
+            missing_codes = {str(r[0]) for r in rows}
+        session.commit()
+
+    need_new = have_str < latest_str
+    if not need_new and not missing_codes:
+        return latest_str
+
+    # 缺失区间 + 预热窗口增量补算
+    gap_days = (date.fromisoformat(latest_str) - date.fromisoformat(have_str)).days
+    win_start = (date.fromisoformat(have_str) - _timedelta(days=gap_days + 130)).isoformat()
     with db.get_session() as session:
         conn = session.connection()
         df = compute_stock_kdj_signals(conn, win_start, latest_str)
-        df = df[df["date"] > str(have_str)] if have_str is not None else df
-        write_stock_kdj_rows(conn, df)
+        have_ts = _pd.Timestamp(have_str)
+        parts = []
+        if missing_codes:
+            rep = df[(df["date"] == have_ts) & (df["code"].isin(missing_codes))]
+            if not rep.empty:
+                parts.append(rep)
+        if need_new:
+            new_rows = df[df["date"] > have_ts]
+            if not new_rows.empty:
+                parts.append(new_rows)
+        patched = _pd.concat(parts) if len(parts) > 1 else (parts[0] if parts else df.iloc[0:0])
+        n = write_stock_kdj_rows(conn, patched)
         session.commit()
-    return str(latest_str)
+    if n:
+        _STOCK_KDJ_CACHE.clear()
+        _STOCK_KDJ_LATEST_CACHE.clear()
+    return latest_str
 
 
 @router.get(
@@ -1917,6 +1974,7 @@ def get_stock_kdj_score(
     code: str = Query(..., min_length=5, max_length=12, description="个股代码，支持 000001 / 000001.SZ"),
     days: int = Query(250, ge=30, le=750, description="返回序列长度（交易日）"),
 ) -> StockKdjResponse:
+    import math as _math
     import time as _time
 
     import pandas as _pd
@@ -1958,7 +2016,7 @@ def get_stock_kdj_score(
             fv = float(v)
         except (TypeError, ValueError):
             return None
-        return None if fv != fv else round(fv, 2)
+        return round(fv, 2) if _math.isfinite(fv) else None
 
     def _i(v) -> int | None:
         try:
@@ -2081,7 +2139,7 @@ def _compute_stock_kdj_recommend(db, anchor: str, latest_str: str, name_resolver
     """推荐核心计算（接口与每日快照脚本共用）：返回 (anchor_eff, latest_str, 全量 items 评分降序)。
 
     - 分位窗口：每股近 _STOCK_KDJ_PCT_WINDOW 交易日自身历史分位
-    - 范围：仅基金持仓（public_fund_portfolio 最新报告期，与行业仓位面板同口径）
+    - 范围：全市场（不再限定基金持仓；是否持仓由接口后处理标记 in_holdings）
     - 筛选：score ≥70 且 风险环比↑ 机会环比↓；名称含 ST 排除（解析失败保留）
     - 效果统计：close_rec / pct_1d / pct_5d / pct_since（anchor=最新交易日时为 None）
     """
@@ -2108,12 +2166,6 @@ def _compute_stock_kdj_recommend(db, anchor: str, latest_str: str, name_resolver
             text("SELECT stock_code, industry_name FROM ths_industry_map"),
             conn,
         )
-        # 基金持仓股票集合（最新报告期，与行业仓位面板同口径；symbol 去交易所后缀）
-        held_rows = conn.execute(text("""
-            SELECT DISTINCT substr(symbol, 1, instr(symbol || '.', '.') - 1) AS code
-            FROM public_fund_portfolio
-            WHERE report_date = (SELECT MAX(report_date) FROM public_fund_portfolio)
-        """)).fetchall()
         session.commit()
     if df.empty:
         raise HTTPException(status_code=500, detail={"error": "internal_error", "message": "stock_kdj_daily 无数据"})
@@ -2121,8 +2173,6 @@ def _compute_stock_kdj_recommend(db, anchor: str, latest_str: str, name_resolver
     ind_map: dict[str, str] = {}
     for r in ind_df.itertuples(index=False):
         ind_map.setdefault(str(r.stock_code), str(r.industry_name))
-
-    held_codes = {str(r[0]).strip() for r in held_rows if r[0]}
 
     df["date"] = df["date"].astype(str).str.slice(0, 10)
     # 基准日必须落在数据范围内：非交易日/未来日期回退到 <= anchor 的最近交易日
@@ -2177,9 +2227,6 @@ def _compute_stock_kdj_recommend(db, anchor: str, latest_str: str, name_resolver
         risk_p, opp_p = seq[-2]
         score = int(max(0, min(100, round(50 + (opp_t - risk_t) / 2))))
         if score < 70 or not (risk_t > risk_p and opp_t < opp_p):
-            continue
-        # 仅基金持仓（最新报告期）：不在持仓池的个股不推荐
-        if code not in held_codes:
             continue
         # 排除 ST（风险警示）个股：按名称判断，解析失败（None）时保留
         name = name_resolver(code)
@@ -2280,6 +2327,18 @@ def _pd_read_closes(conn, anchor: str):
     return fdf
 
 
+def _fund_held_codes(db) -> set[str]:
+    """最新报告期基金持仓股票集合（symbol 去交易所后缀）。"""
+    with db.get_session() as session:
+        rows = session.connection().execute(text("""
+            SELECT DISTINCT substr(symbol, 1, instr(symbol || '.', '.') - 1) AS code
+            FROM public_fund_portfolio
+            WHERE report_date = (SELECT MAX(report_date) FROM public_fund_portfolio)
+        """)).fetchall()
+        session.commit()
+    return {str(r[0]).strip() for r in rows if r[0]}
+
+
 def _volume_ratio_map(db, anchor: str, codes: list[str], window: int = 5) -> dict[str, float]:
     """量比 = anchor 日成交量 / 此前 window 个交易日均量（stock_daily 实时计算）。
 
@@ -2325,15 +2384,16 @@ def _volume_ratio_map(db, anchor: str, codes: list[str], window: int = 5) -> dic
     "/stock-kdj-recommend",
     response_model=StockKdjRecommendResponse,
     responses={500: {"model": ErrorResponse}},
-    summary="当日个股推荐：评级积极参与 + 风险值环比上升 + 机会值环比下降（仅基金持仓）；支持历史日期回看效果",
+    summary="当日个股推荐：评级积极参与 + 风险值环比上升 + 机会值环比下降；支持历史日期回看效果",
 )
 def get_stock_kdj_recommend(
     date: str | None = Query(None, description="回看基准日 YYYY-MM-DD（默认=最新交易日）"),
     limit: int = Query(50, ge=1, le=200),
 ) -> StockKdjRecommendResponse:
-    """行业仓位「个股推荐」：范围=基金持仓（最新报告期，与行业仓位面板同口径），
+    """行业仓位「个股推荐」：范围=全市场个股（不再限定基金持仓），
     多信号评分 ≥70（积极参与），且风险值较上一交易日上升、
     机会值较上一交易日下降（超卖修复 + 右侧资金进场特征）。按评分降序，缓存 30 分钟。
+    每只个股标记 in_holdings（是否属于最新报告期基金持仓）供前端区分展示。
 
     快照机制：每个基准日的推荐列表首次生成后写入 stock_kdj_recommend_daily 冻结
     （INSERT OR IGNORE），之后回看该日直接读快照——"当时推荐了什么"不被重算改写
@@ -2383,6 +2443,15 @@ def get_stock_kdj_recommend(
 
     if len(_STOCK_KDJ_RECOMMEND_CACHE) > 30:
         _STOCK_KDJ_RECOMMEND_CACHE.clear()
+
+    # 基金持仓标记（最新报告期；两条构建路径统一在此后处理，不过滤仅标记）
+    try:
+        held_codes = _fund_held_codes(db)
+        for it in resp.items:
+            it.in_holdings = it.code in held_codes
+    except Exception as _e:  # 标记失败不影响主推荐响应（保持默认 True）
+        import logging as _logging
+        _logging.getLogger(__name__).warning("in_holdings 标记失败: %r", _e)
 
     # 量比实时补算（不进快照；两条构建路径统一在此后处理，历史回看同样准确）
     try:
@@ -2933,6 +3002,51 @@ def get_sw_quadrant_members(
 
 _ETF_FLOW_CACHE: dict = {}  # key: days → (时间戳, EtfFlowBoardResponse)
 _ETF_FLOW_TTL = 600  # 秒
+_ETF_TOP20_CACHE: dict = {}  # trade_date → (时间戳, list[EtfFlowTopItem])
+
+
+def _etf_top20_broad_items(api, trade_date: str, fund_name, fund_cat, fund_sz) -> list[EtfFlowTopItem]:
+    """按 trade_date 成交额排名取前 20 只宽基 ETF（Tushare fund_daily，失败时回退按规模排序）。"""
+    import time as _time
+
+    cached = _ETF_TOP20_CACHE.get(trade_date)
+    if cached and _time.time() - cached[0] < 3600:
+        return cached[1]
+    items: list[EtfFlowTopItem] = []
+    if api is not None:
+        try:
+            df = api.fund_daily(trade_date=trade_date)
+        except Exception:  # noqa: BLE001
+            df = None
+        if df is not None and not df.empty:
+            cand: list[tuple[float, str, str]] = []
+            for r in df.itertuples():
+                code = str(getattr(r, "ts_code", ""))
+                cat = fund_cat.get(code)
+                if cat is None:
+                    continue
+                amt = getattr(r, "amount", None)
+                if amt is None or amt != amt:
+                    continue
+                cand.append((float(amt), code, cat))
+            cand.sort(reverse=True)
+            for amt, code, cat in cand[:20]:
+                items.append(EtfFlowTopItem(
+                    code=code, name=fund_name.get(code), category=cat,
+                    amount=round(amt / 1e5, 2),  # 千元 → 亿元
+                ))
+    if not items:
+        cand2: list[tuple[float, str, str]] = []
+        for code, cat in fund_cat.items():
+            sz = fund_sz.get(code, {}).get(trade_date)
+            if sz is not None:
+                cand2.append((sz, code, cat))
+        cand2.sort(reverse=True)
+        for sz, code, cat in cand2[:20]:
+            items.append(EtfFlowTopItem(code=code, name=fund_name.get(code), category=cat, amount=None))
+    if items:
+        _ETF_TOP20_CACHE[trade_date] = (_time.time(), items)
+    return items
 
 
 # 看板列（固定顺序）
@@ -3033,7 +3147,7 @@ def _etf_flow_classify(name: str | None) -> str | None:
     summary="资金看板：宽基 ETF 按类型聚合的日规模差值热力表（红正绿负）",
 )
 def get_etf_flow_board(
-    days: int = Query(20, ge=5, le=260, description="展示最近 N 个交易日（含差值需多取一天），最大近一年"),
+    days: int = Query(20, ge=5, le=800, description="展示最近 N 个交易日（含差值需多取一天），最大近三年"),
 ) -> EtfFlowBoardResponse:
     """从本地 etf_share_size_daily 读最近 N 交易日，宽基按名称分类聚合规模（万元→亿元），
     当日与前一交易日合计规模差值为单元格值；缺失交易日自动从 Tushare 增量补拉。"""
@@ -3065,11 +3179,15 @@ def get_etf_flow_board(
             "ORDER BY trade_date DESC LIMIT :n"), {"n": days * 3 + 30}).fetchall()]
         session.commit()
     cal_desc = cal  # 新→旧
-    cal_set = set(cal_desc)
+    cal_asc = sorted(cal_desc, reverse=False)
+    if len(cal_asc) < 2:
+        raise HTTPException(status_code=503, detail={"error": "no_data", "message": "交易日历不足"})
+    show_dates = cal_asc[-days:]
+    win_start = cal_asc[-days - 1] if len(cal_asc) > days else cal_asc[0]
 
-    # 懒补缺失交易日（只补日历内且不早于最早展示日的日期；单次最多 8 个，避免大范围补拉拖慢请求）
+    # 懒补缺失交易日（只补最早展示日起的交易日；单次最多 8 个，避免大范围补拉拖慢请求）
     api = TushareFetcher.get_instance()._api
-    need = [d for d in cal_desc if d not in have]
+    need = [d for d in cal_desc if d >= win_start and d not in have]
     if need and api is not None:
         import pandas as _pd0
         for d in need[:8]:
@@ -3100,12 +3218,6 @@ def get_etf_flow_board(
                 session.commit()
 
     # 读最近 N+1 个交易日（差值需前一日）
-    cal_asc = sorted(cal_desc, reverse=False)
-    if len(cal_asc) < 2:
-        raise HTTPException(status_code=503, detail={"error": "no_data", "message": "交易日历不足"})
-    show_dates = cal_asc[-days:]
-    win_start = cal_asc[-days - 1] if len(cal_asc) > days else cal_asc[0]
-
     with db.get_session() as session:
         conn = session.connection()
         rows = conn.execute(text(
@@ -3132,6 +3244,7 @@ def get_etf_flow_board(
 
     size_yi: dict[str, dict[str, float]] = {d: {} for d in cal_asc if d >= win_start}  # date → cat → 亿
     fund_cat: dict[str, str] = {}               # ts_code → 分类
+    fund_name: dict[str, str] = {}              # ts_code → 名称
     fund_sz: dict[str, dict[str, float]] = {}   # ts_code → date → 亿
     for r in rows:
         cat = _etf_flow_classify(r.etf_name)
@@ -3139,13 +3252,17 @@ def get_etf_flow_board(
             continue
         d = str(r.trade_date)
         sz_yi = float(r.total_size) / 1e4
-        fund_cat[str(r.ts_code)] = cat
-        fund_sz.setdefault(str(r.ts_code), {})[d] = sz_yi
+        code = str(r.ts_code)
+        fund_cat[code] = cat
+        if r.etf_name:
+            fund_name[code] = str(r.etf_name)
+        fund_sz.setdefault(code, {})[d] = sz_yi
         size_yi.setdefault(d, {})
         size_yi[d][cat] = size_yi[d].get(cat, 0.0) + sz_yi
 
     # 差值矩阵：当日 - 前一交易日（时间倒序展示，最新在最上）；未完整日整行保留但差值留空
-    date_list = [d for d in show_dates if d in size_yi]
+    # 仅保留有规模数据的交易日，避免未更新日（如当日数据次日才发布）出现全 0 假行
+    date_list = [d for d in show_dates if size_yi.get(d)]
 
     # 列序固定（用户指定顺序），不再按成交额动态排序
     cols_sorted = _ETF_FLOW_COLS
@@ -3187,6 +3304,7 @@ def get_etf_flow_board(
     # 区间成本 = 累计净流入 ÷ 累计份额（VWAP 口径，单位为指数点位）
     idx_codes = sorted({c for c in _ETF_FLOW_INDEX.values()})
     idx_close: dict[str, dict[str, float]] = {c: {} for c in idx_codes}
+    sh_close: dict[str, float] = {}
     with db.get_session() as session:
         conn = session.connection()
         for c in idx_codes:
@@ -3195,12 +3313,24 @@ def get_etf_flow_board(
                 "WHERE ts_code = :c AND trade_date >= :d AND close IS NOT NULL"),
                 {"c": c, "d": win_start}).fetchall():
                 idx_close[c][str(r.trade_date)] = float(r.close)
+        for r in conn.execute(text(
+            "SELECT trade_date, close FROM index_daily "
+            "WHERE ts_code = '000001.SH' AND trade_date >= :d AND close IS NOT NULL"),
+            {"d": win_start}).fetchall():
+            dd = str(r.trade_date)
+            sh_close[f"{dd[:4]}-{dd[4:6]}-{dd[6:]}"] = round(float(r.close), 2)
         session.commit()
     # 缺数据的指数（如中证红利）从 Tushare 懒补并落库
     latest_d = show_dates[-1] if show_dates else win_start
     api_ = api
     for c in idx_codes:
-        if idx_close[c] or api_ is None:
+        if api_ is None:
+            continue
+        closes = idx_close[c]
+        # 窗口内覆盖明显不足（或最新日缺失）时补拉，避免大窗口成本只按局部区间计算
+        cal_win = [d for d in cal_asc if d >= win_start]
+        covered = sum(1 for d in cal_win if d in closes)
+        if closes and covered >= len(cal_win) * 0.9 and latest_d in closes:
             continue
         try:
             df = api_.index_daily(ts_code=c, start_date=win_start, end_date=latest_d)
@@ -3270,13 +3400,46 @@ def get_etf_flow_board(
             days=days_n,
         )
 
+    # 成交额前 20 宽基 ETF 的每日净买入序列（最新交易日成交额排名固定名单）
+    top20 = None
+    if date_list:
+        sel_date = date_list[-1]
+        top_items = _etf_top20_broad_items(api, sel_date, fund_name, fund_cat, fund_sz)
+        if top_items:
+            top_codes = [it.code for it in top_items]
+            cal_pos = {d: i for i, d in enumerate(cal_asc)}
+            top_rows: list[EtfFlowTopRow] = []
+            for d in reversed(date_list):
+                i = cal_pos[d]
+                prev_d_t = cal_asc[i - 1] if i > 0 else None
+                d_fmt = f"{d[:4]}-{d[4:6]}-{d[6:]}"
+                if d in _inc or prev_d_t is None or prev_d_t in _inc:
+                    top_rows.append(EtfFlowTopRow(date=d_fmt, net_buy=None))
+                    continue
+                diff = 0.0
+                matched = 0
+                for code in top_codes:
+                    fd = fund_sz.get(code, {})
+                    a = fd.get(prev_d_t)
+                    b = fd.get(d)
+                    if a is not None and b is not None:
+                        diff += b - a
+                        matched += 1
+                top_rows.append(EtfFlowTopRow(date=d_fmt, net_buy=round(diff, 1) if matched else None))
+            top20 = EtfFlowTop20(
+                selection_date=f"{sel_date[:4]}-{sel_date[4:6]}-{sel_date[6:]}",
+                items=top_items,
+                rows=top_rows,
+            )
+
     resp = EtfFlowBoardResponse(
         cols=cols_sorted + ["汇总"],
         rows=out_rows,
         note="宽基 ETF 按名称聚合，单元格=当日总规模−前一交易日总规模（亿元）；列按最新交易日成交额降序；红=净流入，绿=净流出",
         cost=cost_map or None,
+        sh_close=sh_close or None,
+        top20=top20,
     )
-    _ETF_FLOW_CACHE.clear()
     _ETF_FLOW_CACHE[days] = (_time.time(), resp)
     return resp
 
@@ -3570,7 +3733,7 @@ _ETF_THEME_BOARD_CACHE: dict = {}  # days → (时间戳, EtfFlowBoardResponse)
     summary="资金看板：行业主题 ETF 按分类聚合的日规模差值热力表（红正绿负）",
 )
 def get_etf_theme_board(
-    days: int = Query(20, ge=5, le=260, description="展示最近 N 个交易日"),
+    days: int = Query(20, ge=5, le=800, description="展示最近 N 个交易日（最大近三年）"),
 ) -> EtfFlowBoardResponse:
     import time as _time
 
@@ -3598,7 +3761,7 @@ def get_etf_theme_board(
     win_start = cal_asc[-days - 1] if len(cal_asc) > days else cal_asc[0]
 
     api = TushareFetcher.get_instance()._api
-    need = [d for d in cal_desc if d not in have]
+    need = [d for d in cal_desc if d >= win_start and d not in have]
     if need and api is not None:
         for d in need[:8]:
             try:
@@ -3660,12 +3823,18 @@ def get_etf_theme_board(
             continue
         d = str(r.trade_date)
         sz_yi = float(r.total_size) / 1e4
-        fund_cat[str(r.ts_code)] = cat
-        fund_sz.setdefault(str(r.ts_code), {})[d] = sz_yi
+        code = str(r.ts_code)
+        fund_cat[code] = cat
+        fund_sz.setdefault(code, {})[d] = sz_yi
         size_yi.setdefault(d, {})
         size_yi[d][cat] = size_yi[d].get(cat, 0.0) + sz_yi
+    funds_by_cat: dict[str, list[str]] = {}
+    for code, cat in fund_cat.items():
+        funds_by_cat.setdefault(cat, []).append(code)
+    cal_pos = {d: i for i, d in enumerate(cal_asc)}
 
-    date_list = [d for d in show_dates if d in size_yi]
+    # 仅保留有规模数据的交易日，避免未更新日（如当日数据次日才发布）出现全 0 假行
+    date_list = [d for d in show_dates if size_yi.get(d)]
     if not date_list:
         raise HTTPException(status_code=503, detail={"error": "no_data", "message": "窗口内无数据"})
 
@@ -3676,7 +3845,8 @@ def get_etf_theme_board(
 
     out_rows: list[EtfFlowBoardRow] = []
     for d in reversed(date_list):
-        prev_d = cal_asc[cal_asc.index(d) - 1] if cal_asc.index(d) > 0 else None
+        i = cal_pos[d]
+        prev_d = cal_asc[i - 1] if i > 0 else None
         cur = size_yi.get(d, {})
         prev = size_yi.get(prev_d, {}) if prev_d else {}
         if d in _inc or prev_d is None or prev_d in _inc:
@@ -3687,11 +3857,10 @@ def get_etf_theme_board(
             for c in cols_sorted:
                 # 基金级配对差值：仅统计前后两日都有值的基金，避免缺数日产生假流出
                 diff = 0.0
-                for code, cat in fund_cat.items():
-                    if cat != c:
-                        continue
-                    a = fund_sz.get(code, {}).get(prev_d)
-                    b = fund_sz.get(code, {}).get(d)
+                for code in funds_by_cat.get(c, ()):
+                    fd = fund_sz.get(code, {})
+                    a = fd.get(prev_d)
+                    b = fd.get(d)
                     if a is not None and b is not None:
                         diff += b - a
                 vals.append(round(diff, 1))
@@ -3708,7 +3877,6 @@ def get_etf_theme_board(
         rows=out_rows,
         note="行业主题 ETF 按名称聚合，单元格=当日总规模−前一交易日总规模（亿元）；列按最新交易日成交额降序；红=净流入，绿=净流出",
     )
-    _ETF_THEME_BOARD_CACHE.clear()
     _ETF_THEME_BOARD_CACHE[days] = (_time.time(), resp)
     return resp
 

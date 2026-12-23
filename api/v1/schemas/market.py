@@ -773,6 +773,8 @@ class StockKdjRecommendItem(BaseModel):
     opp_pct: float  # 当日机会值
     risk_chg: float  # 风险值环比（当日 - 上一交易日）
     opp_chg: float  # 机会值环比
+    # 是否属于最新报告期基金持仓（实时标记，不进快照；False=非基金持仓，前端浅红底提示）
+    in_holdings: bool = True
     # 量比：anchor 日成交量 / 此前 5 个交易日均量（实时计算，不进快照；≥1.5 视为放量）
     volume_ratio: Optional[float] = None
     # 回看效果（推荐日 = anchor；今日推荐时均为 None）
@@ -881,11 +883,34 @@ class EtfFlowCostItem(BaseModel):
     days: int = 0  # 参与定价的净流入交易日数
 
 
+class EtfFlowTopItem(BaseModel):
+    """成交额前 20 宽基 ETF 的入选明细。"""
+    code: str
+    name: Optional[str] = None
+    category: str
+    amount: Optional[float] = None  # 入选日成交额（亿元）
+
+
+class EtfFlowTopRow(BaseModel):
+    """成交额前 20 宽基 ETF 的每日净买入合计。"""
+    date: str  # YYYY-MM-DD
+    net_buy: Optional[float] = None  # 当日净买入额（亿元）
+
+
+class EtfFlowTop20(BaseModel):
+    """按最新交易日成交额排名前 20 的宽基 ETF 每日净买入序列。"""
+    selection_date: str  # YYYY-MM-DD
+    items: List[EtfFlowTopItem] = []
+    rows: List[EtfFlowTopRow] = []
+
+
 class EtfFlowBoardResponse(BaseModel):
     cols: List[str]  # 宽基列名
     rows: List[EtfFlowBoardRow]
     note: str
     cost: Optional[Dict[str, EtfFlowCostItem]] = None  # 分类名 → 买入成本（仅宽基）
+    sh_close: Optional[Dict[str, float]] = None  # YYYY-MM-DD → 上证指数收盘（仅宽基）
+    top20: Optional[EtfFlowTop20] = None  # 成交额前 20 宽基 ETF 每日净买入（仅宽基）
 
 
 class EtfFlowRankItem(BaseModel):

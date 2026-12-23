@@ -39,12 +39,14 @@ const fmtYi = (v: number): string => `${v > 0 ? '+' : ''}${v.toFixed(1)} 亿`;
 const fmtYiColored = (v: number): string =>
   `<span style="color:${v > 0 ? '#ef4444' : v < 0 ? '#22c55e' : '#e2e8f0'}">${fmtYi(v)}</span>`;
 
-/** 资金看板顶部：宽基 / 行业主题 ETF 每日净流入按分类堆积柱状图 + 近一年累计白线 */
+/** 资金看板顶部：宽基 / 行业主题 ETF 每日净流入按分类堆积柱状图 + 区间累计白线 */
 const DailyFlowStack: React.FC<{ kind?: 'base' | 'theme' }> = ({ kind = 'base' }) => {
   const isTheme = kind === 'theme';
+  const [range, setRange] = useState<'1y' | '3y'>('1y');
+  const rangeLabel = range === '3y' ? '近3年' : '近一年';
   const title = isTheme
-    ? '行业主题 ETF 每日净买入按行业堆积 · 白线=近一年累计'
-    : '全市场宽基 ETF 每日净买入按指数堆积 · 白线=近一年累计';
+    ? `行业主题 ETF 每日净买入按行业堆积 · 白线=${rangeLabel}累计`
+    : `全市场宽基 ETF 每日净买入按指数堆积 · 白线=${rangeLabel}累计`;
   const [data, setData] = useState<EtfFlowBoardResponse | null>(null);
   const [loading, setLoading] = useState(true);
   const [err, setErr] = useState<string | null>(null);
@@ -54,7 +56,7 @@ const DailyFlowStack: React.FC<{ kind?: 'base' | 'theme' }> = ({ kind = 'base' }
     let cancelled = false;
     setLoading(true);
     setErr(null);
-    (isTheme ? fetchEtfThemeBoard : fetchEtfFlowBoard)(260)
+    (isTheme ? fetchEtfThemeBoard : fetchEtfFlowBoard)(range === '3y' ? 730 : 260)
       .then((resp) => {
         if (!cancelled) setData(resp);
       })
@@ -67,12 +69,12 @@ const DailyFlowStack: React.FC<{ kind?: 'base' | 'theme' }> = ({ kind = 'base' }
     return () => {
       cancelled = true;
     };
-  }, [isTheme]);
+  }, [isTheme, range]);
 
   useEffect(() => {
     if (!chartRef.current || !data) return;
     const cats = data.cols.filter((c) => c !== '汇总');
-    // 升序：近一年全部数据（days=260），白线累计从窗口首日起算
+    // 升序：当前范围全部数据，白线累计从窗口首日起算
     const rowsAsc = [...data.rows].reverse();
     if (rowsAsc.length === 0) return;
     const dates = rowsAsc.map((r) => r.date);
@@ -114,7 +116,7 @@ const DailyFlowStack: React.FC<{ kind?: 'base' | 'theme' }> = ({ kind = 'base' }
           );
           lines.push(
             `<div style="margin-top:4px;font-weight:600">当日合计：${fmtYiColored(totals[idx])}</div>`,
-            `<div style="font-weight:600">近一年累计：${fmtYiColored(cums[idx])}</div>`,
+            `<div style="font-weight:600">${rangeLabel}累计：${fmtYiColored(cums[idx])}</div>`,
           );
           return `<div style="font-weight:600;margin-bottom:4px">${dates[idx]}</div>${lines.join('')}`;
         },
@@ -180,11 +182,28 @@ const DailyFlowStack: React.FC<{ kind?: 'base' | 'theme' }> = ({ kind = 'base' }
       window.removeEventListener('resize', onResize);
       chart.dispose();
     };
-  }, [data]);
+  }, [data, rangeLabel]);
 
   return (
     <div className="rounded-lg border border-white/10 bg-black/20 p-3">
-      <h3 className="text-sm font-semibold text-foreground">{title}</h3>
+      <div className="flex items-center justify-between">
+        <h3 className="text-sm font-semibold text-foreground">{title}</h3>
+        <div className="flex overflow-hidden rounded-md border border-white/10">
+          {([['1y', '近一年'], ['3y', '近3年']] as const).map(([v, label]) => (
+            <button
+              key={v}
+              onClick={() => setRange(v)}
+              className="px-2.5 py-1 text-xs"
+              style={{
+                color: range === v ? '#e2e8f0' : '#94a3b8',
+                background: range === v ? 'rgba(255,255,255,0.12)' : 'transparent',
+              }}
+            >
+              {label}
+            </button>
+          ))}
+        </div>
+      </div>
       {loading && !data ? (
         <div className="flex h-64 items-center justify-center text-secondary-text">
           <Loader2 className="mr-2 h-5 w-5 animate-spin" />

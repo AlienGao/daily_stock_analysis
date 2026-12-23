@@ -19,9 +19,11 @@
 代码口径：仅 stock_daily 的 6 位主格式（code NOT LIKE '%.%'，顺带排除
 上证指数 000001.SH 与 .SZ/.SH 后缀重复个股两类污染）。
 """
+import math
+
 import numpy as np
 import pandas as pd
-from sqlalchemy import text
+from sqlalchemy import bindparam, text
 
 _STOCK_FILTER = "code NOT LIKE '%.%'"
 _PCT_WINDOW = 250  # 分位窗口（交易日）
@@ -41,26 +43,43 @@ _COLS = ["code", "date", "close", "k", "d", "j", "over", "under",
          "bias20", "dist_high60", "dist_low60", "up_streak", "down_streak"]
 
 
+_KDJ_DATE_INDEX_DDL = "CREATE INDEX IF NOT EXISTS ix_stock_kdj_daily_date ON stock_kdj_daily(date)"
+
+
 def ensure_stock_kdj_table(connection) -> None:
     connection.execute(text(_KDJ_TABLE_DDL))
+    connection.execute(text(_KDJ_DATE_INDEX_DDL))
 
 
-def compute_stock_kdj_signals(connection, win_start: str, end_date: str) -> pd.DataFrame:
+def compute_stock_kdj_signals(
+    connection, win_start: str, end_date: str, codes: list[str] | None = None
+) -> pd.DataFrame:
     """计算 [win_start, end_date] 全市场个股逐日信号，返回 _COLS 列的 DataFrame。
 
     win_start 应比目标统计起点前推 ≥130 自然日（KDJ ewm 收敛预热 + 60 日窗口）。
-    仅返回 k 有效的行（≥9 个交易日历史）。
+    codes 非空时只计算指定个股（6 位裸代码）。
+    仅返回 k 有效的行（≥9 个交易日历史）；OHLC 非正价的脏数据行会被跳过。
     """
-    df = pd.read_sql(
-        text(f"""
+    params = {"ws": win_start, "we": end_date}
+    stmt = text(f"""
+        SELECT code, date, close, high, low FROM stock_daily
+        WHERE {_STOCK_FILTER} AND date >= :ws AND date <= :we
+          AND close > 0 AND high > 0 AND low > 0
+        ORDER BY code, date
+    """)
+    if codes:
+        clean_codes = sorted({str(c).strip() for c in codes if str(c).strip()})
+        if not clean_codes:
+            return pd.DataFrame(columns=_COLS)
+        stmt = text(f"""
             SELECT code, date, close, high, low FROM stock_daily
             WHERE {_STOCK_FILTER} AND date >= :ws AND date <= :we
+              AND close > 0 AND high > 0 AND low > 0
+              AND code IN :codes
             ORDER BY code, date
-        """),
-        connection,
-        params={"ws": win_start, "we": end_date},
-        parse_dates=["date"],
-    )
+        """).bindparams(bindparam("codes", expanding=True))
+        params["codes"] = clean_codes
+    df = pd.read_sql(stmt, connection, params=params, parse_dates=["date"])
     if df.empty:
         return pd.DataFrame(columns=_COLS)
 
@@ -72,9 +91,9 @@ def compute_stock_kdj_signals(connection, win_start: str, end_date: str) -> pd.D
     k = rsv.groupby(df["code"], sort=False).transform(lambda x: x.ewm(alpha=1 / 3, adjust=False).mean())
     d = k.groupby(df["code"], sort=False).transform(lambda x: x.ewm(alpha=1 / 3, adjust=False).mean())
 
-    ma20 = g["close"].transform(lambda x: x.rolling(20, min_periods=20).mean())
-    hh60 = g["high"].transform(lambda x: x.rolling(60, min_periods=60).max())
-    ll60 = g["low"].transform(lambda x: x.rolling(60, min_periods=60).min())
+    ma20 = g["close"].transform(lambda x: x.rolling(20, min_periods=20).mean()).replace(0, np.nan)
+    hh60 = g["high"].transform(lambda x: x.rolling(60, min_periods=60).max()).replace(0, np.nan)
+    ll60 = g["low"].transform(lambda x: x.rolling(60, min_periods=60).min()).replace(0, np.nan)
 
     # 连涨/连跌天数（平盘清零；分组块内连续计数）
     prev_close = g["close"].transform(lambda x: x.shift(1))
@@ -107,6 +126,7 @@ def write_stock_kdj_rows(connection, df: pd.DataFrame) -> int:
     if df.empty:
         return 0
     out = df.copy()
+    out = out.replace([np.inf, -np.inf], np.nan)
     out["date"] = out["date"].dt.strftime("%Y-%m-%d") if hasattr(out["date"].iloc[0], "strftime") else out["date"]
     out["over"] = out["over"].astype("int64")
     out["under"] = out["under"].astype("int64")
@@ -124,8 +144,8 @@ def write_stock_kdj_rows(connection, df: pd.DataFrame) -> int:
     for t in data:
         vals = list(t)
         for i, v in enumerate(vals):
-            if isinstance(v, float) and v != v:
-                vals[i] = None  # NaN → NULL
+            if isinstance(v, float) and not math.isfinite(v):
+                vals[i] = None  # NaN / Inf → NULL
             elif isinstance(v, (bool,)):
                 vals[i] = int(v)
             elif hasattr(v, "item"):  # np.int64/np.float64 → python 原生类型
