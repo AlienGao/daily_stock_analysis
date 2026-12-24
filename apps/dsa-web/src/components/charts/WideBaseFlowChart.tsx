@@ -57,6 +57,20 @@ const WideBaseFlowChart: React.FC = () => {
     const topMap = new Map((data.top20?.rows ?? []).map((r) => [r.date, r.net_buy ?? null]));
     const netBuy = rowsAsc.map((r) => topMap.get(r.date) ?? null);
     const shClose = rowsAsc.map((r) => data.sh_close?.[r.date] ?? null);
+    const shPct = rowsAsc.map((r, i) => {
+      const direct = data.sh_pct_chg?.[r.date];
+      if (direct != null) return direct;
+      // 个别日缺 pct_chg 时按前一有值收盘价推算，保持 tooltip 完整
+      let prev: number | null = null;
+      for (let j = i - 1; j >= 0; j--) {
+        if (shClose[j] != null) {
+          prev = shClose[j];
+          break;
+        }
+      }
+      const cur = shClose[i];
+      return cur != null && prev != null && prev !== 0 ? (cur / prev - 1) * 100 : null;
+    });
 
     const chart = echarts.init(chartRef.current);
     chart.setOption({
@@ -80,11 +94,14 @@ const WideBaseFlowChart: React.FC = () => {
           const idx = arr[0]?.dataIndex ?? 0;
           const nb = netBuy[idx];
           const cl = shClose[idx];
+          const pct = shPct[idx];
           const nbColor = nb == null ? '#e2e8f0' : nb > 0 ? '#ef4444' : nb < 0 ? '#22c55e' : '#e2e8f0';
+          const pctColor = pct == null ? '#94a3b8' : pct > 0 ? '#ef4444' : pct < 0 ? '#22c55e' : '#e2e8f0';
+          const pctHtml = pct == null ? '' : ` <span style="color:${pctColor}">(${pct > 0 ? '+' : ''}${pct.toFixed(2)}%)</span>`;
           return [
             `<div style="font-weight:600;margin-bottom:4px">${dates[idx]}</div>`,
             `<div>前20宽基ETF每日净买入：<span style="color:${nbColor}">${fmtYi(nb)}</span></div>`,
-            `<div>上证综指收盘：<span style="color:#e2e8f0">${cl == null ? '--' : cl.toFixed(2)}</span></div>`,
+            `<div>上证综指收盘：<span style="color:#e2e8f0">${cl == null ? '--' : cl.toFixed(2)}</span>${pctHtml}</div>`,
           ].join('');
         },
       },

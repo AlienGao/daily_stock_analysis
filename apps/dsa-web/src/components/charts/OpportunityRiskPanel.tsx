@@ -2,8 +2,8 @@
 // 红线=风险值（超买占比 K>75 且 D>75）、绿线=机会值（超卖占比 K<15 且 D<15）、蓝线=上证（右轴）
 import type React from 'react';
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { Card, Spin } from 'antd';
-import { Loader2, TrendingDown, TrendingUp } from 'lucide-react';
+import { AutoComplete, Button, Card, Drawer, Spin, Table, Tooltip } from 'antd';
+import { Loader2, Star, TrendingDown, TrendingUp, X } from 'lucide-react';
 import * as echarts from 'echarts/core';
 import { LineChart } from 'echarts/charts';
 import {
@@ -15,7 +15,16 @@ import {
   MarkPointComponent,
 } from 'echarts/components';
 import { CanvasRenderer } from 'echarts/renderers';
-import { fetchKdjBreadth, type KdjBoard, type KdjBreadthPoint, type KdjBreadthResponse } from '../../api/publicFund';
+import {
+  fetchKdjBreadth,
+  fetchStockPeriodSeries,
+  fetchTopMovers,
+  searchOverlaySymbols,
+  type KdjBoard,
+  type KdjBreadthPoint,
+  type KdjBreadthResponse,
+  type StockPeriodSeriesResponse,
+} from '../../api/publicFund';
 
 echarts.use([CanvasRenderer, LineChart, GridComponent, DataZoomComponent, TooltipComponent, LegendComponent, MarkAreaComponent, MarkPointComponent]);
 
@@ -24,6 +33,7 @@ const DOWN = '#22c55e';
 const RISK_COLOR = '#ef4444'; // 风险值（超买占比）红
 const OPP_COLOR = '#22c55e'; // 机会值（超卖占比）绿
 const SH_COLOR = '#6366f1'; // 上证蓝
+const STOCK_COLOR = '#f59e0b'; // 叠加个股期间涨跌幅（橙）
 const GOLD = '#eab308';
 
 type RangeKey = '1m' | '3m' | '1y' | '3y';
@@ -72,6 +82,230 @@ const BOARD_META: Record<KdjBoard, { label: string; indexName: string; indexColo
   star: { label: '科创板', indexName: '科创50', indexColor: SH_COLOR },
 };
 
+
+// 收藏标的：本地 localStorage 持久化（机会风险面板专用）
+type FavStock = { code: string; market: 'A' | 'HK'; name: string; addedAt: number };
+const FAV_KEY = 'dsa-oprisk-favorite-stocks';
+// 收藏表格覆盖的板块模式
+const FAV_BOARDS: KdjBoard[] = ['all', 'cyb', 'star'];
+
+// 段裁剪到 [iStart, iEnd] 窗口后，逐段计算段内首末收盘涨跌 %（口径与主图卡片一致）
+const calcSegPcts = (
+  closeByDate: Map<string, number>,
+  bpts: KdjBreadthPoint[],
+  segs: { a: number; b: number }[],
+  iStart: number,
+  iEnd: number,
+): number[] => {
+  const pcts: number[] = [];
+  for (const s of segs) {
+    const a = Math.max(s.a, iStart);
+    const b = Math.min(s.b, iEnd);
+    if (b < a) continue;
+    let first: number | null = null;
+    let last: number | null = null;
+    for (let i = a; i <= b; i++) {
+      const c = closeByDate.get(bpts[i].date);
+      if (c != null && c > 0) {
+        if (first == null) first = c;
+        last = c;
+      }
+    }
+    if (first != null && last != null) pcts.push((last / first - 1) * 100);
+  }
+  return pcts;
+};
+// 各段复利合成：∏(1 + 段涨幅) − 1；无有效段返回 null
+const compoundPcts = (pcts: number[]): number | null =>
+  pcts.length ? (pcts.reduce((acc, p) => acc * (1 + p / 100), 1) - 1) * 100 : null;
+
+// 收藏表格行：一只个股 × 各板块模式下的 { 上升段, 下降段 } 复利收益
+interface FavRow {
+  fav: FavStock;
+  cells: Partial<Record<KdjBoard, { rise: number | null; fall: number | null }>>;
+  // 选定时间范围内个股「亏损时段」：各板块当前分段模式（上升段/下降段）中段收益 < 0 的时段数，跨板块合计
+  lossTotal: number;
+  segTotal: number;
+  lossByBoard: Partial<Record<KdjBoard, { loss: number; total: number }>>;
+  // 区间累计涨幅 %（Top 榜行用；收藏行为空）
+  pct?: number | null;
+}
+
+// 各板块在窗口内的之字分段（上升段 + 下降段），只随窗口变化，不随个股重复计算
+type BoardSegInfo = {
+  bpts: KdjBreadthPoint[]; iStart: number; iEnd: number;
+  rise: { a: number; b: number }[]; fall: { a: number; b: number }[];
+};
+
+// 单只个股在三种板块模式下的分段收益 + 亏损时段（与主图卡片同算法，窗口已裁剪）
+const buildFavRow = (
+  f: FavStock,
+  boardSegs: Map<KdjBoard, BoardSegInfo>,
+  getSeries: (key: string) => StockPeriodSeriesResponse | undefined,
+  segMode: 'rise' | 'fall',
+): FavRow => {
+  const series = getSeries(`${f.market}:${f.code}`);
+  const cells: FavRow['cells'] = {};
+  const lossByBoard: FavRow['lossByBoard'] = {};
+  let lossTotal = 0;
+  let segTotal = 0;
+  if (series?.points?.length) {
+    const closeByDate = new Map(series.points.map((p) => [p.date, p.close]));
+    for (const [b, bs] of boardSegs) {
+      const risePcts = calcSegPcts(closeByDate, bs.bpts, bs.rise, bs.iStart, bs.iEnd);
+      const fallPcts = calcSegPcts(closeByDate, bs.bpts, bs.fall, bs.iStart, bs.iEnd);
+      cells[b] = { rise: compoundPcts(risePcts), fall: compoundPcts(fallPcts) };
+      // 亏损时段：跟随主图当前分段模式（上升段/下降段），与主图卡片 tooltip 口径一致
+      const activePcts = segMode === 'rise' ? risePcts : fallPcts;
+      const loss = activePcts.filter((p) => p < 0).length;
+      lossByBoard[b] = { loss, total: activePcts.length };
+      lossTotal += loss;
+      segTotal += activePcts.length;
+    }
+  }
+  return { fav: f, cells, lossTotal, segTotal, lossByBoard };
+};
+
+// 该个股上升段收益最高的板块模式（无数据返回 null）
+const bestFavBoard = (r: FavRow): KdjBoard | null => {
+  let best: KdjBoard | null = null;
+  for (const b of FAV_BOARDS) {
+    const v = r.cells[b]?.rise;
+    if (v == null) continue;
+    if (best == null || v > (r.cells[best]?.rise ?? -Infinity)) best = b;
+  }
+  return best;
+};
+const loadFavorites = (): FavStock[] => {
+  try {
+    const arr = JSON.parse(localStorage.getItem(FAV_KEY) ?? '[]');
+    return Array.isArray(arr)
+      ? arr.filter((x) => x && typeof x.code === 'string' && (x.market === 'A' || x.market === 'HK'))
+      : [];
+  } catch { return []; }
+};
+
+// ── 收藏/Top 榜共用列定义（板块收益、亏损时段、个股） ──
+type FavTableColumn = {
+  title: React.ReactNode;
+  width?: number;
+  align?: 'left' | 'right' | 'center';
+  sorter?: (a: FavRow, b: FavRow) => number;
+  showSorterTooltip?: boolean;
+  render: (_: unknown, r: FavRow) => React.ReactNode;
+};
+
+const BOARD_COLUMNS: FavTableColumn[] = FAV_BOARDS.map((b) => ({
+  title: BOARD_META[b].label,
+  align: 'right',
+  width: 104,
+  // 按上升段累计收益排序，无数据排最后
+  sorter: (a: FavRow, b2: FavRow) => {
+    const av = a.cells[b]?.rise;
+    const bv = b2.cells[b]?.rise;
+    if (av == null && bv == null) return 0;
+    if (av == null) return -1;
+    if (bv == null) return 1;
+    return av - bv;
+  },
+  showSorterTooltip: false,
+  render: (_, r: FavRow) => {
+    const c = r.cells[b];
+    if (!c) return <span className="text-tertiary-text">--</span>;
+    const fmt = (v: number | null) => (v == null ? '--' : `${v >= 0 ? '+' : ''}${v.toFixed(2)}%`);
+    const isBest = bestFavBoard(r) === b && c.rise != null;
+    return (
+      <div
+        className={`inline-flex flex-col items-end rounded px-1 font-mono leading-4 ${isBest ? 'bg-amber-500/15 ring-1 ring-amber-500/40' : ''}`}
+        title={isBest ? '该个股在此板块模式下的上升段收益最高' : undefined}
+      >
+        <div className="flex items-center gap-1">
+          {isBest && <span className="text-[10px]" style={{ color: GOLD }}>★</span>}
+          <div style={c.rise == null ? undefined : { color: c.rise >= 0 ? UP : DOWN }}>{fmt(c.rise)}</div>
+        </div>
+        <div className="text-[10px]">
+          <span className="text-tertiary-text">↓</span>{' '}
+          <span style={c.fall == null ? undefined : { color: c.fall >= 0 ? UP : DOWN }}>{fmt(c.fall)}</span>
+        </div>
+      </div>
+    );
+  },
+}));
+
+const LOSS_COLUMN: FavTableColumn = {
+  title: '亏损时段',
+  align: 'right',
+  width: 108,
+  // 亏损时段少者靠前；无数据（时段总数为 0）排最后
+  sorter: (a: FavRow, b2: FavRow) => {
+    const ax = a.segTotal === 0 ? 1 : 0;
+    const bx = b2.segTotal === 0 ? 1 : 0;
+    if (ax !== bx) return ax - bx;
+    return a.lossTotal - b2.lossTotal;
+  },
+  showSorterTooltip: false,
+  render: (_, r: FavRow) => {
+    if (r.segTotal === 0) return <span className="text-tertiary-text">--</span>;
+    const detail = FAV_BOARDS
+      .filter((b) => r.lossByBoard[b])
+      .map((b) => `${BOARD_META[b].label} ${r.lossByBoard[b]!.loss}/${r.lossByBoard[b]!.total}`)
+      .join(' · ');
+    const ratio = r.lossTotal / r.segTotal;
+    return (
+      <span className="font-mono" title={`各板块亏损时段：${detail}`}>
+        <span className="text-sm font-bold" style={{ color: ratio >= 0.5 ? DOWN : undefined }}>
+          {r.lossTotal}
+        </span>
+        <span className="text-[10px] text-tertiary-text"> / {r.segTotal} 时段</span>
+      </span>
+    );
+  },
+};
+
+// 个股列：名称+代码两行左对齐，点击切换叠加；isCur 返回该行是否为当前叠加标的
+const stockColumn = (isCur: (r: FavRow) => boolean, onPick: (f: FavStock) => void): FavTableColumn => ({
+  title: '个股',
+  width: 140,
+  render: (_, r) => {
+    const cur = isCur(r);
+    return (
+      <button
+        type="button"
+        className={`w-full rounded px-1 py-0.5 text-left text-[11px] hover:underline ${cur ? 'bg-amber-500/15' : ''}`}
+        onClick={() => onPick(r.fav)}
+        title="点击切换叠加该标的"
+      >
+        <span className="flex items-center justify-between gap-1.5">
+          <span className="truncate text-secondary-text">{r.fav.name}</span>
+          {cur && <span className="shrink-0 rounded bg-amber-500/25 px-1 text-[10px] text-amber-300">当前</span>}
+        </span>
+        <span className="flex items-center gap-1.5">
+          <span className="font-mono text-tertiary-text">{r.fav.code}</span>
+          <span className={`rounded px-1 text-[10px] ${r.fav.market === 'HK' ? 'bg-purple-500/20 text-purple-300' : 'bg-sky-500/20 text-sky-300'}`}>
+            {r.fav.market === 'HK' ? '港股' : 'A股'}
+          </span>
+        </span>
+      </button>
+    );
+  },
+});
+
+// Top 榜收藏按钮列：点击加入收藏（已收藏个股不会出现在 Top 榜中）
+const favAddColumn = (onAdd: (f: FavStock) => void): FavTableColumn => ({
+  title: '',
+  width: 32,
+  render: (_, r) => (
+    <button
+      type="button"
+      onClick={() => onAdd(r.fav)}
+      title="加入收藏"
+      className="text-tertiary-text hover:text-foreground"
+    >
+      <Star className="h-3.5 w-3.5" />
+    </button>
+  ),
+});
+
 const RangeBadge: React.FC<{ label: string; value: React.ReactNode; color?: string }> = ({ label, value, color }) => (
   <div className="min-w-[72px] rounded-md border border-white/10 bg-black/30 px-2.5 py-1 text-center">
     <div className="text-[10px] text-tertiary-text">{label}</div>
@@ -83,7 +317,7 @@ const StatCard: React.FC<{
   label: string; value: React.ReactNode; valueColor?: string; sub?: React.ReactNode; accent?: string;
 }> = ({ label, value, valueColor, sub, accent }) => (
   <div
-    className="min-w-[150px] flex-1 rounded-md border border-white/10 bg-black/20 px-3 py-2"
+    className="flex h-full min-w-[150px] flex-1 flex-col justify-center rounded-md border border-white/10 bg-black/20 px-3 py-2"
     style={accent ? { borderTop: `2px solid ${accent}` } : undefined}
   >
     <div className="text-[10px] text-tertiary-text">{label}</div>
@@ -120,6 +354,22 @@ const OpportunityRiskPanel: React.FC = () => {
   const [zoomIdx, setZoomIdx] = useState<{ a: number; b: number } | null>(null);
   // 各板块数据缓存（后端另有 30 分钟缓存，切换秒回）
   const boardCacheRef = useRef(new Map<KdjBoard, KdjBreadthResponse>());
+  // 叠加标的：支持 A 股 / 港股代码或名称，按当前展示窗口起点归一化显示期间涨跌幅
+  const [stockInput, setStockInput] = useState('');
+  const [stockSeries, setStockSeries] = useState<StockPeriodSeriesResponse | null>(null);
+  const [stockLoading, setStockLoading] = useState(false);
+  const [stockError, setStockError] = useState<string | null>(null);
+  type SymbolOption = {
+    key: string;
+    value: string;
+    label: React.ReactNode;
+    market: 'A' | 'HK';
+    code: string;
+    name: string;
+  };
+  const [symbolOptions, setSymbolOptions] = useState<SymbolOption[]>([]);
+  const symbolSearchSeq = useRef(0);
+  const stockLoadSeq = useRef(0);
 
   const load = async (b: KdjBoard = board) => {
     const cached = boardCacheRef.current.get(b);
@@ -183,6 +433,112 @@ const OpportunityRiskPanel: React.FC = () => {
   const effStart = zoomIdx ? Math.max(0, Math.min(zoomIdx.a, pts.length - 1)) : rangeStartIdx;
   const effEnd = zoomIdx ? Math.min(zoomIdx.b, pts.length - 1) : pts.length - 1;
 
+  const searchSymbols = async (q: string) => {
+    const seq = ++symbolSearchSeq.current;
+    const kw = q.trim();
+    if (!kw) {
+      setSymbolOptions([]);
+      return;
+    }
+    try {
+      const items = await searchOverlaySymbols(kw);
+      if (seq !== symbolSearchSeq.current) return;
+      setSymbolOptions(items.map((x) => ({
+        key: `${x.market}:${x.code}`,
+        value: x.name,
+        label: (
+          <span className="flex items-center justify-between gap-2">
+            <span>
+              <span className={`mr-1 rounded px-1 text-[10px] ${x.market === 'HK' ? 'bg-purple-500/20 text-purple-300' : 'bg-sky-500/20 text-sky-300'}`}>
+                {x.market === 'HK' ? '港股' : 'A股'}
+              </span>
+              {x.name}
+            </span>
+            <span className="font-mono text-[10px] text-tertiary-text">{x.code}</span>
+          </span>
+        ),
+        market: x.market,
+        code: x.code,
+        name: x.name,
+      })));
+    } catch {
+      if (seq === symbolSearchSeq.current) setSymbolOptions([]);
+    }
+  };
+
+  const loadStock = async (raw?: string, market?: 'A' | 'HK') => {
+    const q = (raw ?? stockInput).trim();
+    if (!q) {
+      setStockError('请输入代码或股票名称（支持 A 股 / 港股）');
+      return;
+    }
+    if (!pts.length) return;
+    const seq = ++stockLoadSeq.current;
+    setStockLoading(true);
+    setStockError(null);
+    try {
+      const resp = await fetchStockPeriodSeries(q, pts[0].date, pts[pts.length - 1].date, market);
+      if (seq !== stockLoadSeq.current) return; // 已有更新的请求，丢弃过期响应
+      if (!resp.points.length) {
+        setStockError(`未找到 ${q} 的日线数据`);
+        setStockSeries(null);
+        return;
+      }
+      setStockSeries(resp);
+      setStockInput(resp.name ?? resp.code);
+      setSymbolOptions([]);
+    } catch (e) {
+      setStockError(e instanceof Error ? e.message : '标的日线加载失败');
+      setStockSeries(null);
+    } finally {
+      setStockLoading(false);
+    }
+  };
+
+  // 按当前展示窗口 [effStart, effEnd] 的首个有值日归一化，拖动 dataZoom 时同步重算
+  const stockOverlay = useMemo(() => {
+    if (!stockSeries || !pts.length) return null;
+    const closeByDate = new Map(stockSeries.points.map((p) => [p.date, p.close]));
+    let baseIdx = -1;
+    let base = 0;
+    for (let i = effStart; i <= effEnd; i++) {
+      const c = closeByDate.get(pts[i].date);
+      if (c != null && c > 0) {
+        baseIdx = i;
+        base = c;
+        break;
+      }
+    }
+    if (baseIdx < 0) return null;
+    // 港股休市日（A 股开市）沿用前收盘价，使期间涨跌曲线连续；当日涨跌仍只在真实交易日算
+    let carry = base;
+    const cum: (number | null)[] = pts.map((p, i) => {
+      if (i < baseIdx || i > effEnd) return null;
+      const c = closeByDate.get(p.date);
+      if (c != null && c > 0) carry = c;
+      return (carry / base - 1) * 100;
+    });
+    const day: (number | null)[] = pts.map((p, i) => {
+      const c = closeByDate.get(p.date);
+      if (c == null) return null;
+      for (let j = i - 1; j >= 0; j--) {
+        const prev = closeByDate.get(pts[j].date);
+        if (prev != null && prev > 0) return (c / prev - 1) * 100;
+      }
+      return null;
+    });
+    let lastIdx = effEnd;
+    while (lastIdx >= baseIdx && !closeByDate.has(pts[lastIdx].date)) lastIdx--;
+    return {
+      label: stockSeries.name ? `${stockSeries.code} ${stockSeries.name}` : stockSeries.code,
+      cum,
+      day,
+      periodPct: cum[effEnd],
+      baseDate: pts[baseIdx].date,
+      endDate: pts[lastIdx].date,
+    };
+  }, [stockSeries, pts, effStart, effEnd]);
+
   // 风险波动统计看板：实际窗口内段交易日占比 + 段内指数累计涨幅（复利），跟随段展示模式
   const riseStats = useMemo(() => {
     if (!pts.length) return null;
@@ -192,6 +548,8 @@ const OpportunityRiskPanel: React.FC = () => {
     let days = 0;
     let compound = 1;
     let segCount = 0;
+    // 各有效段明细（供卡片 tooltip 展示）：段起止收盘价直接取窗口端点（与累计复利同口径）
+    const segList: { aDate: string; bDate: string; pct: number }[] = [];
     for (const s of segs) {
       const a = Math.max(s.a, effStart);
       const b = Math.min(s.b, effEnd);
@@ -200,19 +558,240 @@ const OpportunityRiskPanel: React.FC = () => {
       const vb = pts[b].sh_close;
       days += b - a + 1;
       segCount += 1;
-      if (va != null && vb != null && va > 0) compound *= vb / va; // 段内指数涨幅逐段复利
+      if (va != null && vb != null && va > 0) {
+        compound *= vb / va; // 段内指数涨幅逐段复利
+        segList.push({ aDate: pts[a].date, bDate: pts[b].date, pct: (vb / va - 1) * 100 });
+      }
     }
     const total = effEnd - effStart + 1;
-    return { pct: total > 0 ? days / total : 0, cum: (compound - 1) * 100, segCount };
+    return { pct: total > 0 ? days / total : 0, cum: (compound - 1) * 100, segCount, segs: segList };
   }, [pts, effStart, effEnd, segMode]);
+
+  // 叠加个股的上升/下降段累计涨幅：与 riseStats 共用同一组 zigzag 段，
+  // 用段内首末有值的后复权收盘价逐段复利，跟随 segMode 与展示窗口
+  const stockSegStats = useMemo(() => {
+    if (!stockSeries || !pts.length) return null;
+    const closeByDate = new Map(stockSeries.points.map((p) => [p.date, p.close]));
+    const { rise, fall } = findZigzagSegments(smooth3(pts.map((p) => p.over_pct)));
+    const segs = segMode === 'rise' ? rise : fall;
+    let compound = 1;
+    let validSegCount = 0;
+    // 各有效段明细（供卡片 tooltip 展示）：日期区间为指数时间轴窗口，涨幅为段内首末有值收盘复利前分项
+    const segList: { aDate: string; bDate: string; pct: number }[] = [];
+    for (const s of segs) {
+      const a = Math.max(s.a, effStart);
+      const b = Math.min(s.b, effEnd);
+      if (b < a) continue;
+      let first: number | null = null;
+      let last: number | null = null;
+      for (let i = a; i <= b; i++) {
+        const c = closeByDate.get(pts[i].date);
+        if (c != null && c > 0) {
+          if (first == null) first = c;
+          last = c;
+        }
+      }
+      if (first != null && last != null) {
+        compound *= last / first;
+        validSegCount += 1;
+        segList.push({ aDate: pts[a].date, bDate: pts[b].date, pct: (last / first - 1) * 100 });
+      }
+    }
+    return { cum: validSegCount > 0 ? (compound - 1) * 100 : null, segCount: validSegCount, segs: segList };
+  }, [stockSeries, pts, effStart, effEnd, segMode]);
+
+  // 段收益分项 tooltip 内容：指数与个股段涨幅卡片共用
+  const renderSegTooltip = (list: { aDate: string; bDate: string; pct: number }[] | undefined | null) =>
+    list?.length ? (
+      <div className="text-[11px] leading-5">
+        <div className="mb-1 font-medium text-white/85">各{segMode === 'fall' ? '下降' : '上升'}段收益（复利前分项）</div>
+        {list.map((s, i) => (
+          <div key={`${s.aDate}-${s.bDate}-${i}`} className="flex items-center justify-between gap-5">
+            <span className="font-mono text-white/55">{s.aDate} ~ {s.bDate}</span>
+            <span className="font-mono" style={{ color: s.pct >= 0 ? UP : DOWN }}>
+              {s.pct >= 0 ? '+' : ''}{s.pct.toFixed(2)}%
+            </span>
+          </div>
+        ))}
+      </div>
+    ) : '当前窗口内无有效分段';
+
+  // 收藏抽屉：由屏幕右侧固定悬浮图标打开
+  const [favDrawerOpen, setFavDrawerOpen] = useState(false);
+
+  // 收藏标的：当前叠加标的是否已收藏 + 增删（localStorage 持久化）
+  const [favorites, setFavorites] = useState<FavStock[]>(loadFavorites);
+  const curFavKey = stockSeries ? `${stockSeries.market ?? 'A'}:${stockSeries.code}` : null;
+  const isFav = curFavKey != null && favorites.some((f) => `${f.market}:${f.code}` === curFavKey);
+
+  const persistFavorites = (next: FavStock[]) => {
+    setFavorites(next);
+    try { localStorage.setItem(FAV_KEY, JSON.stringify(next)); } catch { /* 存储失败时仅保留内存态 */ }
+  };
+  const toggleFavorite = () => {
+    if (!stockSeries) return;
+    if (isFav) {
+      persistFavorites(favorites.filter((f) => `${f.market}:${f.code}` !== curFavKey));
+      return;
+    }
+    persistFavorites([
+      ...favorites,
+      { code: stockSeries.code, market: stockSeries.market ?? 'A', name: stockSeries.name ?? stockSeries.code, addedAt: Date.now() },
+    ]);
+  };
+  const removeFavorite = (f: FavStock) => {
+    persistFavorites(favorites.filter((x) => `${x.market}:${x.code}` !== `${f.market}:${f.code}`));
+  };
+
+  // 收藏表格：个股序列缓存（全区间）+ 加载触发 + 计算结果
+  const favSeriesCacheRef = useRef(new Map<string, StockPeriodSeriesResponse>());
+  const [favTableTick, setFavTableTick] = useState(0);
+  const [favTableLoading, setFavTableLoading] = useState(false);
+
+  // 打开抽屉或有新收藏时：补齐三板块 breadth（复用主面板缓存）+ 缺失的个股序列（全区间，展示时按窗口裁剪）。
+  // 板块与序列并行拉取，每块数据到达即刷新（板块 breadth 冷缓存重算需数分钟，不能互相阻塞）
+  useEffect(() => {
+    if (!favDrawerOpen || !favorites.length) return;
+    if (!pts.length) return;
+    let cancelled = false;
+    setFavTableLoading(true);
+    const fullStart = pts[0]?.date;
+    const fullEnd = pts[pts.length - 1]?.date;
+    const jobs: Promise<void>[] = [];
+    for (const b of FAV_BOARDS) {
+      if (boardCacheRef.current.has(b)) continue;
+      jobs.push(
+        fetchKdjBreadth(b)
+          .then((d) => { if (!cancelled) { boardCacheRef.current.set(b, d); setFavTableTick((t) => t + 1); } })
+          .catch(() => { /* 静默：缺板块显示 -- */ }),
+      );
+    }
+    if (fullStart && fullEnd) {
+      for (const f of favorites) {
+        const key = `${f.market}:${f.code}`;
+        if (favSeriesCacheRef.current.has(key)) continue;
+        jobs.push(
+          fetchStockPeriodSeries(f.code, fullStart, fullEnd, f.market)
+            .then((d) => { if (!cancelled) favSeriesCacheRef.current.set(key, d); })
+            .catch(() => { /* 静默 */ }),
+        );
+      }
+    }
+    void Promise.all(jobs).then(() => {
+      if (!cancelled) {
+        setFavTableLoading(false);
+        setFavTableTick((t) => t + 1);
+      }
+    });
+    return () => { cancelled = true; };
+  }, [favDrawerOpen, favorites, pts]);
+
+  // 各板块在窗口内的之字分段：只随窗口变化，收藏表与 Top 榜共用
+  const boardSegsMemo = useMemo<Map<KdjBoard, BoardSegInfo>>(() => {
+    const out = new Map<KdjBoard, BoardSegInfo>();
+    const winStart = pts[effStart]?.date;
+    const winEnd = pts[effEnd]?.date;
+    if (!winStart || !winEnd) return out;
+    for (const b of FAV_BOARDS) {
+      const bd = boardCacheRef.current.get(b);
+      if (!bd?.points?.length) continue;
+      const bpts = bd.points;
+      const iStart = bpts.findIndex((p) => p.date >= winStart);
+      const iEnd = bpts.reduce((acc, p, i) => (p.date <= winEnd ? i : acc), -1);
+      if (iStart < 0 || iEnd < iStart) continue;
+      const { rise, fall } = findZigzagSegments(smooth3(bpts.map((p) => p.over_pct)));
+      out.set(b, { bpts, iStart, iEnd, rise, fall });
+    }
+    return out;
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [pts, effStart, effEnd, favTableTick]);
+
+  // 每只收藏股在三种板块模式下的期间分段收益：窗口与主图当前展示区间同步（含底部滚动条拖动），与主图卡片同算法
+  const favRows = useMemo<FavRow[]>(() => {
+    const rows = favorites.map((f) => buildFavRow(f, boardSegsMemo, (k) => favSeriesCacheRef.current.get(k), segMode));
+    // 默认排序：亏损时段少者优先（无数据排最后）；亏损时段相同再按三板块上升段收益均值降序。
+    // 点击列头仍可按单列排序
+    const avgRise = (r: FavRow) => {
+      const vals = FAV_BOARDS.map((b) => r.cells[b]?.rise).filter((v): v is number => v != null);
+      return vals.length ? vals.reduce((a, b) => a + b, 0) / vals.length : -Infinity;
+    };
+    const noData = (r: FavRow) => r.segTotal === 0;
+    return rows.sort((x, y) => {
+      const nx = noData(x) ? 1 : 0;
+      const ny = noData(y) ? 1 : 0;
+      if (nx !== ny) return nx - ny;
+      if (x.lossTotal !== y.lossTotal) return x.lossTotal - y.lossTotal;
+      return avgRise(y) - avgRise(x);
+    });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [favorites, favTableTick, boardSegsMemo, segMode]);
+
+  // ── 区间涨幅 Top 榜（A 股 · 排除已收藏）：展示在收藏列表下方 ──
+  const [topStocks, setTopStocks] = useState<FavStock[]>([]);
+  const [topPctMap, setTopPctMap] = useState<Record<string, number>>({});
+  const [topLoading, setTopLoading] = useState(false);
+
+  // 打开抽屉且展示窗口变化（防抖 800ms）时拉取区间 A 股涨幅 Top 榜，并补拉缺失的个股序列
+  useEffect(() => {
+    if (!favDrawerOpen || !pts.length) return;
+    const winStart = pts[effStart]?.date;
+    const winEnd = pts[effEnd]?.date;
+    if (!winStart || !winEnd) return;
+    const fullStart = pts[0]?.date;
+    const fullEnd = pts[pts.length - 1]?.date;
+    if (!fullStart || !fullEnd) return;
+    const timer = setTimeout(() => {
+      setTopLoading(true);
+      fetchTopMovers(winStart, winEnd, 30)
+        .then((items) => {
+          const map: Record<string, number> = {};
+          const stocks: FavStock[] = [];
+          for (const it of items) {
+            map[it.code] = it.pct;
+            stocks.push({ code: it.code, market: 'A', name: it.name ?? it.code, addedAt: 0 });
+          }
+          setTopPctMap(map);
+          setTopStocks(stocks);
+          void (async () => {
+            await Promise.all(stocks.map(async (s) => {
+              const key = `${s.market}:${s.code}`;
+              if (favSeriesCacheRef.current.has(key)) return;
+              try { favSeriesCacheRef.current.set(key, await fetchStockPeriodSeries(s.code, fullStart, fullEnd, 'A')); } catch { /* 静默 */ }
+            }));
+            setFavTableTick((t) => t + 1);
+          })();
+        })
+        .catch(() => { /* 静默 */ })
+        .finally(() => setTopLoading(false));
+    }, 800);
+    return () => clearTimeout(timer);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [favDrawerOpen, pts, effStart, effEnd]);
+
+  // Top 榜行：与收藏行同一套分段收益算法，按区间累计涨幅降序，已收藏的排除
+  const topRows = useMemo<FavRow[]>(() => {
+    const favKeys = new Set(favorites.map((f) => `${f.market}:${f.code}`));
+    const rows = topStocks
+      .filter((s) => !favKeys.has(`${s.market}:${s.code}`))
+      .slice(0, 10)
+      .map((s) => {
+        const r = buildFavRow(s, boardSegsMemo, (k) => favSeriesCacheRef.current.get(k), segMode);
+        r.pct = topPctMap[s.code] ?? null;
+        return r;
+      });
+    return rows.sort((x, y) => (y.pct ?? -Infinity) - (x.pct ?? -Infinity));
+  }, [topStocks, topPctMap, favorites, boardSegsMemo, segMode, favTableTick]);
+
   const option = useMemo(() => {
     if (!data || !pts.length) return null;
+    // 图例开关联动右侧坐标轴：取消指数/个股曲线时对应 Y 轴同步隐藏，grid 右边距随之收窄
+    const indexVisible = legendSelected[meta.indexName] !== false;
+    const stockSeriesName = stockOverlay ? `${stockOverlay.label} 期间涨跌` : '';
+    const stockVisible = !!stockOverlay && legendSelected[stockSeriesName] !== false;
     const dates = pts.map((p) => p.date);
     const overSm = smooth3(pts.map((p) => p.over_pct));
     const underSm = smooth3(pts.map((p) => p.under_pct));
     const shSm = smooth3(pts.map((p) => p.sh_close));
-    const startIdx = rangeStartIdx;
-
     // 综合评分（口径同 tooltip/顶部：50 + (超卖分位 − 超买分位)/2）>80 的交易日，
     // 在风险值曲线上用金钉标注；相邻连续的评分日只标评分最高的一日
     const scoreMarks: { coord: [string, number]; value: number }[] = [];
@@ -266,7 +845,7 @@ const OpportunityRiskPanel: React.FC = () => {
     });
 
     return {
-      grid: { left: 56, right: 64, top: 30, bottom: 56 },
+      grid: { left: 56, right: indexVisible && stockVisible ? 136 : indexVisible ? 64 : stockVisible ? 76 : 44, top: 30, bottom: 56 },
       legend: { top: 0, textStyle: { fontSize: 12 }, itemWidth: 14, selected: legendSelected },
       tooltip: {
         trigger: 'axis',
@@ -307,10 +886,23 @@ const OpportunityRiskPanel: React.FC = () => {
               segHtml = `<div style="display:flex;justify-content:space-between;gap:18px;font-family:monospace;font-size:11px;line-height:1.8;border-top:1px solid rgba(255,255,255,0.12);margin-top:2px;padding-top:3px"><span>${sub(`本${isRise ? '上升' : '下降'}段${meta.indexName}`)}</span><span style="color:${chgPct >= 0 ? UP : DOWN};font-weight:600">${chgPct >= 0 ? '+' : ''}${chgPct.toFixed(2)}%${sub(range)}</span></div>`;
             }
           }
+          const hoverIdx0 = pts.findIndex((x) => x.date === p.date);
+          const stockCum = stockOverlay && hoverIdx0 >= 0 ? stockOverlay.cum[hoverIdx0] : null;
+          const stockDay = stockOverlay && hoverIdx0 >= 0 ? stockOverlay.day[hoverIdx0] : null;
+          const stockHtml = stockOverlay && stockCum != null
+            ? line(
+              `${stockOverlay.label} 期间涨跌`,
+              STOCK_COLOR,
+              stockCum,
+              '%',
+              stockDay == null ? '' : ` <span style="color:${stockDay >= 0 ? UP : DOWN}">（当日${stockDay >= 0 ? '+' : ''}${stockDay.toFixed(2)}%）</span>`,
+            )
+            : '';
           return `<div style="font-weight:600;margin-bottom:2px">${p.date}${scoreHtml}</div>`
             + line('风险值（超买占比）', RISK_COLOR, p.over_pct, '%', pctile(p.over_pctile_1y))
             + line('机会值（超卖占比）', OPP_COLOR, p.under_pct, '%', pctile(p.under_pctile_1y))
             + line(`${meta.indexName}收盘`, '#93c5fd', p.sh_close, '', shChgHtml)
+            + stockHtml
             + segHtml;
         },
       },
@@ -323,12 +915,24 @@ const OpportunityRiskPanel: React.FC = () => {
         },
         {
           type: 'value', scale: true, name: meta.indexName, splitLine: { show: false },
+          show: indexVisible,
+          position: 'right', offset: indexVisible && stockVisible ? 66 : 0,
           axisLabel: { formatter: (v: number) => v.toFixed(0) },
+          // 叠加个股时指数轴外移，轴名与个股轴名同行对齐（offset 拉开水平距离）
+          nameGap: 15,
+        },
+        {
+          type: 'value', scale: true, name: '个股涨跌 %', show: stockVisible,
+          position: 'right', offset: 0, splitLine: { show: false },
+          axisLabel: { formatter: (v: number) => `${v.toFixed(0)}%`, color: STOCK_COLOR },
+          nameTextStyle: { color: STOCK_COLOR },
         },
       ],
+      // dataZoom 用当前生效窗口（手动拖动后 = zoomIdx，否则 = 预设 range）。
+      // 不能写死 rangeStartIdx：setOption notMerge 重建会把用户刚拖动的滚动条弹回原位
       dataZoom: [
-        { type: 'inside', startValue: startIdx, endValue: pts.length - 1 },
-        { type: 'slider', startValue: startIdx, endValue: pts.length - 1, bottom: 8 },
+        { type: 'inside', startValue: effStart, endValue: effEnd },
+        { type: 'slider', startValue: effStart, endValue: effEnd, bottom: 8 },
       ],
       series: [
         {
@@ -368,14 +972,24 @@ const OpportunityRiskPanel: React.FC = () => {
           smooth: 0.35, smoothMonotone: 'x',
           lineStyle: { width: 1.1, color: SH_COLOR, opacity: 0.55 }, itemStyle: { color: SH_COLOR, opacity: 0.55 }, yAxisIndex: 1,
         },
+        // 叠加个股：按当前展示窗口起点归一化的期间涨跌幅（右二轴）
+        ...(stockOverlay ? [{
+          name: `${stockOverlay.label} 期间涨跌`, type: 'line', data: stockOverlay.cum, showSymbol: false,
+          connectNulls: true, smooth: 0.3, smoothMonotone: 'x',
+          lineStyle: { width: 2, color: STOCK_COLOR }, itemStyle: { color: STOCK_COLOR }, yAxisIndex: 2, z: 8,
+        }] : []),
       ],
     };
-  }, [data, range, legendSelected, board, segMode]);
+  }, [data, range, legendSelected, board, segMode, effStart, effEnd, stockOverlay]);
 
   useEffect(() => {
     if (!containerRef.current) return;
     const chart = echarts.getInstanceByDom(containerRef.current) || echarts.init(containerRef.current);
     chartRef.current = chart;
+    // dev 环境暴露实例，便于自动化测试触发图例开关（生产不受影响）
+    if (import.meta.env.DEV) {
+      (window as unknown as { __opriskChart?: typeof chart }).__opriskChart = chart;
+    }
     // 跟踪图例开关状态（tooltip 跟随图例显隐）
     chart.on('legendselectchanged', (p) => setLegendSelected(p.selected as Record<string, boolean>));
     // 跟踪手动拖动 dataZoom 后的显示窗口（统计卡同步）
@@ -455,8 +1069,8 @@ const OpportunityRiskPanel: React.FC = () => {
             <RangeBadge label="操作评级" value={data.rating} color={GOLD} />
             <RangeBadge label="综合评价" value={<span>{data.score} <span className="text-[10px] text-tertiary-text">/ 100</span></span>} />
           </div>
-          {/* 6 统计卡 */}
-          <div className="grid grid-cols-2 gap-2 md:grid-cols-3 xl:grid-cols-6">
+          {/* 统计卡（叠加个股时增加一张期间涨跌幅卡） */}
+          <div className={`grid grid-cols-2 gap-2 ${stockOverlay ? 'md:grid-cols-4 xl:grid-cols-7' : 'md:grid-cols-3 xl:grid-cols-6'}`}>
             <StatCard
               label={`${meta.label}个股`}
               value={data.stock_n.toLocaleString('zh-CN')}
@@ -494,16 +1108,41 @@ const OpportunityRiskPanel: React.FC = () => {
               valueColor={RISK_COLOR}
               sub={`${pts[effStart]?.date ?? '--'} ~ ${pts[effEnd]?.date ?? '--'} · ${riseStats?.segCount ?? 0} 个${segMode === 'fall' ? '下降' : '上升'}段交易日`}
             />
-            <StatCard
-              label={segMode === 'fall' ? '下降段指数累计涨幅' : '上升段指数累计涨幅'}
-              value={riseStats ? `${riseStats.cum >= 0 ? '+' : ''}${riseStats.cum.toFixed(2)}%` : '--'}
-              valueColor={riseStats && riseStats.cum >= 0 ? UP : DOWN}
-              sub={`${pts[effStart]?.date ?? '--'} ~ ${pts[effEnd]?.date ?? '--'} · 各${segMode === 'fall' ? '下降' : '上升'}段指数收益（复利）`}
-            />
+            <Tooltip
+              placement="bottom"
+              title={renderSegTooltip(riseStats?.segs)}
+              overlayInnerStyle={{ maxHeight: 280, overflowY: 'auto' }}
+            >
+              <div className="flex min-w-[150px] flex-1 cursor-default">
+                <StatCard
+                  label={segMode === 'fall' ? '下降段指数累计涨幅' : '上升段指数累计涨幅'}
+                  value={riseStats ? `${riseStats.cum >= 0 ? '+' : ''}${riseStats.cum.toFixed(2)}%` : '--'}
+                  valueColor={riseStats && riseStats.cum >= 0 ? UP : DOWN}
+                  sub={`${pts[effStart]?.date ?? '--'} ~ ${pts[effEnd]?.date ?? '--'} · 各${segMode === 'fall' ? '下降' : '上升'}段指数收益（复利）`}
+                />
+              </div>
+            </Tooltip>
+            {stockOverlay && (
+              <Tooltip
+                placement="bottom"
+                title={renderSegTooltip(stockSegStats?.segs)}
+                overlayInnerStyle={{ maxHeight: 280, overflowY: 'auto' }}
+              >
+                <div className="flex min-w-[150px] flex-1 cursor-default">
+                  <StatCard
+                    label={`${stockOverlay.label} ${segMode === 'fall' ? '下降段' : '上升段'}累计涨幅`}
+                    value={stockSegStats?.cum == null ? '--' : `${stockSegStats.cum >= 0 ? '+' : ''}${stockSegStats.cum.toFixed(2)}%`}
+                    valueColor={stockSegStats?.cum == null ? undefined : stockSegStats.cum >= 0 ? UP : DOWN}
+                    accent={STOCK_COLOR}
+                    sub={`${pts[effStart]?.date ?? '--'} ~ ${pts[effEnd]?.date ?? '--'} · ${stockSegStats?.segCount ?? 0} 个${segMode === 'fall' ? '下降' : '上升'}段${stockSeries?.market === 'HK' ? '港股' : '个股'}收益（复利）`}
+                  />
+                </div>
+              </Tooltip>
+            )}
           </div>
-          {/* 板块切换 + 区间切换 */}
-          <div className="mt-2 flex items-center justify-between">
-            <div className="flex items-center gap-3">
+          {/* 板块切换 + 叠加个股 + 区间切换 */}
+          <div className="mt-2 flex flex-wrap items-center justify-between gap-2">
+            <div className="flex flex-wrap items-center gap-3">
               <div className="text-sm font-medium text-foreground">机会风险 vs {meta.indexName}</div>
               <div className="flex items-center gap-1 rounded-md border border-white/10 bg-black/20 p-0.5 text-xs">
                 {(Object.keys(BOARD_META) as KdjBoard[]).map((k) => (
@@ -518,6 +1157,97 @@ const OpportunityRiskPanel: React.FC = () => {
                   </button>
                 ))}
               </div>
+              <div className="flex items-center gap-1 rounded-md border border-white/10 bg-black/20 p-0.5 text-xs">
+                <span className="px-1 text-tertiary-text">叠加标的</span>
+                <span
+                  onKeyDown={(e) => {
+                    if (e.key !== 'Enter') return;
+                    e.preventDefault();
+                    e.stopPropagation();
+                    // 下拉打开时优先选当前高亮（默认首个）选项，直接用精确代码加载，避免歧义报错
+                    const dropdown = document.querySelector('.ant-select-dropdown:not(.ant-select-dropdown-hidden)');
+                    const items = dropdown ? Array.from(dropdown.querySelectorAll<HTMLElement>('.ant-select-item-option')) : [];
+                    if (symbolOptions.length > 0 && items.length > 0) {
+                      const activeIdx = items.findIndex((el) => el.classList.contains('ant-select-item-option-active'));
+                      const idx = activeIdx >= 0 ? activeIdx : 0;
+                      const o = symbolOptions[Math.min(idx, symbolOptions.length - 1)];
+                      setStockInput(o.name);
+                      setSymbolOptions([]);
+                      void loadStock(o.code, o.market);
+                      return;
+                    }
+                    void loadStock();
+                  }}
+                >
+                  <AutoComplete
+                    value={stockInput}
+                    options={symbolOptions}
+                    filterOption={false}
+                    onSearch={(v) => { setStockInput(v); void searchSymbols(v); }}
+                    onChange={(v) => setStockInput(v)}
+                    onSelect={(_v, option) => {
+                      const o = option as unknown as SymbolOption;
+                      setStockInput(o.name);
+                      setSymbolOptions([]);
+                      void loadStock(o.code, o.market);
+                    }}
+                    onKeyDown={(e) => {
+                      // 空格键选中当前高亮（默认首个）下拉选项，行为对齐输入法习惯
+                      // 注意：rc-select 虚拟列表下选项不在 aria-controls 的 listbox 内，需查打开的下拉容器
+                      if (e.key !== ' ' || e.nativeEvent.isComposing || symbolOptions.length === 0) return;
+                      const dropdown = document.querySelector('.ant-select-dropdown:not(.ant-select-dropdown-hidden)');
+                      const items = dropdown ? Array.from(dropdown.querySelectorAll<HTMLElement>('.ant-select-item-option')) : [];
+                      if (!items.length) return;
+                      e.preventDefault();
+                      e.stopPropagation();
+                      const activeIdx = items.findIndex((el) => el.classList.contains('ant-select-item-option-active'));
+                      const idx = activeIdx >= 0 ? activeIdx : 0;
+                      const o = symbolOptions[Math.min(idx, symbolOptions.length - 1)];
+                      setStockInput(o.name);
+                      setSymbolOptions([]);
+                      void loadStock(o.code, o.market);
+                    }}
+                    placeholder="代码/名称/拼音"
+                    size="small"
+                    popupMatchSelectWidth={270}
+                    style={{ width: 132 }}
+                  />
+                </span>
+                <Button
+                  type="text"
+                  size="small"
+                  loading={stockLoading}
+                  onClick={() => void loadStock()}
+                  style={{ color: STOCK_COLOR, fontSize: 12 }}
+                >
+                  叠加
+                </Button>
+                {stockSeries && (
+                  <Button
+                    type="text"
+                    size="small"
+                    onClick={toggleFavorite}
+                    title={isFav ? '取消收藏（本地保存）' : '收藏该标的（本地保存）'}
+                    icon={
+                      <Star
+                        className="h-3.5 w-3.5"
+                        style={isFav ? { color: GOLD, fill: GOLD } : { color: '#94a3b8' }}
+                      />
+                    }
+                  />
+                )}
+                {stockSeries && (
+                  <Button
+                    type="text"
+                    size="small"
+                    onClick={() => { setStockSeries(null); setStockInput(''); setSymbolOptions([]); setStockError(null); }}
+                    icon={<X className="h-3 w-3" />}
+                    title="清除标的叠加"
+                    style={{ color: '#94a3b8' }}
+                  />
+                )}
+              </div>
+              {stockError && <span className="text-[11px]" style={{ color: UP }}>{stockError}</span>}
             </div>
             <div className="flex items-center gap-2">
               {/* 段展示模式：控制背景框 + 统计卡口径 */}
@@ -567,7 +1297,7 @@ const OpportunityRiskPanel: React.FC = () => {
       {data && (
         <>
           <div className="mt-1 text-[10px] text-tertiary-text">
-            {data.note} · 默认展示 1 年，可切换区间 · {meta.indexName}为右轴 · 曲线经 3 日移动平均平滑显示（悬浮数值为当日真实值） · 金钉=当日综合评分 &gt;80 的交易日（钉在风险曲线上，相邻连续只标评分最高的一日） · 背景框=风险值波动段（升幅/跌幅 ≥2 个百分点，之字转折确认；按「风险」开关切换上升/下降；段内指数上涨红色、下跌绿色，框顶标注=段内{meta.indexName}涨跌幅）
+            {data.note} · 默认展示 1 年，可切换区间 · {meta.indexName}为右轴 · 曲线经 3 日移动平均平滑显示（悬浮数值为当日真实值） · 金钉=当日综合评分 &gt;80 的交易日（钉在风险曲线上，相邻连续只标评分最高的一日） · 背景框=风险值波动段（升幅/跌幅 ≥2 个百分点，之字转折确认；按「风险」开关切换上升/下降；段内指数上涨红色、下跌绿色，框顶标注=段内{meta.indexName}涨跌幅）{stockOverlay ? ` · 叠加${stockSeries?.market === 'HK' ? '港股' : '个股'}橙线=以当前展示窗口首个有值日归一化的期间涨跌幅（${stockSeries?.market === 'HK' ? '港股不复权收盘价，休市日沿用前收盘' : 'A 股后复权收盘价'}，右二轴，拖动区间自动重算）` : ''}
           </div>
           {/* 智能策略解读 */}
           <div className="mt-3 rounded-lg border border-white/10 bg-black/20 p-3">
@@ -605,6 +1335,94 @@ const OpportunityRiskPanel: React.FC = () => {
           </div>
         </>
       )}
+      {/* 收藏抽屉：由右侧固定悬浮图标打开 */}
+      <Drawer
+        title={`收藏标的（${favorites.length}）`}
+        placement="right"
+        width={720}
+        open={favDrawerOpen}
+        onClose={() => setFavDrawerOpen(false)}
+        destroyOnHidden
+      >
+        <div className="flex flex-col gap-2">
+          <div className="text-[11px] leading-4 text-tertiary-text">
+            收益口径：各板块风险曲线 3 日平滑 → 之字转折分段（≥2pct）→ 段内首末收盘复利。
+            主值 <span style={{ color: UP }}>↑ 上升段</span>，副值 <span style={{ color: DOWN }}>↓ 下降段</span>；
+            期间范围与主图展示区间同步：{pts[effStart]?.date ?? '--'} ~ {pts[effEnd]?.date ?? '--'}，拖动底部滚动条或切换时间范围自动重算。
+            <span style={{ color: GOLD }}>★</span> 标记该个股上升段收益最高的板块模式。
+            亏损时段 = 各板块当前分段模式（{segMode === 'fall' ? '下降' : '上升'}段）中个股段收益为负的时段数，与主图卡片口径一致；默认亏损时段少者优先，同数按三板块上升段收益均值降序。
+            下方 Top 10 按全市场上升段累计涨幅（段内首末后复权收盘复利，段覆盖 ≥80%）排名，与「全市场」列同口径。
+          </div>
+          <Table<FavRow>
+            size="small"
+            pagination={false}
+            dataSource={favRows}
+            rowKey={(r) => `${r.fav.market}:${r.fav.code}`}
+            loading={favTableLoading}
+            // 表头不换行（white-space 可继承到各 th）
+            onHeaderRow={() => ({ style: { whiteSpace: 'nowrap' } as React.CSSProperties })}
+            locale={{ emptyText: '暂无收藏 · 叠加标的后点击搜索框旁的 ☆ 收藏' }}
+            columns={[
+              stockColumn(
+                (r) => `${r.fav.market}:${r.fav.code}` === curFavKey,
+                (f) => { setFavDrawerOpen(false); void loadStock(f.code, f.market); },
+              ),
+              ...BOARD_COLUMNS,
+              LOSS_COLUMN,
+              {
+                title: '',
+                width: 32,
+                render: (_, r) => (
+                  <button
+                    type="button"
+                    onClick={() => removeFavorite(r.fav)}
+                    title="移除收藏"
+                    className="text-tertiary-text hover:text-foreground"
+                  >
+                    <X className="h-3 w-3" />
+                  </button>
+                ),
+              },
+            ]}
+          />
+          {/* 区间涨幅 Top 榜（A 股 · 排除已收藏），列结构与收藏列表一致 */}
+          <div className="mt-3 flex items-center gap-2 text-[11px] font-medium text-secondary-text">
+            上升段累计涨幅 Top 10（A 股 · 不含已收藏）
+            {topLoading && <Loader2 className="h-3 w-3 animate-spin text-tertiary-text" />}
+          </div>
+          <Table<FavRow>
+            size="small"
+            pagination={false}
+            dataSource={topRows}
+            loading={topLoading}
+            rowKey={(r) => `${r.fav.market}:${r.fav.code}`}
+            onHeaderRow={() => ({ style: { whiteSpace: 'nowrap' } as React.CSSProperties })}
+            locale={{ emptyText: topLoading ? '计算上升段累计涨幅中…' : '暂无数据' }}
+            columns={[
+              stockColumn(
+                (r) => `${r.fav.market}:${r.fav.code}` === curFavKey,
+                (f) => { setFavDrawerOpen(false); void loadStock(f.code, f.market); },
+              ),
+              ...BOARD_COLUMNS,
+              LOSS_COLUMN,
+              favAddColumn((f) => persistFavorites([...favorites, { ...f, addedAt: Date.now() }])),
+            ]}
+          />
+        </div>
+      </Drawer>
+      {/* 右侧固定悬浮入口：任意时刻可打开收藏抽屉，徽标显示收藏数量 */}
+      <button
+        type="button"
+        onClick={() => setFavDrawerOpen(true)}
+        title="收藏标的"
+        className="fixed right-0 top-1/2 z-40 flex -translate-y-1/2 flex-col items-center gap-0.5 rounded-l-md border border-r-0 border-white/10 bg-black/60 px-1.5 py-2.5 backdrop-blur hover:bg-black/80"
+      >
+        <Star
+          className="h-4 w-4"
+          style={favorites.length ? { color: GOLD, fill: GOLD } : { color: '#94a3b8' }}
+        />
+        <span className="font-mono text-[10px] leading-none text-secondary-text">{favorites.length}</span>
+      </button>
     </Card>
   );
 };

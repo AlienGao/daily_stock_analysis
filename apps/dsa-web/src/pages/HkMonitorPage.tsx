@@ -775,10 +775,39 @@ const HkMonitorPage: React.FC = () => {
       ),
     },
     {
+      title: (
+        <span
+          className="whitespace-nowrap"
+          title="近 120 个港股/A 股共同交易日日收益与 16 个主要 A 股宽基/风格指数的 Pearson 相关系数，取最相关的指数"
+        >
+          A股相关
+        </span>
+      ),
+      key: 'top_a_index',
+      align: 'center',
+      width: 80,
+      render: (_v, record) => {
+        if (!record.top_a_index) return <span className="text-xs text-tertiary-text">--</span>;
+        return (
+          <span
+            className="block min-w-0"
+            title={`${record.top_a_index}${record.top_a_index_code ? `（${record.top_a_index_code}）` : ''} · 相关系数 ${record.top_a_index_corr?.toFixed(3) ?? '--'}（近 120 个共同交易日）`}
+          >
+            <span className="block truncate whitespace-nowrap text-xs text-sky-300">{record.top_a_index}</span>
+            {record.top_a_index_corr != null && (
+              <span className="mt-0.5 block font-mono text-[10px] leading-none tabular-nums text-tertiary-text">
+                r={record.top_a_index_corr.toFixed(2)}
+              </span>
+            )}
+          </span>
+        );
+      },
+    },
+    {
       title: <span className="whitespace-nowrap">最新价</span>,
       dataIndex: 'latest_price',
       align: 'right',
-      width: 80,
+      width: 75,
       render: (v: number | null) => (
         <span className="font-mono tabular-nums">{fmtPrice(v)}</span>
       ),
@@ -788,7 +817,7 @@ const HkMonitorPage: React.FC = () => {
       dataIndex: 'boll_upper_dist_pct',
       key: 'boll_upper_dist_pct',
       align: 'right',
-      width: 85,
+      width: 80,
       sorter: (a, b) => (a.boll_upper_dist_pct ?? Number.POSITIVE_INFINITY) - (b.boll_upper_dist_pct ?? Number.POSITIVE_INFINITY),
       sortOrder: tableSort.columnKey === 'boll_upper_dist_pct' ? tableSort.order : null,
       render: (_v: number | null, record) => (
@@ -800,7 +829,7 @@ const HkMonitorPage: React.FC = () => {
       dataIndex: 'boll_mid_dist_pct',
       key: 'boll_mid_dist_pct',
       align: 'right',
-      width: 85,
+      width: 80,
       sorter: (a, b) => (a.boll_mid_dist_pct ?? Number.POSITIVE_INFINITY) - (b.boll_mid_dist_pct ?? Number.POSITIVE_INFINITY),
       sortOrder: tableSort.columnKey === 'boll_mid_dist_pct' ? tableSort.order : null,
       render: (_v: number | null, record) => (
@@ -812,7 +841,7 @@ const HkMonitorPage: React.FC = () => {
       dataIndex: 'boll_lower_dist_pct',
       key: 'boll_lower_dist_pct',
       align: 'right',
-      width: 85,
+      width: 80,
       sorter: (a, b) => (a.boll_lower_dist_pct ?? Number.POSITIVE_INFINITY) - (b.boll_lower_dist_pct ?? Number.POSITIVE_INFINITY),
       sortOrder: tableSort.columnKey === 'boll_lower_dist_pct' ? tableSort.order : null,
       render: (_v: number | null, record) => (
@@ -823,7 +852,7 @@ const HkMonitorPage: React.FC = () => {
       title: <span className="whitespace-nowrap">轨道宽度</span>,
       key: 'boll_band_width_pct',
       align: 'right',
-      width: 90,
+      width: 85,
       sorter: compareBollBandWidth,
       sortOrder: tableSort.columnKey === 'boll_band_width_pct' ? tableSort.order : null,
       render: (_v, record) => {
@@ -840,7 +869,7 @@ const HkMonitorPage: React.FC = () => {
       dataIndex: 'drawdown_pct',
       key: 'drawdown_pct',
       align: 'right',
-      width: 90,
+      width: 85,
       sorter: (a, b) => (a.drawdown_pct ?? Number.NEGATIVE_INFINITY) - (b.drawdown_pct ?? Number.NEGATIVE_INFINITY),
       sortOrder: tableSort.columnKey === 'drawdown_pct' ? tableSort.order : null,
       render: (v: number | null | undefined, record) => (
@@ -993,7 +1022,7 @@ const HkMonitorPage: React.FC = () => {
                 }}
               />
             </div>
-            <div className="sticky top-2 hidden min-h-[calc(100vh-8rem)] w-[440px] shrink-0 overflow-hidden lg:block xl:w-[480px]"
+            <div className="sticky top-2 hidden min-h-[calc(100vh-8rem)] w-[400px] shrink-0 overflow-hidden lg:block xl:w-[440px] 2xl:w-[480px]"
               style={panelHeight ? { height: panelHeight, maxHeight: panelHeight } : { minHeight: "calc(100vh - 8rem)" }}>
               <BollPickPanel
                 loading={bollLoading}

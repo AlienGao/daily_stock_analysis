@@ -885,6 +885,12 @@
   min-height: 0;
 }
 
+.right-panel-tabs .ant-tabs-tabpane {
+  height: 100%;
+  min-height: 0;
+  overflow: hidden;
+}
+
 /* ============ Animations ============ */
 @keyframes slideInRight {
   from {

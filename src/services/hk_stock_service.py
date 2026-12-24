@@ -30,6 +30,30 @@ DEFAULT_LOOKBACK_DAYS = 180
 CACHE_TTL_SEC = 300
 RECENT_TRADE_DATE_LIMIT = 5
 
+# 港股与 A 股指数相关性：近 120 个共同交易日日收益 Pearson 相关，取相关最高的 A 股指数
+# 候选池均为 index_daily 中有长历史日线的主要宽基/风格指数
+A_CORR_WIN = 120
+A_CORR_MIN_SAMPLES = 60
+A_CORR_CACHE_TTL_SEC = 1800
+A_INDEX_POOL: Tuple[Tuple[str, str], ...] = (
+    ("000001.SH", "上证指数"),
+    ("399001.SZ", "深证成指"),
+    ("000300.SH", "沪深300"),
+    ("000016.SH", "上证50"),
+    ("000010.SH", "上证180"),
+    ("000905.SH", "中证500"),
+    ("000906.SH", "中证800"),
+    ("000852.SH", "中证1000"),
+    ("932000.CSI", "中证2000"),
+    ("000510.SH", "中证A500"),
+    ("399006.SZ", "创业板指"),
+    ("399673.SZ", "创业板50"),
+    ("000688.SH", "科创50"),
+    ("000698.SH", "科创100"),
+    ("399330.SZ", "深证100"),
+    ("000922.CSI", "中证红利"),
+)
+
 
 def _compute_boll_realtime(
     closes: List[float],
@@ -232,6 +256,94 @@ class HkStockService:
         self._decline_endings_cache: Optional[Dict[str, Any]] = None
         self._decline_endings_cache_days: int = 0
         self._decline_endings_cache_ts: float = 0.0
+        self._a_corr_cache_key: str = ""
+        self._a_corr_cache_ts: float = 0.0
+        self._a_corr_cache: Dict[str, Tuple[str, str, float]] = {}
+
+    # ── 港股与 A 股指数相关性 ────────────────────────────────────
+
+    def _a_index_correlation_map(self, latest_hk_date: str) -> Dict[str, Tuple[str, str, float]]:
+        """每只港股最相关的 A 股指数：hk_code → (指数名, 指数代码, Pearson 相关系数)。
+
+        口径：港股与 A 股各自按完整交易日历求日收益，取近 120 个共同交易日对齐，
+        与 A_INDEX_POOL 中 16 个主要 A 股宽基/风格指数求相关，取最高者；
+        有效样本不足 A_CORR_MIN_SAMPLES 时返回空。按最新港股/指数交易日缓存 30 分钟。
+        """
+        if not latest_hk_date:
+            return {}
+        import pandas as pd
+        from sqlalchemy import text as sa_text
+
+        with self._db.get_session() as s:
+            c = s.connection()
+            latest_idx = c.execute(sa_text("SELECT MAX(trade_date) FROM index_daily")).scalar()
+            if not latest_idx:
+                return {}
+            cache_key = f"{latest_hk_date}:{latest_idx}"
+            now = _time.time()
+            if cache_key == self._a_corr_cache_key and now - self._a_corr_cache_ts < A_CORR_CACHE_TTL_SEC:
+                return self._a_corr_cache
+
+            d1 = str(latest_hk_date).replace("-", "")[:8]
+            d0 = (_parse_yyyymmdd(d1) - timedelta(days=DEFAULT_LOOKBACK_DAYS)).strftime("%Y%m%d")
+            hk_df = pd.read_sql(
+                sa_text("SELECT hk_code, trade_date, close FROM hk_stock_daily "
+                        "WHERE trade_date >= :d0 AND trade_date <= :d1 AND close > 0"),
+                c, params={"d0": d0, "d1": d1},
+            )
+            in_list = ",".join(f"'{ts}'" for ts, _ in A_INDEX_POOL)
+            idx_df = pd.read_sql(
+                sa_text(f"SELECT ts_code, trade_date, close FROM index_daily "
+                        f"WHERE ts_code IN ({in_list}) AND trade_date >= :d0 AND trade_date <= :d1 AND close > 0"),
+                c, params={"d0": d0, "d1": d1},
+            )
+            s.commit()
+
+        try:
+            hk_df["date"] = pd.to_datetime(hk_df["trade_date"].astype(str), format="%Y%m%d").dt.strftime("%Y-%m-%d")
+            idx_df["date"] = pd.to_datetime(idx_df["trade_date"].astype(str), format="%Y%m%d").dt.strftime("%Y-%m-%d")
+            sh_dates = set(idx_df.loc[idx_df["ts_code"] == "000001.SH", "date"])
+            common = sorted(set(hk_df["date"]) & sh_dates)[-(A_CORR_WIN + 1):]
+            if len(common) < A_CORR_MIN_SAMPLES + 1:
+                return {}
+            hk_ret = (
+                hk_df[hk_df["date"].isin(common)]
+                .pivot(index="date", columns="hk_code", values="close")
+                .sort_index()
+                .pct_change()
+                .iloc[-A_CORR_WIN:]
+            )
+            idx_ret = (
+                idx_df[idx_df["date"].isin(common)]
+                .pivot(index="date", columns="ts_code", values="close")
+                .sort_index()
+                .pct_change()
+                .iloc[-A_CORR_WIN:]
+            )
+            # 剔除有效收益日不足的个股（如新上市或长期停牌）
+            hk_ret = hk_ret.loc[:, hk_ret.notna().sum(axis=0) >= A_CORR_MIN_SAMPLES]
+            if hk_ret.empty:
+                return {}
+            corr_df = pd.DataFrame({
+                name: hk_ret.corrwith(idx_ret[ts].reindex(hk_ret.index), axis=0)
+                for ts, name in A_INDEX_POOL if ts in idx_ret.columns
+            }).dropna(how="all")
+            if corr_df.empty:
+                return {}
+            name_by_code = {name: ts for ts, name in A_INDEX_POOL}
+            best_name = corr_df.idxmax(axis=1)
+            best_corr = corr_df.max(axis=1)
+            result = {
+                str(code): (str(best_name[code]), name_by_code[str(best_name[code])], round(float(best_corr[code]), 3))
+                for code in corr_df.index
+            }
+            self._a_corr_cache_key = cache_key
+            self._a_corr_cache_ts = now
+            self._a_corr_cache = result
+            return result
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("[HkStock] A 股指数相关性计算失败: %s", exc)
+            return {}
 
     # ── 成份股列表 ──────────────────────────────────────────────
 
@@ -363,10 +475,15 @@ class HkStockService:
                         })
                     latest_bars_by_code[code] = entry
 
+        corr_map = self._a_index_correlation_map(latest_trade_date or trade_date)
         items = []
         for r in rows:
             d = r.to_dict()
             code = _norm_hk_code(d["hk_code"])
+            a_corr = corr_map.get(code)
+            d["top_a_index"] = a_corr[0] if a_corr else None
+            d["top_a_index_code"] = a_corr[1] if a_corr else None
+            d["top_a_index_corr"] = a_corr[2] if a_corr else None
             d["name"] = _resolve_hk_display_name(d.get("name"), code)
             d["pinyin_full"], d["pinyin_abbr"] = _hk_name_pinyin(d["name"])
             latest = latest_by_code.get(code)

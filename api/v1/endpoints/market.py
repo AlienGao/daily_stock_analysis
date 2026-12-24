@@ -57,6 +57,12 @@ from api.v1.schemas.market import (
     StockKdjResponse,
     StockKdjLatestItem,
     StockKdjLatestResponse,
+    StockPeriodPoint,
+    StockPeriodSeriesResponse,
+    TopMoverItem,
+    TopMoversResponse,
+    OverlaySymbolItem,
+    OverlaySymbolSearchResponse,
     StockKdjRecommendItem,
     StockKdjRecommendResponse,
     RiskBreadthResponse,
@@ -1477,10 +1483,19 @@ _BOARD_KDJ_META = {
     "star": {"label": "科创板", "index_name": "科创50", "index_code": "000688.SH", "like": ("688%", "689%")},
 }
 _BOARD_KDJ_CACHE: dict = {}  # key: (board, latest_str) → (时间戳, KdjBreadthResponse)
+_BOARD_KDJ_LOCKS: dict = {}  # board → threading.Lock（重算去重：同板块并发请求共享一次计算）
 _KDJ_BOARD_WINDOW_DAYS = 130  # KDJ ewm 收敛预热
 
 
 def _board_kdj_breadth(board: str) -> KdjBreadthResponse:
+    """板块 breadth 入口：同板块并发请求串行化，避免重复重算（冷缓存下单次计算需数分钟）。"""
+    import threading as _threading
+    lock = _BOARD_KDJ_LOCKS.setdefault(board, _threading.Lock())
+    with lock:
+        return _board_kdj_breadth_uncached(board)
+
+
+def _board_kdj_breadth_uncached(board: str) -> KdjBreadthResponse:
     """创业板/科创板成分股 KDJ 超买/超卖占比（实时计算，缓存 30 分钟）。
 
     序列起点与 market_kdj_daily 对齐（约 2023-01，win_start 前推预热窗口）；
@@ -3279,6 +3294,7 @@ def get_etf_flow_board(
     idx_codes = sorted({c for c in _ETF_FLOW_INDEX.values()})
     idx_close: dict[str, dict[str, float]] = {c: {} for c in idx_codes}
     sh_close: dict[str, float] = {}
+    sh_pct_chg: dict[str, float] = {}
     with db.get_session() as session:
         conn = session.connection()
         for c in idx_codes:
@@ -3288,11 +3304,14 @@ def get_etf_flow_board(
                 {"c": c, "d": win_start}).fetchall():
                 idx_close[c][str(r.trade_date)] = float(r.close)
         for r in conn.execute(text(
-            "SELECT trade_date, close FROM index_daily "
+            "SELECT trade_date, close, pct_chg FROM index_daily "
             "WHERE ts_code = '000001.SH' AND trade_date >= :d AND close IS NOT NULL"),
             {"d": win_start}).fetchall():
             dd = str(r.trade_date)
-            sh_close[f"{dd[:4]}-{dd[4:6]}-{dd[6:]}"] = round(float(r.close), 2)
+            d_fmt = f"{dd[:4]}-{dd[4:6]}-{dd[6:]}"
+            sh_close[d_fmt] = round(float(r.close), 2)
+            if r.pct_chg is not None:
+                sh_pct_chg[d_fmt] = round(float(r.pct_chg), 2)
         session.commit()
     # 缺数据的指数（如中证红利）从 Tushare 懒补并落库
     latest_d = show_dates[-1] if show_dates else win_start
@@ -3412,6 +3431,7 @@ def get_etf_flow_board(
         note="宽基 ETF 按名称聚合，单元格=当日总规模−前一交易日总规模（亿元）；列按最新交易日成交额降序；红=净流入，绿=净流出",
         cost=cost_map or None,
         sh_close=sh_close or None,
+        sh_pct_chg=sh_pct_chg or None,
         top20=top20,
     )
     _ETF_FLOW_CACHE[days] = (_time.time(), resp)
@@ -4012,3 +4032,345 @@ def get_etf_theme_rank(
     _ETF_THEME_RANK_CACHE.clear()
     _ETF_THEME_RANK_CACHE[period] = (_time.time(), resp)
     return resp
+
+
+_OVERLAY_SYMBOL_CACHE: tuple[float, list[tuple[str, str, str, str, str]]] = (0.0, [])
+_OVERLAY_SYMBOL_TTL = 600
+
+
+def _name_pinyin(name: str) -> tuple[str, str]:
+    """返回 (全拼, 首字母缩写)，均小写；pypinyin 缺失时返回空串。"""
+    try:
+        from pypinyin import lazy_pinyin
+    except Exception:
+        return "", ""
+    parts = lazy_pinyin(name or "")
+    full = "".join(parts).lower()
+    abbr = "".join(p[0] for p in parts if p).lower()
+    return full, abbr
+
+
+def _overlay_symbol_catalog() -> list[tuple[str, str, str, str, str]]:
+    """A 股 + 港股通代码/名称目录（10 分钟缓存，含拼音），供叠加搜索与名称解析共用。"""
+    import time as _time
+    global _OVERLAY_SYMBOL_CACHE
+    ts, cached = _OVERLAY_SYMBOL_CACHE
+    if cached and _time.time() - ts < _OVERLAY_SYMBOL_TTL:
+        return cached
+    from src.storage import DatabaseManager
+    by_key: dict[tuple[str, str], str] = {}
+    with DatabaseManager().get_session() as session:
+        conn = session.connection()
+        for r in conn.execute(text(
+            "SELECT code, name FROM realtime_spot WHERE name IS NOT NULL AND name != ''"
+        )).fetchall():
+            c = str(r[0]).strip().split(".")[0]
+            if len(c) == 6 and c.isdigit():
+                by_key[("A", c)] = str(r[1]).strip()
+        for r in conn.execute(text(
+            "SELECT code, name FROM popularity_rank WHERE name IS NOT NULL AND name != '' "
+            "AND name NOT LIKE 'N%' AND name NOT LIKE 'C%' AND name NOT LIKE 'XD%' "
+            "ORDER BY trade_date DESC"
+        )).fetchall():
+            c = str(r[0]).strip().split(".")[0]
+            if len(c) == 6 and c.isdigit():
+                by_key.setdefault(("A", c), str(r[1]).strip())
+        for r in conn.execute(text(
+            "SELECT hk_code, name FROM ("
+            "SELECT hk_code, name, ROW_NUMBER() OVER (PARTITION BY hk_code ORDER BY trade_date DESC) rn "
+            "FROM hk_ggt_component WHERE name IS NOT NULL AND name != '') WHERE rn = 1"
+        )).fetchall():
+            c = str(r[0]).strip().zfill(5)
+            by_key[("HK", c)] = str(r[1]).strip()
+        session.commit()
+    catalog = [(m, c, n, *_name_pinyin(n)) for (m, c), n in by_key.items()]
+    _OVERLAY_SYMBOL_CACHE = (_time.time(), catalog)
+    return catalog
+
+
+def _resolve_overlay_symbol(raw: str, market: Optional[str] = None) -> tuple[str, str, Optional[str]]:
+    """把用户输入的代码、名称或拼音解析为 (market, code, name)。"""
+    q = (raw or "").strip().upper()
+    pool = _overlay_symbol_catalog()
+    if market in ("A", "HK"):
+        pool = [x for x in pool if x[0] == market]
+    for m, c, n, *_ in pool:
+        if q == c or q in (f"{c}.HK", f"HK{c}", f"HK.{c}", f"{c}.SH", f"{c}.SZ", f"{c}.BJ"):
+            return m, c, n
+    bare = q.replace(".HK", "").replace("HK", "").strip()
+    if bare.isdigit():
+        if market == "HK" or (market is None and len(bare) <= 5):
+            c = bare.zfill(5)
+            return "HK", c, next((n for m, cc, n, *_ in pool if m == "HK" and cc == c), None)
+        if len(bare) == 6:
+            return "A", bare, next((n for m, cc, n, *_ in pool if m == "A" and cc == bare), None)
+    is_ascii = q.isascii()
+    exact = [(m, c, n) for m, c, n, pf, pa in pool if q == n.upper() or (is_ascii and q in (pf.upper(), pa.upper()))]
+    if len(exact) == 1:
+        return exact[0]
+    if len(exact) > 1:
+        cands = "、".join(f"{'A股' if m == 'A' else '港股'} {c} {n}" for m, c, n in exact[:6])
+        raise HTTPException(status_code=400, detail=f"「{raw}」匹配到多个标的（{cands}），请在下拉中选择")
+    hits = [(m, c, n) for m, c, n, pf, pa in pool
+            if (q in n.upper()) or (is_ascii and (q in pf.upper() or (len(q) >= 2 and q in pa.upper())))]
+    if len(hits) == 1:
+        return hits[0]
+    if hits:
+        cands = "、".join(f"{'A股' if m == 'A' else '港股'} {c} {n}" for m, c, n in hits[:6])
+        more = f" 等 {len(hits)} 个" if len(hits) > 6 else ""
+        raise HTTPException(status_code=400, detail=f"「{raw}」匹配到多个标的（{cands}{more}），请在下拉中选择")
+    raise HTTPException(status_code=400, detail="未找到匹配的 A 股 / 港股代码、名称或拼音")
+
+
+@router.get("/overlay-symbols", response_model=OverlaySymbolSearchResponse)
+def search_overlay_symbols(q: str = Query("", description="A 股 / 港股代码、名称或拼音关键字")):
+    """按代码、名称或拼音搜索可叠加标的（A 股 + 港股通），精确匹配优先。"""
+    query = (q or "").strip().upper()
+    if not query:
+        return OverlaySymbolSearchResponse(items=[])
+    is_ascii = query.isascii()
+    exact_code: list[tuple[str, str, str]] = []
+    exact_name: list[tuple[str, str, str]] = []
+    prefix: list[tuple[str, str, str]] = []
+    contains: list[tuple[str, str, str]] = []
+    for m, c, n, pf, pa in _overlay_symbol_catalog():
+        nu = n.upper()
+        pfu, pau = pf.upper(), pa.upper()
+        if query == c or query in (f"{c}.HK", f"HK{c}", f"{c}.SH", f"{c}.SZ", f"{c}.BJ"):
+            exact_code.append((m, c, n))
+        elif query == nu or (is_ascii and query in (pfu, pau)):
+            exact_name.append((m, c, n))
+        elif c.startswith(query) or nu.startswith(query) or (is_ascii and (pfu.startswith(query) or pau.startswith(query))):
+            prefix.append((m, c, n))
+        elif query in c or query in nu or (is_ascii and (query in pfu or (len(query) >= 2 and query in pau))):
+            contains.append((m, c, n))
+    seen: set[tuple[str, str]] = set()
+    items: list[OverlaySymbolItem] = []
+    for m, c, n in exact_code + exact_name + prefix + contains:
+        if (m, c) in seen:
+            continue
+        seen.add((m, c))
+        items.append(OverlaySymbolItem(market=m, code=c, name=n))
+        if len(items) >= 20:
+            break
+    return OverlaySymbolSearchResponse(items=items)
+
+
+@router.get("/stock-period-series", response_model=StockPeriodSeriesResponse)
+def get_stock_period_series(
+    code: str = Query(..., description="A 股 / 港股代码或股票名称"),
+    start: str = Query(..., description="开始日期 YYYY-MM-DD"),
+    end: str = Query(..., description="结束日期 YYYY-MM-DD"),
+    market: Optional[str] = Query(None, description="A / HK，不传自动识别"),
+):
+    """返回 A 股（后复权）/ 港股（不复权）在 [start, end] 的收盘序列（按上证交易日历对齐）。"""
+    try:
+        date.fromisoformat(start)
+        date.fromisoformat(end)
+    except ValueError:
+        raise HTTPException(status_code=400, detail="日期格式需为 YYYY-MM-DD")
+    if start > end:
+        raise HTTPException(status_code=400, detail="开始日期不能晚于结束日期")
+    mkt, norm, name = _resolve_overlay_symbol(code, market)
+
+    from src.storage import DatabaseManager
+    db = DatabaseManager()
+    with db.get_session() as session:
+        conn = session.connection()
+        cal = [str(r[0]) for r in conn.execute(text(
+            "SELECT trade_date FROM index_daily WHERE ts_code = '000001.SH' "
+            "AND trade_date >= :a AND trade_date <= :b ORDER BY trade_date"),
+            {"a": start.replace("-", ""), "b": end.replace("-", "")}).fetchall()]
+        if mkt == "A":
+            srows = conn.execute(text(
+                "SELECT date, close FROM stock_daily WHERE code = :c AND date >= :a AND date <= :b "
+                "AND close IS NOT NULL ORDER BY date"),
+                {"c": norm, "a": start, "b": end}).fetchall()
+            arows = conn.execute(text(
+                "SELECT trade_date, adj_factor FROM stock_adj_factor WHERE code = :c "
+                "AND trade_date >= :a AND trade_date <= :b"),
+                {"c": norm, "a": start, "b": end}).fetchall()
+            if not name:
+                name_row = conn.execute(text(
+                    "SELECT name FROM realtime_spot WHERE code = :c AND name IS NOT NULL AND name != '' "
+                    "ORDER BY updated_at DESC LIMIT 1"), {"c": norm}).fetchone()
+                if not name_row:
+                    name_row = conn.execute(text(
+                        "SELECT name FROM stock_announcement WHERE code = :c AND name IS NOT NULL AND name != '' "
+                        "ORDER BY ann_date DESC LIMIT 1"), {"c": norm}).fetchone()
+                name = str(name_row[0]) if name_row else None
+        else:
+            srows = conn.execute(text(
+                "SELECT trade_date, close FROM hk_stock_daily WHERE hk_code = :c "
+                "AND trade_date >= :a AND trade_date <= :b AND close IS NOT NULL ORDER BY trade_date"),
+                {"c": norm, "a": start.replace("-", ""), "b": end.replace("-", "")}).fetchall()
+            arows = []
+            if not name:
+                name_row = conn.execute(text(
+                    "SELECT name FROM hk_ggt_component WHERE hk_code = :c AND name IS NOT NULL AND name != '' "
+                    "ORDER BY trade_date DESC LIMIT 1"), {"c": norm}).fetchone()
+                name = str(name_row[0]) if name_row else None
+        session.commit()
+
+    def _iso(v: object) -> str:
+        s = "".join(ch for ch in str(v) if ch.isdigit())[:8]
+        return f"{s[:4]}-{s[4:6]}-{s[6:]}"
+
+    cal_fmt = {f"{d[:4]}-{d[4:6]}-{d[6:]}" for d in cal}
+    adj = {_iso(r[0]): float(r[1]) for r in arows if r[1] is not None}
+    pts = []
+    for r in srows:
+        d = _iso(r[0])
+        if cal_fmt and d not in cal_fmt:
+            continue
+        close = float(r[1]) * (adj.get(d, 1.0) if mkt == "A" else 1.0)
+        pts.append(StockPeriodPoint(date=d, close=round(close, 4)))
+    return StockPeriodSeriesResponse(code=norm, name=name, market=mkt, points=pts)
+
+
+@router.get("/top-movers", response_model=TopMoversResponse)
+def get_top_movers(
+    start: str = Query(..., description="开始日期 YYYY-MM-DD"),
+    end: str = Query(..., description="结束日期 YYYY-MM-DD"),
+    market: str = Query("A", description="目前仅支持 A（A股全市场）"),
+    limit: int = Query(20, ge=1, le=50, description="返回条数"),
+    min_seg_ratio: float = Query(0.8, ge=0.0, le=1.0, description="最少覆盖上升段比例（过滤新股/长期停牌）"),
+):
+    """返回 [start, end] 区间内 A 股「上升段累计涨幅」（全市场风险曲线上升段，段内首末后复权收盘复利）从高到低前 limit 名。
+
+    口径与机会风险面板主图卡片一致：market_kdj_daily 全市场超买占比 → 3 日居中平滑 →
+    之字转折分段（≥2pct）→ 上升段裁剪到窗口 → 段内首末有值收盘复利。
+    """
+    try:
+        date.fromisoformat(start)
+        date.fromisoformat(end)
+    except ValueError:
+        raise HTTPException(status_code=400, detail="日期格式需为 YYYY-MM-DD")
+    if start > end:
+        raise HTTPException(status_code=400, detail="开始日期不能晚于结束日期")
+
+    import bisect as _bisect
+
+    from src.storage import DatabaseManager
+    db = DatabaseManager()
+    with db.get_session() as session:
+        conn = session.connection()
+        kdj_rows = conn.execute(text(
+            "SELECT date, over_pct FROM market_kdj_daily WHERE over_pct IS NOT NULL ORDER BY date")).fetchall()
+        if not kdj_rows:
+            raise HTTPException(status_code=404, detail={"error": "not_found",
+                "message": "market_kdj_daily 无数据，请先运行 scripts/backfill_kdj_breadth.py"})
+
+        # 3 日居中移动平均（末尾 2 点用真实值），与前端 smooth3 一致
+        vals = [float(r[1]) for r in kdj_rows]
+        dates = [str(r[0]) for r in kdj_rows]
+        sm: list[float] = []
+        for i, v in enumerate(vals):
+            if i >= len(vals) - 2:
+                sm.append(v)
+            else:
+                win = [x for x in (vals[i - 1] if i > 0 else None, v, vals[i + 1]) if x is not None]
+                sm.append(sum(win) / len(win) if win else v)
+
+        # 之字转折分段（≥2pct），与前端 findZigzagSegments 一致
+        RISE_TH = 2
+        zig: list[tuple[int, str]] = []
+        trend = 0  # 0=未定 1=上升找高点 -1=下降找低点
+        ext, min_idx = 0, 0
+        for i in range(1, len(sm)):
+            v = sm[i]
+            ev = sm[ext]
+            if trend == 0:
+                if v < sm[min_idx]:
+                    min_idx = i
+                if v - sm[min_idx] >= RISE_TH:
+                    zig.append((min_idx, "L"))
+                    trend, ext = 1, i
+            elif trend == 1:
+                if v >= ev:
+                    ext = i
+                elif ev - v >= RISE_TH:
+                    zig.append((ext, "H"))
+                    trend, ext = -1, i
+            else:
+                if v <= ev:
+                    ext = i
+                elif v - ev >= RISE_TH:
+                    zig.append((ext, "L"))
+                    trend, ext = 1, i
+        rise: list[tuple[int, int]] = []
+        for k in range(len(zig) - 1):
+            if zig[k][1] == "L" and zig[k + 1][1] == "H":
+                rise.append((zig[k][0], zig[k + 1][0]))
+        if trend == 1 and zig and zig[-1][1] == "L":
+            rise.append((zig[-1][0], ext))
+
+        # 上升段裁剪到 [start, end] 窗口
+        i_start = next((i for i, d in enumerate(dates) if d >= start), -1)
+        i_end = max((i for i, d in enumerate(dates) if d <= end), default=-1)
+        segs: list[tuple[str, str]] = []
+        for a, b in rise:
+            ca, cb = max(a, i_start), min(b, i_end)
+            if i_start < 0 or i_end < i_start or cb < ca:
+                continue
+            segs.append((dates[ca], dates[cb]))
+
+        # 逐股按段内首末后复权收盘复利（pandas 向量化，避免百万行逐行 Python 循环被 GIL 拖死）
+        rows = conn.execute(text(
+            "SELECT s.code AS code, s.date AS date, s.close AS close, a.adj_factor AS adj_factor"
+            " FROM stock_daily s"
+            " LEFT JOIN stock_adj_factor a ON a.code = s.code AND a.trade_date = s.date"
+            " WHERE s.date >= :a AND s.date <= :b AND s.close IS NOT NULL"
+            " AND s.code GLOB '[0-9][0-9][0-9][0-9][0-9][0-9]'"),
+            {"a": start, "b": end}).fetchall()
+        session.commit()
+
+    import pandas as _pd
+    df = _pd.DataFrame(rows, columns=["code", "date", "close", "adj_factor"])
+    df["adj_factor"] = _pd.to_numeric(df["adj_factor"], errors="coerce").fillna(1.0)
+    df["ac"] = df["close"].astype(float) * df["adj_factor"]
+    df = df.sort_values(["code", "date"], kind="stable")
+
+    total_segs = len(segs)
+    items: list[TopMoverItem] = []
+    if total_segs:
+        import math as _math
+        min_valid = max(1, _math.ceil(min_seg_ratio * total_segs) if min_seg_ratio > 0 else 1)
+        prod = _pd.Series(1.0, index=df["code"].unique())
+        valid = _pd.Series(0, index=prod.index)
+        for seg_a, seg_b in segs:
+            sub = df[(df["date"] >= seg_a) & (df["date"] <= seg_b)]
+            if sub.empty:
+                continue
+            g = sub.groupby("code")["ac"]
+            f, l, n = g.first(), g.last(), g.count()
+            ok = (f > 0) & (l > 0) & (n > 0)
+            ratio = (l[ok] / f[ok])
+            prod = prod.mul(ratio, fill_value=1.0)
+            valid = valid.add(ok.astype(int), fill_value=0)
+        pct = ((prod - 1.0) * 100.0).round(2)
+        pick = (valid[valid >= min_valid]).index
+        top = pct.loc[pick].sort_values(ascending=False).head(limit)
+        names: dict = {}
+        codes = [str(c) for c in top.index]
+        with db.get_session() as session:
+            conn = session.connection()
+            for i in range(0, len(codes), 500):
+                chunk = codes[i:i + 500]
+                ph = ",".join(f":c{j}" for j in range(len(chunk)))
+                nrs = conn.execute(text(
+                    f"SELECT code, name FROM realtime_spot WHERE code IN ({ph}) "
+                    "AND name IS NOT NULL AND name != ''"),
+                    {f"c{j}": c for j, c in enumerate(chunk)}).fetchall()
+                for nr in nrs:
+                    names.setdefault(str(nr[0]), str(nr[1]))
+            session.commit()
+        for c in codes:
+            items.append(TopMoverItem(
+                code=str(c),
+                name=names.get(str(c)),
+                pct=float(pct.loc[c]),
+                days=int(valid.loc[c]),
+                segs_total=total_segs,
+            ))
+    return TopMoversResponse(start=start, end=end, items=items)

@@ -55,6 +55,9 @@ export type HkStockListItem = {
   pinyin_abbr?: string | null;
   latest_price?: number | null;
   pct_change?: number | null;
+  top_a_index?: string | null;
+  top_a_index_code?: string | null;
+  top_a_index_corr?: number | null;
   boll_mid?: number | null;
   boll_upper?: number | null;
   boll_lower?: number | null;

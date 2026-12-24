@@ -115,6 +115,8 @@ class PublicFundPortfolioTopItem(BaseModel):
     rzye_change_pct: Optional[float] = None  # 较上一交易日涨跌（%）
     kdj_score: Optional[int] = None  # 个股 KDJ 多信号评分（stock_kdj_daily 最新日）
     kdj_rating: Optional[str] = None  # 操作评级（积极参与/逢低布局/观望/谨慎防御）
+    board_corr: Optional[float] = None  # 与所处板块指数近 120 日日收益相关系数
+    board_index: Optional[str] = None  # 对应板块指数名称（如 创业板指 / 科创50）
     report_date: str
 
 
@@ -212,6 +214,106 @@ def _latest_stock_kdj_map() -> dict[str, tuple[int, str]]:
     except Exception as exc:  # noqa: BLE001
         logger.warning("个股 KDJ 评分读取失败（不影响持仓列表）: %s", exc)
         return {}
+
+
+# ── 个股与所处板块指数涨跌相关性（近 120 个交易日日收益 Pearson 相关） ─────
+_BOARD_CORR_WIN = 120
+_BOARD_CAL_DAYS = _BOARD_CORR_WIN + 10
+_BOARD_INDEX_MAP = {
+    "60": ("000001.SH", "上证指数"),
+    "00": ("399001.SZ", "深证成指"),
+    "30": ("399006.SZ", "创业板指"),
+    "68": ("000688.SH", "科创50"),
+}
+_BOARD_CORR_CACHE: dict = {}  # key: 最新交易日 ISO str → (时间戳, {6位code: (corr, 指数名)})
+_BOARD_CORR_TTL = 1800  # 秒
+_BOARD_CORR_LOCK = threading.Lock()
+
+
+def _board_correlation_map() -> dict[str, tuple[float, str]]:
+    """全市场个股与其所属板块指数的日收益相关系数：code → (corr, 指数名)。
+
+    口径：近 120 个交易日、后复权收盘价（close × adj_factor）日收益，
+    与所属板块指数同期日收益求 Pearson 相关；交易日历以上证指数为准，
+    剔除 stock_daily 中非交易日回填残留。北交所无北证50指数行情，不给值。
+    按最新指数交易日缓存 30 分钟（首次全量约 2-3 秒）。
+    """
+    db = DatabaseManager()
+    with db.get_session() as s:
+        latest = s.connection().execute(text("SELECT MAX(trade_date) FROM index_daily")).scalar()
+        s.commit()
+    latest_str = str(latest or "")
+    cached = _BOARD_CORR_CACHE.get(latest_str)
+    if cached is not None and time.time() - cached[0] < _BOARD_CORR_TTL:
+        return cached[1]
+    with _BOARD_CORR_LOCK:
+        cached = _BOARD_CORR_CACHE.get(latest_str)
+        if cached is not None and time.time() - cached[0] < _BOARD_CORR_TTL:
+            return cached[1]
+        try:
+            import pandas as pd
+
+            codes = ",".join(f"'{c}'" for c, _ in _BOARD_INDEX_MAP.values())
+            with db.get_session() as s:
+                c = s.connection()
+                idx_all = pd.read_sql(
+                    text(f"SELECT trade_date, ts_code, close FROM index_daily "
+                         f"WHERE ts_code IN ({codes}) ORDER BY trade_date DESC LIMIT :n"),
+                    c, params={"n": _BOARD_CAL_DAYS * len(_BOARD_INDEX_MAP) + 50},
+                )
+                sh_days = sorted({
+                    f"{str(x)[:4]}-{str(x)[4:6]}-{str(x)[6:8]}"
+                    for x in idx_all.loc[idx_all["ts_code"] == "000001.SH", "trade_date"]
+                })[-_BOARD_CAL_DAYS:]
+                d0, d1 = sh_days[0], sh_days[-1]
+                sdf = pd.read_sql(
+                    text("SELECT code, date, close FROM stock_daily "
+                         "WHERE date >= :d0 AND date <= :d1 "
+                         "AND code NOT LIKE 'HK%' AND code NOT LIKE '%.HK' ORDER BY code, date"),
+                    c, params={"d0": d0, "d1": d1}, parse_dates=["date"],
+                )
+                adj = pd.read_sql(
+                    text("SELECT code, trade_date, adj_factor FROM stock_adj_factor "
+                         "WHERE trade_date >= :d0"),
+                    c, params={"d0": d0},
+                )
+                s.commit()
+
+            sdf["date"] = sdf["date"].dt.strftime("%Y-%m-%d")
+            sdf = sdf[sdf["date"].isin(sh_days)]
+            adj["date"] = adj["trade_date"].astype(str).str.slice(0, 10)
+            sdf = sdf.merge(adj[["code", "date", "adj_factor"]], on=["code", "date"], how="left")
+            sdf["adj_factor"] = sdf["adj_factor"].fillna(1.0)
+            sdf["close_adj"] = sdf["close"].astype(float) * sdf["adj_factor"].astype(float)
+
+            idx_all["date"] = (
+                idx_all["trade_date"].astype(str).str.slice(0, 4) + "-"
+                + idx_all["trade_date"].astype(str).str.slice(4, 6) + "-"
+                + idx_all["trade_date"].astype(str).str.slice(6, 8)
+            )
+            idx_all = idx_all[idx_all["date"].isin(sh_days)]
+            idx_ret = {}
+            for ts, g in idx_all.groupby("ts_code"):
+                ser = g.set_index("date")["close"].astype(float).sort_index().pct_change()
+                idx_ret[ts] = ser.iloc[-_BOARD_CORR_WIN:]
+
+            result: dict[str, tuple[float, str]] = {}
+            for pre, (ts, idx_name) in _BOARD_INDEX_MAP.items():
+                sub = sdf[sdf["code"].str.startswith(pre)]
+                if sub.empty or ts not in idx_ret:
+                    continue
+                m = sub.pivot(index="date", columns="code", values="close_adj").sort_index()
+                m = m.pct_change().iloc[-_BOARD_CORR_WIN:]
+                corr = m.corrwith(idx_ret[ts].reindex(m.index), axis=0)
+                for code, val in corr.items():
+                    if pd.notna(val):
+                        result[str(code)] = (round(float(val), 3), idx_name)
+            _BOARD_CORR_CACHE.clear()
+            _BOARD_CORR_CACHE[latest_str] = (time.time(), result)
+            return result
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("个股板块相关性计算失败（不影响持仓列表）: %s", exc)
+            return {}
 
 
 def _build_portfolio_top_meta(db: DatabaseManager, report_day: date) -> dict:
@@ -372,6 +474,7 @@ def get_portfolio_top(
         "rzye",
         "rzye_change_pct",
         "kdj_score",
+        "board_corr",
     }
     if sort_by is not None and sort_by not in _SORT_FIELDS:
         raise HTTPException(status_code=400, detail=f"非法排序字段: {sort_by}，可选 {sorted(_SORT_FIELDS)}")
@@ -403,13 +506,18 @@ def get_portfolio_top(
     total_symbols = meta["total_symbols"]
     # 现取最新 KDJ 评分/评级并拷贝记录（排序/过滤不污染 meta 缓存）
     kdj_map = _latest_stock_kdj_map()
+    corr_map = _board_correlation_map()
     records = []
     for rec in meta["records"]:
-        kdj = kdj_map.get(str(rec.get("symbol") or "").split(".")[0].strip())
+        bare_code = str(rec.get("symbol") or "").split(".")[0].strip()
+        kdj = kdj_map.get(bare_code)
+        corr = corr_map.get(bare_code)
         records.append({
             **rec,
             "kdj_score": kdj[0] if kdj else None,
             "kdj_rating": kdj[1] if kdj else None,
+            "board_corr": corr[0] if corr else None,
+            "board_index": corr[1] if corr else None,
         })
 
     def _skey(v):

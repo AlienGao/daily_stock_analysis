@@ -19,6 +19,8 @@ export type PublicFundPortfolioTopItem = {
   rzye_change_pct?: number | null; // 融资余额较上一交易日涨跌 %
   kdj_score?: number | null; // 个股 KDJ 多信号评分（stock_kdj_daily 最新日）
   kdj_rating?: string | null; // 操作评级
+  board_corr?: number | null; // 与所处板块指数近 120 日日收益相关系数
+  board_index?: string | null; // 对应板块指数名称
   report_date: string;
 };
 
@@ -606,6 +608,60 @@ export async function fetchKdjBreadth(board: KdjBoard = 'all'): Promise<KdjBread
   return resp.data;
 }
 
+/** A 股（后复权）/ 港股（不复权）日线（按上证交易日历对齐），用于机会与风险分析叠加 */
+export type StockPeriodSeriesResponse = {
+  code: string;
+  name?: string | null;
+  market?: 'A' | 'HK';
+  points: { date: string; close: number | null }[];
+};
+
+export async function fetchStockPeriodSeries(
+  code: string,
+  start: string,
+  end: string,
+  market?: 'A' | 'HK',
+): Promise<StockPeriodSeriesResponse> {
+  const resp = await apiClient.get<StockPeriodSeriesResponse>('/api/v1/market/stock-period-series', {
+    params: { code, start, end, ...(market ? { market } : {}) },
+    timeout: 60_000,
+  });
+  return resp.data;
+}
+
+export type OverlaySymbolItem = {
+  market: 'A' | 'HK';
+  code: string;
+  name: string;
+};
+
+/** 按代码或名称搜索可叠加的 A 股 / 港股通标的 */
+export async function searchOverlaySymbols(q: string): Promise<OverlaySymbolItem[]> {
+  const resp = await apiClient.get<{ items: OverlaySymbolItem[] }>('/api/v1/market/overlay-symbols', {
+    params: { q },
+    timeout: 20_000,
+  });
+  return resp.data.items ?? [];
+}
+
+export type TopMoverItem = {
+  code: string;
+  name: string | null;
+  pct: number; // 上升段累计涨幅 %（全市场上升段，段内首末后复权收盘复利）
+  days: number; // 有效覆盖的上升段数
+  segs_total: number;
+};
+
+/** [start, end] 区间内 A 股上升段累计涨幅从高到低前 limit 名（机会风险面板 Top 榜） */
+export async function fetchTopMovers(start: string, end: string, limit = 30, signal?: AbortSignal): Promise<TopMoverItem[]> {
+  const resp = await apiClient.get<{ items: TopMoverItem[] }>('/api/v1/market/top-movers', {
+    params: { start, end, market: 'A', limit },
+    timeout: 300_000, // 冷缓存下板块重算抢占 CPU，top-movers 可能被拖慢
+    signal,
+  });
+  return resp.data.items ?? [];
+}
+
 // ── 行业 KDJ 评分（行业仓位 tab 展开行） ──
 export type IndustryKdjPoint = {
   date: string;
@@ -879,6 +935,7 @@ export type EtfFlowBoardResponse = {
   note: string;
   cost?: Record<string, EtfFlowCostItem> | null; // 分类名 → 买入成本（仅宽基）
   sh_close?: Record<string, number> | null; // YYYY-MM-DD → 上证指数收盘（仅宽基）
+  sh_pct_chg?: Record<string, number> | null; // YYYY-MM-DD → 上证指数当日涨跌幅%（仅宽基）
   top20?: EtfFlowTop20 | null; // 成交额前 20 宽基 ETF 每日净买入（仅宽基）
 };
 

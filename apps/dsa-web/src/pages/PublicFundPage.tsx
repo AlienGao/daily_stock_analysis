@@ -314,10 +314,10 @@ const stockColumns = (marginDate?: string | null): ColumnsType<PublicFundPortfol
       ),
   },
   {
-    title: 'KDJ评分',
+    title: '评分',
     dataIndex: 'kdj_score',
     key: 'kdj_score',
-    width: 90,
+    width: 70,
     align: 'right',
     sorter: () => 0, // 服务端排序（见 Table onChange）
     sortDirections: ['descend', 'ascend'] as ('descend' | 'ascend')[],
@@ -338,11 +338,43 @@ const stockColumns = (marginDate?: string | null): ColumnsType<PublicFundPortfol
     title: '评级',
     dataIndex: 'kdj_rating',
     key: 'kdj_rating',
-    width: 80,
+    align: 'right',
+    width: 70,
     render: (v?: string | null) => {
       if (!v) return <span className="text-xs text-tertiary-text">--</span>;
       const color = v === '积极参与' ? '#22c55e' : v === '逢低布局' ? '#eab308' : v === '观望' ? '#f97316' : '#ef4444';
       return <span className="text-xs font-medium" style={{ color }}>{v}</span>;
+    },
+  },
+  {
+    title: (
+      <span title="与所处板块指数近 120 个交易日日收益的 Pearson 相关系数（后复权）：沪主板↔上证指数、深主板↔深证成指、创业板↔创业板指、科创板↔科创50；北交所暂无对应指数行情">
+        板块相关性
+      </span>
+    ),
+    dataIndex: 'board_corr',
+    key: 'board_corr',
+    width: 100,
+    align: 'right',
+    sorter: () => 0, // 服务端排序
+    sortDirections: ['descend', 'ascend'] as ('descend' | 'ascend')[],
+    render: (v?: number | null, row?: PublicFundPortfolioTopItem) => {
+      if (v == null) {
+        const tip = row && /^92/.test(row.symbol)
+          ? '北交所暂无北证50指数行情'
+          : '近 120 个交易日有效样本不足';
+        return <span className="text-xs text-tertiary-text" title={tip}>--</span>;
+      }
+      const color = v >= 0.65 ? '#60a5fa' : v >= 0.4 ? '#a78bfa' : v >= 0.2 ? '#e2e8f0' : '#94a3b8';
+      return (
+        <span
+          className="font-mono text-sm font-medium"
+          style={{ color }}
+          title={`与${row?.board_index ?? '所处板块指数'}近 120 个交易日日收益相关系数`}
+        >
+          {v.toFixed(2)}
+        </span>
+      );
     },
   },
   // {
@@ -359,17 +391,17 @@ const stockColumns = (marginDate?: string | null): ColumnsType<PublicFundPortfol
     title: '基金数环比',
     dataIndex: 'fund_count_change',
     key: 'fund_count_change',
-    width: 120,
+    width: 100,
     align: 'right',
     sorter: () => 0,
     sortDirections: ['descend', 'ascend'] as ('descend' | 'ascend')[],
     render: (v?: number | null) => <ChangeText value={v} unit="count" />,
   },
   {
-    title: '持仓市值（亿元）',
+    title: '持仓市值(亿元)',
     dataIndex: 'total_mkv',
     key: 'total_mkv',
-    width: 150,
+    width: 130,
     align: 'right',
     sorter: () => 0,
     sortDirections: ['descend', 'ascend'] as ('descend' | 'ascend')[],
@@ -381,7 +413,7 @@ const stockColumns = (marginDate?: string | null): ColumnsType<PublicFundPortfol
     title: '市值环比',
     dataIndex: 'mkv_change_pct',
     key: 'mkv_change_pct',
-    width: 100,
+    width: 90,
     align: 'right',
     sorter: () => 0,
     sortDirections: ['descend', 'ascend'] as ('descend' | 'ascend')[],
@@ -391,7 +423,7 @@ const stockColumns = (marginDate?: string | null): ColumnsType<PublicFundPortfol
     title: '占比环比',
     dataIndex: 'share_change_pp',
     key: 'share_change_pp',
-    width: 100,
+    width: 90,
     align: 'right',
     sorter: () => 0,
     sortDirections: ['descend', 'ascend'] as ('descend' | 'ascend')[],
@@ -400,7 +432,7 @@ const stockColumns = (marginDate?: string | null): ColumnsType<PublicFundPortfol
   {
     title: (
       <div className="flex flex-col items-end leading-tight">
-        <span>融资余额（亿元）</span>
+        <span>融资余额(亿元)</span>
         <span className="text-[10px] font-normal text-tertiary-text">
           {marginDateLabel(marginDate) || '数据日'}
         </span>
@@ -408,7 +440,7 @@ const stockColumns = (marginDate?: string | null): ColumnsType<PublicFundPortfol
     ) as React.ReactNode,
     dataIndex: 'rzye',
     key: 'rzye',
-    width: 140,
+    width: 130,
     align: 'right',
     sorter: () => 0, // 服务端排序（见 Table onChange）
     sortDirections: ['descend', 'ascend'] as ('descend' | 'ascend')[],

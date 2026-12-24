@@ -207,6 +207,9 @@ class HkStockListItem(BaseModel):
     pinyin_abbr: Optional[str] = None
     latest_price: Optional[float] = None
     pct_change: Optional[float] = None
+    top_a_index: Optional[str] = None
+    top_a_index_code: Optional[str] = None
+    top_a_index_corr: Optional[float] = None
     boll_mid: Optional[float] = None
     boll_upper: Optional[float] = None
     boll_lower: Optional[float] = None
@@ -910,6 +913,7 @@ class EtfFlowBoardResponse(BaseModel):
     note: str
     cost: Optional[Dict[str, EtfFlowCostItem]] = None  # 分类名 → 买入成本（仅宽基）
     sh_close: Optional[Dict[str, float]] = None  # YYYY-MM-DD → 上证指数收盘（仅宽基）
+    sh_pct_chg: Optional[Dict[str, float]] = None  # YYYY-MM-DD → 上证指数当日涨跌幅%（仅宽基）
     top20: Optional[EtfFlowTop20] = None  # 成交额前 20 宽基 ETF 每日净买入（仅宽基）
 
 
@@ -923,3 +927,41 @@ class EtfFlowRankResponse(BaseModel):
     period: str  # 5d / 21d / ytd
     end_date: str
     items: List[EtfFlowRankItem]  # 已按 value 降序
+
+
+class StockPeriodPoint(BaseModel):
+    """个股/港股日线点（用于机会风险面板叠加期间涨跌幅）。"""
+    date: str  # YYYY-MM-DD
+    close: Optional[float] = None  # A 股后复权 close × adj_factor；港股不复权 close
+
+
+class StockPeriodSeriesResponse(BaseModel):
+    code: str
+    name: Optional[str] = None
+    market: str = "A"  # A / HK
+    points: List[StockPeriodPoint] = []
+
+
+class OverlaySymbolItem(BaseModel):
+    market: str  # A / HK
+    code: str
+    name: str
+
+
+class OverlaySymbolSearchResponse(BaseModel):
+    items: List[OverlaySymbolItem] = []
+
+
+class TopMoverItem(BaseModel):
+    """上升段累计涨幅标的（机会风险面板 Top 榜）。"""
+    code: str
+    name: Optional[str] = None
+    pct: float = Field(..., description="上升段累计涨幅 %（全市场上升段，段内首末后复权收盘复利）")
+    days: int = Field(0, description="有效覆盖的上升段数")
+    segs_total: int = Field(0, description="窗口内上升段总数")
+
+
+class TopMoversResponse(BaseModel):
+    start: str
+    end: str
+    items: List[TopMoverItem] = []
