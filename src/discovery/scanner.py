@@ -2153,44 +2153,31 @@ def refresh_hk_ggt_components_postmarket(akshare_fetcher=None) -> int:
         logger.warning("[Scanner] 盘后 hk_ggt components 刷新失败: %s", e)
         return 0
 
-def ensure_postmarket_scan(
-    tushare_fetcher, akshare_fetcher=None, force: bool = False
-) -> Dict[str, Dict[str, Any]]:
-    """确保当天盘后扫描已完成（数据刷新 + 因子评分 + 结果落库）。
-
-    若当天已扫描过（scan_result_postmarket 有记录）则直接加载缓存；
-    否则完整跑一遍 refresh → discover → 落库。
+def refresh_postmarket_data(
+    tushare_fetcher, akshare_fetcher=None, today: Optional[str] = None
+) -> List[str]:
+    """盘后仅数据同步：跑全部 refresh_* 步骤，不做因子评分与扫描。
 
     Args:
         tushare_fetcher: TushareFetcher 实例
         akshare_fetcher: AkshareFetcher 实例（可选）
-        force: 强制重新扫描，忽略已有缓存
+        today: 交易日 YYYYMMDD（缺省自动推断）
 
     Returns:
-        (cache, results, engine) 三元组:
-        - cache: {stock_code: {score, factor_scores, reasons, ...}} 因子信号缓存
-        - results: engine.discover() 返回的 DiscoveredResult 列表
-        - engine: 已注册因子并执行过 discover 的 StockDiscoveryEngine（可复用 format_report）
+        数据完整性告警列表（零行检测等）
     """
     from datetime import date as dt_date
 
-    from src.discovery.config import get_discovery_config
-    from src.discovery.engine import create_discovery_engine
     from src.storage import DatabaseManager
 
-    today = (
-        tushare_fetcher.get_trade_time(early_time="18:01", late_time="04:59")
-        or dt_date.today().strftime("%Y%m%d")
-    )
+    if not today:
+        today = (
+            tushare_fetcher.get_trade_time(early_time="18:01", late_time="04:59")
+            or dt_date.today().strftime("%Y%m%d")
+        )
     db = DatabaseManager()
 
-    if not force and db.has_postmarket_scan_today(today):
-        cached = db.load_factor_signals_for_date(today)
-        if cached:
-            logger.info("[Scanner] 今日已扫描，加载 %d 条缓存", len(cached))
-            return cached, None, None
-
-    logger.info("[Scanner] 开始完整盘后扫描 (date=%s)...", today)
+    logger.info("[Scanner] 开始盘后数据同步 (date=%s)...", today)
 
     # ---- 数据刷新 ----
     refreshers = [
@@ -2257,6 +2244,52 @@ def ensure_postmarket_scan(
         HmTracker(db).refresh_and_update()
     except Exception:
         logger.warning("[Scanner] hm_quality 更新失败，继续", exc_info=True)
+
+    logger.info("[Scanner] 盘后数据同步完成")
+    return integrity_warnings
+
+
+def ensure_postmarket_scan(
+    tushare_fetcher, akshare_fetcher=None, force: bool = False
+) -> Dict[str, Dict[str, Any]]:
+    """确保当天盘后扫描已完成（数据刷新 + 因子评分 + 结果落库）。
+
+    若当天已扫描过（scan_result_postmarket 有记录）则直接加载缓存；
+    否则完整跑一遍 refresh → discover → 落库。
+
+    Args:
+        tushare_fetcher: TushareFetcher 实例
+        akshare_fetcher: AkshareFetcher 实例（可选）
+        force: 强制重新扫描，忽略已有缓存
+
+    Returns:
+        (cache, results, engine) 三元组:
+        - cache: {stock_code: {score, factor_scores, reasons, ...}} 因子信号缓存
+        - results: engine.discover() 返回的 DiscoveredResult 列表
+        - engine: 已注册因子并执行过 discover 的 StockDiscoveryEngine（可复用 format_report）
+    """
+    from datetime import date as dt_date
+
+    from src.discovery.config import get_discovery_config
+    from src.discovery.engine import create_discovery_engine
+    from src.storage import DatabaseManager
+
+    today = (
+        tushare_fetcher.get_trade_time(early_time="18:01", late_time="04:59")
+        or dt_date.today().strftime("%Y%m%d")
+    )
+    db = DatabaseManager()
+
+    if not force and db.has_postmarket_scan_today(today):
+        cached = db.load_factor_signals_for_date(today)
+        if cached:
+            logger.info("[Scanner] 今日已扫描，加载 %d 条缓存", len(cached))
+            return cached, None, None
+
+    logger.info("[Scanner] 开始完整盘后扫描 (date=%s)...", today)
+
+    # ---- 数据刷新（复用纯数据同步函数） ----
+    integrity_warnings = refresh_postmarket_data(tushare_fetcher, akshare_fetcher, today)
 
     # ---- 因子评分 ----
     discovery_config = get_discovery_config()

@@ -569,14 +569,9 @@ def parse_arguments(argv: Optional[List[str]] = None) -> argparse.Namespace:
 
     # === Stock Discovery ===
     parser.add_argument(
-        '--auto-discover',
-        action='store_true',
-        help='启用自动股票发现，盘后深度扫描 + 合并结果到 STOCK_LIST 后全量分析'
-    )
-    parser.add_argument(
         '--discover-only',
         action='store_true',
-        help='仅运行盘后股票发现，打印结果不执行 LLM 分析'
+        help='仅运行盘后数据同步（行情/资金流/基金等全量 refresh），不扫描评分、不 LLM 分析'
     )
     parser.add_argument(
         '--scan',
@@ -1268,10 +1263,6 @@ def run_full_analysis(
         requested_total = len(effective_codes)
         using_config_stock_list = stock_codes is None and portfolio_stock_codes is None
 
-        # --auto-discover: 运行时覆盖配置，启用自动股票发现
-        if getattr(args, 'auto_discover', False):
-            config.auto_discover = True
-            logger.info("已通过 --auto-discover 启用自动股票发现")
 
         # Fail fast on an empty persisted watchlist before trading-day filtering.
         # Otherwise should_skip=True would mask the configuration error as success.
@@ -2224,82 +2215,6 @@ def start_bot_stream_clients(config: Config) -> None:
             logger.error(f"[Main] Failed to start WeCom AI Bot client: {exc}")
 
 
-def _save_discovery_report(report: str, results=None, date_str: str = None) -> Optional[Path]:
-    """Save discovery report to reports_discovery/postmarket_YYYYMMDD.md + _topn.json.
-    非交易日 → reports_discovery/non_trading/ 子目录（仅展示，不回测）。
-    """
-    try:
-        from datetime import date
-        from src.discovery.engine import is_trading_day
-        base_dir = Path(__file__).resolve().parent / "reports_discovery"
-        if is_trading_day():
-            reports_dir = base_dir
-        else:
-            reports_dir = base_dir / "non_trading"
-        reports_dir.mkdir(parents=True, exist_ok=True)
-        if date_str is None:
-            date_str = date.today().strftime('%Y%m%d')
-        filepath = reports_dir / f"postmarket_{date_str}.md"
-        filepath.write_text(report, encoding="utf-8")
-        logger.info("发现报告已保存: %s", filepath)
-
-        # 同时保存结构化 JSON 供前端
-        if results:
-            _save_topn_json(reports_dir, date_str, results)
-        return filepath
-    except Exception as e:
-        logger.warning("保存发现报告失败: %s", e)
-        return None
-
-
-def _save_topn_json(reports_dir: Path, date_str: str, results) -> None:
-    """保存 Top N 结构化 JSON 到 reports_discovery/postmarket_YYYYMMDD_topn.json。"""
-    import json
-    topn = []
-    for i, r in enumerate(results, 1):
-        topn.append({
-            "rank": i,
-            "stock_code": r.stock_code,
-            "stock_name": r.stock_name,
-            "score": r.score,
-            "tech_score": getattr(r, "tech_score", 0.0),
-            "composite_score": getattr(r, "composite_score", r.score),
-            "rr_score": getattr(r, "rr_score", 0.0),
-            "market_score": getattr(r, "market_score", 0.0),
-            "sector_score": getattr(r, "sector_score", 0.0),
-            "volume_score": getattr(r, "volume_score", 0.0),
-            "position_score": getattr(r, "position_score", 0.0),
-            "formation_score": getattr(r, "formation_score", 0.0),
-            "sector": getattr(r, "sector", ""),
-            "factor_scores": getattr(r, "factor_scores", {}),
-            "factor_weights": getattr(r, "factor_weights", {}),
-            "reasons": getattr(r, "reasons", []),
-            "buy_price_low": getattr(r, "buy_price_low", None),
-            "buy_price_high": getattr(r, "buy_price_high", None),
-            "stop_loss": getattr(r, "stop_loss", None),
-            "take_profit_1": getattr(r, "take_profit_1", None),
-            "take_profit_2": getattr(r, "take_profit_2", None),
-            "discovered_at": getattr(r, "discovered_at", ""),
-            "price_at_discovery": getattr(r, "price_at_discovery", None),
-            "pct_chg": getattr(r, "change_pct", 0.0),
-        })
-    json_file = reports_dir / f"postmarket_{date_str}_topn.json"
-    json_file.write_text(json.dumps(topn, ensure_ascii=False, indent=2), encoding="utf-8")
-    logger.info("发现 TopN JSON 已保存: %s", json_file)
-
-
-def _sync_discovery_to_stock_list(results) -> None:
-    """将发现结果的 stock_code 写回 .env 的 STOCK_LIST。"""
-    try:
-        from src.services.system_config_service import SystemConfigService
-        codes = [r.stock_code for r in results]
-        merged = ",".join(codes)
-        SystemConfigService().apply_simple_updates([("STOCK_LIST", merged)])
-        logger.info("STOCK_LIST 已同步 %d 只发现候选到 .env", len(codes))
-    except Exception as e:
-        logger.warning("同步 STOCK_LIST 失败: %s", e)
-
-
 def _resolve_scheduled_stock_codes(stock_codes: Optional[List[str]]) -> Optional[List[str]]:
     """Scheduled runs should always read the latest persisted watchlist."""
     if stock_codes is not None:
@@ -2826,36 +2741,23 @@ def main(argv: Optional[List[str]] = None) -> int:
 
         # 模式: 仅股票发现
         if getattr(args, 'discover_only', False):
-            logger.info("模式: 仅股票发现（盘后）")
+            logger.info("模式: 盘后数据同步（不扫描、不分析）")
             from data_provider.tushare_fetcher import TushareFetcher
             from data_provider.akshare_fetcher import AkshareFetcher
-            from src.discovery.scanner import ensure_postmarket_scan
             from src.discovery.engine import is_trading_day
 
             if not is_trading_day():
-                logger.info("今日非 A 股交易日，跳过盘后发现")
+                logger.info("今日非 A 股交易日，跳过盘后数据同步")
                 raise _ModeExit(0)
 
             tushare_fetcher = TushareFetcher.get_instance()
             if not tushare_fetcher.is_available():
-                logger.error("Tushare 不可用，无法运行股票发现")
+                logger.error("Tushare 不可用，无法运行盘后数据同步")
                 return 1
 
-            cache, results, engine = ensure_postmarket_scan(
-                tushare_fetcher, AkshareFetcher(), force=True
-            )
-
-            if results:
-                report = engine.format_report(results, mode="postmarket")
-                logger.info("\n%s", report)
-                print(report)
-                _save_discovery_report(
-                    report, results,
-                    date_str=tushare_fetcher.get_trade_time(early_time="18:01", late_time="04:59"),
-                )
-                _sync_discovery_to_stock_list(results)
-            else:
-                logger.info("未发现符合条件的股票")
+            # 仅数据同步：全量 refresh_* 步骤，不做因子评分与扫描
+            from src.discovery.scanner import refresh_postmarket_data
+            refresh_postmarket_data(tushare_fetcher, AkshareFetcher())
 
             # ── ETF 数据更新 ──
             logger.info("更新 ETF 日线数据…")

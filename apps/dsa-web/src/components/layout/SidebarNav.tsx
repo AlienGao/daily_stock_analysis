@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react';
-import { Activity, ArrowUpRight, BarChart3, Brain, Compass, Database, Globe2, Home, Landmark, LogOut, PieChart, Search, Settings2, Sliders, TrendingUp, Users } from 'lucide-react';
+import { Activity, ArrowUpRight, BarChart3, Brain, Database, Globe2, Home, Landmark, LogOut, PieChart, Search, Settings2, Sliders, TrendingUp, Users } from 'lucide-react';
 import { NavLink } from 'react-router-dom';
 import { SCREENING_CONFIG_CHANGED_EVENT, SYSTEM_CONFIG_CHANGED_EVENT, screeningApi } from '../../api/screening';
 import { useAuth } from '../../contexts/AuthContext';
@@ -33,7 +33,6 @@ const NAV_ITEMS: NavItem[] = [
   { key: 'public-fund', label: '公募', to: '/public-fund', icon: Landmark },
   { key: 'simple-factor-backtest', label: '快测', to: '/simple-factor-backtest', icon: BarChart3 },
   { key: 'broker-recommend', label: '金股', to: '/broker-recommend', icon: TrendingUp },
-  { key: 'discovery', label: '寻股', to: '/discovery', icon: Compass, exact: true },
   { key: 'etf-new-highs', label: 'ETF', to: '/etf-new-highs', icon: PieChart },
   { key: 'new-highs', label: '新高', to: '/new-highs', icon: ArrowUpRight },
   // { key: 'factor-backtest', label: '因子', to: '/factor-backtest', icon: Activity },

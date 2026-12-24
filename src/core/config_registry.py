@@ -5561,20 +5561,6 @@ _FIELD_HELP_METADATA: Dict[str, Dict[str, Any]] = {
     # ------------------------------------------------------------------
     # Stock Discovery Engine
     # ------------------------------------------------------------------
-    "AUTO_DISCOVER": {
-        "title": "Auto Discover",
-        "description": "Enable stock auto-discovery engine. When enabled, the system discovers stocks automatically instead of using a fixed STOCK_LIST.",
-        "category": "discovery",
-        "data_type": "boolean",
-        "ui_control": "switch",
-        "is_sensitive": False,
-        "is_required": False,
-        "is_editable": True,
-        "default_value": "false",
-        "options": [],
-        "validation": {},
-        "display_order": 1,
-    },
     "AUTO_DISCOVER_COUNT": {
         "title": "Discover Count",
         "description": "Number of stocks to recommend per discovery run (1-50).",

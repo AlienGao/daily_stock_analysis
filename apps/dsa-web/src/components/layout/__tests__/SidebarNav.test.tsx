@@ -32,9 +32,8 @@ describe('SidebarNav', () => {
 
     expect(screen.getByRole('link', { name: '选股' })).toHaveAttribute('href', '/screening');
     const hrefs = screen.getAllByRole('link').map((link) => link.getAttribute('href'));
-    expect(hrefs.slice(0, 6)).toEqual([
+    expect(hrefs.slice(0, 5)).toEqual([
       '/',
-      '/discovery',
       '/hk-monitor',
       '/simple-factor-backtest',
       '/public-fund',

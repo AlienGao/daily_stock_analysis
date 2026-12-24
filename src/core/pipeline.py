@@ -590,9 +590,6 @@ class StockAnalysisPipeline:
             )
             self.social_sentiment_service = None
 
-        # R&D factor signals cache: batch-level, one discovery run shared across all stocks
-        self._factor_signals_cache: Dict[str, Dict[str, Any]] = {}
-
     def _emit_progress(self, progress: int, message: str) -> None:
         """Best-effort bridge from pipeline stages to task SSE progress."""
         callback = getattr(self, "progress_callback", None)
@@ -1189,10 +1186,6 @@ class StockAnalysisPipeline:
                         "concentration=%.1f%%, winner_rate=%.1f%% (要求 <15%% 且 >70%%)",
                         stock_name, code, chip_penalty, conc * 100, wr,
                     )
-
-            # Look up pre-computed discovery factor signals for this stock
-            # (attribute may be absent on partially-constructed instances)
-            factor_signals = getattr(self, "_factor_signals_cache", {}).get(code)
 
             # Step 5: 获取分析上下文（技术面数据）— 提前，在 agent/non-agent 分支前执行
             _daily_code = normalize_stock_code(code)
@@ -2394,10 +2387,6 @@ class StockAnalysisPipeline:
                 'trade_date': winner_data.get('trade_date'),
             }
 
-        # Discovery engine factor signals (R&D loop generated factors included)
-        if factor_signals:
-            enhanced['discovery_signals'] = factor_signals
-
         return enhanced
 
     def _attach_belong_boards_to_fundamental_context(
@@ -2805,9 +2794,6 @@ class StockAnalysisPipeline:
                 initial_context["winner_data"] = winner_data
             if tech_factors:
                 initial_context["tech_factors"] = tech_factors
-            if factor_signals:
-                initial_context["discovery_signals"] = factor_signals
-
             # Agent path: inject social sentiment as news_context so both
             # executor (_build_user_message) and orchestrator (ctx.set_data)
             # can consume it through the existing news_context channel
@@ -6206,50 +6192,6 @@ class StockAnalysisPipeline:
                 analysis_targets=analysis_targets,
             )
 
-    def _sync_top_discoveries(
-        self, stock_codes: List[str], tushare_fetcher
-    ) -> List[str]:
-        """从当天盘中/盘后扫描结果取 Top5，直接覆盖 .env STOCK_LIST。
-
-        Returns:
-            发现股列表（盘后优先，盘中补充），替换当次分析的 stock_codes
-        """
-        from datetime import date as _date
-
-        from src.storage import DatabaseManager
-        from src.services.system_config_service import SystemConfigService
-
-        trade_date = (
-            tushare_fetcher.get_trade_time(early_time="18:01", late_time="04:59")
-            or _date.today().strftime("%Y%m%d")
-        )
-        db = DatabaseManager()
-        post_codes = db.get_top_scan_results(trade_date, "postmarket", 5)
-        intra_codes = db.get_top_scan_results(trade_date, "intraday", 5)
-
-        if not post_codes and not intra_codes:
-            logger.debug("[DiscoverySync] 当日无扫描数据，跳过同步")
-            return stock_codes
-
-        # 盘后优先，盘中补充去重
-        merged = post_codes + [c for c in intra_codes if c not in post_codes]
-        if not merged:
-            return stock_codes
-
-        # 直接覆盖写入 .env
-        try:
-            SystemConfigService().apply_simple_updates(
-                [("STOCK_LIST", ",".join(merged))]
-            )
-            logger.info(
-                "[DiscoverySync] 已覆盖 STOCK_LIST: %d 只发现股: %s",
-                len(merged), ",".join(merged),
-            )
-        except Exception as e:
-            logger.warning("[DiscoverySync] 写入 .env 失败: %s", e)
-
-        return merged
-
     def _run_impl(
         self,
         stock_codes: Optional[List[str]] = None,
@@ -6271,161 +6213,10 @@ class StockAnalysisPipeline:
             self.config.refresh_stock_list()
             stock_codes = self.config.stock_list
 
-        # Factor signals: 由 auto_discover 填充（若开启），否则保持空字典
-        self._factor_signals_cache = {}
-
-        # Sync discovery Top5: 从当天盘中+盘后扫描结果中取 Top5，prepend 到 STOCK_LIST
-        if not dry_run:
-            _tf = self.fetcher_manager._get_tushare_fetcher()
-            if _tf and _tf.is_available():
-                try:
-                    stock_codes = self._sync_top_discoveries(stock_codes, _tf)
-                except Exception as e:
-                    logger.warning("[DiscoverySync] 同步发现 Top5 失败: %s", e)
-
-        # Auto-discovery: 盘后深度扫描 + 因子信号缓存 + 报告/回测/扩展列表
-        if getattr(self.config, 'auto_discover', False) and not dry_run:
-            tushare_fetcher = self.fetcher_manager._get_tushare_fetcher()
-            akshare_fetcher = self.fetcher_manager._get_akshare_fetcher()
-            if tushare_fetcher and tushare_fetcher.is_available():
-                try:
-                    from src.discovery.config import get_discovery_config
-                    from src.discovery.scanner import ensure_postmarket_scan
-                    discovery_config = get_discovery_config()
-
-                    # 统一扫描入口：ensure_postmarket_scan 内部处理 DB 缓存检查
-                    # 已扫描 → 直接读 DB（无 API 调用）；未扫描 → 全量刷新+扫描+落库
-                    cache, pm_results, pm_engine = ensure_postmarket_scan(
-                        tushare_fetcher, akshare_fetcher
-                    )
-                    self._factor_signals_cache = cache
-                    logger.info(
-                        "[Discovery] 因子信号缓存已加载: %d 只股票",
-                        len(self._factor_signals_cache),
-                    )
-
-                    # 获取 Top N 候选股
-                    discovered = pm_results
-                    engine = pm_engine
-                    discovered_codes: List[str] = []
-
-                    if discovered:
-                        discovered_codes = [
-                            r.stock_code for r in discovered[:discovery_config.auto_discover_count]
-                        ]
-                        logger.info("[Discovery] 本次新扫描: %d 只候选股", len(discovered))
-                    else:
-                        # DB 缓存命中 → 从 ScanResultPostmarket 取 Top N
-                        trade_date = (
-                            tushare_fetcher.get_trade_time(early_time="18:01", late_time="04:59")
-                            or date.today().strftime('%Y%m%d')
-                        )
-                        discovered_codes = DatabaseManager().get_top_scan_results(
-                            trade_date, "postmarket", discovery_config.auto_discover_count
-                        )
-                        logger.info(
-                            "[Discovery] 复用 DB 缓存的盘后 Top %d: %s",
-                            len(discovered_codes), ", ".join(discovered_codes),
-                        )
-
-                    if discovered_codes:
-                        logger.info(
-                            "[Discovery] 盘后发现 %d 只候选股: %s",
-                            len(discovered_codes),
-                            ", ".join(discovered_codes),
-                        )
-                        # 仅当本次新扫描时保存报告（需要 engine + discovered）
-                        if discovered and engine:
-                            discovery_run_id = str(uuid.uuid4())[:8]
-                            try:
-                                import json
-                                from datetime import date
-                                from pathlib import Path
-                                report = engine.format_report(discovered, mode="postmarket")
-                                reports_dir = Path(__file__).resolve().parent.parent.parent / "reports_discovery"
-                                reports_dir.mkdir(parents=True, exist_ok=True)
-                                date_str = (
-                                    tushare_fetcher.get_trade_time(early_time="00:00", late_time="18:00")
-                                    or date.today().strftime('%Y%m%d')
-                                )
-
-                                # 数据指纹：若与已有文件相同则跳过报告写入
-                                json_file = reports_dir / f"postmarket_{date_str}_topn.json"
-                                new_hash = engine._calc_factor_data_hash(
-                                    getattr(engine, '_factor_data_cache', {})
-                                ) if hasattr(engine, '_calc_factor_data_hash') else ""
-                                existing_hash = ""
-                                if json_file.exists():
-                                    try:
-                                        existing = json.loads(json_file.read_text(encoding="utf-8"))
-                                        existing_hash = existing[0].get("data_hash", "") if existing else ""
-                                    except Exception:
-                                        pass
-
-                                filepath = reports_dir / f"postmarket_{date_str}.md"
-                                if existing_hash != new_hash:
-                                    filepath.write_text(report, encoding="utf-8")
-                                    logger.info("[Discovery] 发现报告已保存: %s", filepath)
-                                else:
-                                    logger.info("[Discovery] 数据未变化，跳过报告写入（hash=%s）", new_hash)
-
-                                # 保存完整结构化 JSON（含 discovery_run_id，用于回测复盘）
-                                topn = []
-                                for i, r in enumerate(discovered, 1):
-                                    topn.append({
-                                        "rank": i,
-                                        "discovery_run_id": discovery_run_id,
-                                        "data_hash": new_hash,
-                                        "stock_code": r.stock_code,
-                                        "stock_name": r.stock_name,
-                                        "score": r.score,
-                                        "pct_chg": getattr(r, "change_pct", 0.0),
-                                        "sector": getattr(r, "sector", ""),
-                                        "factor_scores": getattr(r, "factor_scores", {}),
-                                        "reasons": getattr(r, "reasons", []),
-                                        "buy_price_low": getattr(r, "buy_price_low", None),
-                                        "buy_price_high": getattr(r, "buy_price_high", None),
-                                        "stop_loss": getattr(r, "stop_loss", None),
-                                        "take_profit_1": getattr(r, "take_profit_1", None),
-                                        "take_profit_2": getattr(r, "take_profit_2", None),
-                                    })
-                                json_file.write_text(json.dumps(topn, ensure_ascii=False, indent=2), encoding="utf-8")
-                                logger.info("[Discovery] TopN JSON 已保存: %s", json_file)
-
-                                # 回测闭环
-                                try:
-                                    from src.discovery.backtest import DiscoveryBacktest
-                                    bt = DiscoveryBacktest(tushare_fetcher)
-                                    summary = bt.compute(mode="postmarket")
-                                    if summary and summary.trade_records:
-                                        bt_md = self._format_backtest_summary_md(summary, date_str)
-                                        bt_file = reports_dir / f"postmarket_{date_str}_backtest.md"
-                                        bt_file.write_text(bt_md, encoding="utf-8")
-                                        logger.info("[Discovery] 回测报告已保存: %s", bt_file)
-                                except Exception as e:
-                                    logger.debug("[Discovery] 回测执行失败: %s", e)
-                            except Exception as e:
-                                logger.debug("[Discovery] 保存报告失败: %s", e)
-                        # 扩展当次分析的股票列表
-                        existing = set(stock_codes or [])
-                        new_codes = [c for c in discovered_codes if c not in existing]
-                        if new_codes:
-                            stock_codes = (list(stock_codes or []) if stock_codes else []) + new_codes
-                            logger.info(
-                                "[Discovery] 新增 %d 只到分析列表, 合并后共 %d 只",
-                                len(new_codes),
-                                len(stock_codes),
-                            )
-                        else:
-                            logger.info("[Discovery] 发现的股票均已在自选列表中")
-                    else:
-                        logger.info("[Discovery] 未发现符合条件的股票，继续分析现有自选股")
-                except Exception as e:
-                    logger.warning("[Discovery] 自动发现失败（不阻断主流程）: %s", e)
 
         if not stock_codes:
             logger.error(
-                "Watchlist not configured; please set STOCK_LIST in .env or enable AUTO_DISCOVER"
+                "Watchlist not configured; please set STOCK_LIST in .env"
             )
             return []
 
@@ -6788,7 +6579,6 @@ class StockAnalysisPipeline:
                 filepath = str(filepath)
                 self._last_local_report_path = filepath
                 logger.info(f"Decision dashboard daily report saved: {filepath}")
-                self._sync_env_categories_from_results(results)
                 return filepath
             self._last_local_report_error = "notifier returned empty report path"
             logger.error("Failed to save local report: notifier returned no report path")
@@ -6837,55 +6627,6 @@ class StockAnalysisPipeline:
         except Exception as exc:  # pragma: no cover - defensive fallback
             logger.error("Fallback report write failed: %s", exc)
             return None
-
-    def _sync_env_categories_from_results(self, results: List[AnalysisResult]) -> None:
-        """根据当次报告结果同步 .env 的 BUY/HOLD/LOOK/SELL 与 STOCK_LIST。"""
-        if not results:
-            return
-        try:
-            from src.services.system_config_service import SystemConfigService
-            from src.utils.rating_category import operation_advice_to_category
-
-            category_stocks: Dict[str, List[str]] = {
-                "BUY": [],
-                "HOLD": [],
-                "LOOK": [],
-                "SELL": [],
-            }
-            unmapped: set[str] = set()
-
-            for result in results:
-                advice = (getattr(result, "operation_advice", "") or "").strip()
-                category = operation_advice_to_category(advice, unmapped=unmapped)
-                category_stocks[category].append(getattr(result, "code", ""))
-
-            updates = []
-            for category in ("BUY", "HOLD", "LOOK", "SELL"):
-                stocks = sorted({code for code in category_stocks[category] if code})
-                updates.append((category, ",".join(stocks)))
-
-            config_service = SystemConfigService()
-            config_service.apply_simple_updates(updates)
-
-            buy_stocks = set(code for code in category_stocks["BUY"] if code)
-            hold_stocks = set(code for code in category_stocks["HOLD"] if code)
-            stock_list = ",".join(sorted(buy_stocks | hold_stocks))
-            config_service.apply_simple_updates([("STOCK_LIST", stock_list)])
-
-            logger.info(
-                "日报生成后已自动同步 .env 分类: BUY=%s HOLD=%s LOOK=%s SELL=%s",
-                len(buy_stocks),
-                len(hold_stocks),
-                len([c for c in category_stocks["LOOK"] if c]),
-                len([c for c in category_stocks["SELL"] if c]),
-            )
-            if unmapped:
-                logger.warning(
-                    "检测到未登记评级，已按 LOOK 归类: %s",
-                    ", ".join(sorted(unmapped)),
-                )
-        except Exception as exc:
-            logger.error("日报生成后自动同步 .env 分类失败: %s", exc)
 
     def _send_notifications(
         self,
@@ -7550,44 +7291,3 @@ class StockAnalysisPipeline:
             return self.notifier.generate_brief_report(results)
         return self.notifier.generate_dashboard_report(results)
 
-    @staticmethod
-    def _format_backtest_summary_md(summary, trade_date: str) -> str:
-        """格式化回测结果为 Markdown，用于追加到发现报告。"""
-        from src.discovery.backtest import BacktestSummary
-
-        lines = [
-            f"## 回测表现（{trade_date}）",
-            "",
-            "| 指标 | 值 |",
-            "|------|-----|",
-            f"| 初始资金 | {summary.initial_capital:,.0f} 元 |",
-            f"| 最终资金 | {summary.final_capital:,.0f} 元 |",
-            f"| 累计收益率 | {summary.cumulative_return*100:.2f}% |",
-            f"| 总盈利 | {summary.total_pnl:,.0f} 元 |",
-            f"| 胜率 | {summary.win_rate*100:.1f}% |",
-            f"| 交易次数 | {summary.total_trades} |",
-            f"| 交易天数 | {summary.total_days} |",
-            "",
-        ]
-
-        if summary.trade_records:
-            lines.append("### Top 收益个股")
-            lines.append("")
-            lines.append("| 股票 | 买入日期 | 买入价 | 卖出日期 | 卖出价 | 收益率 |")
-            lines.append("|------|----------|--------|----------|--------|--------|")
-
-            # 按收益率排序，取前5
-            sorted_trades = sorted(
-                summary.trade_records,
-                key=lambda t: t.return_pct,
-                reverse=True,
-            )
-            for t in sorted_trades[:5]:
-                lines.append(
-                    f"| {t.stock_name}({t.stock_code}) | {t.buy_date} | "
-                    f"{t.buy_price:.2f} | {t.sell_date} | {t.sell_price:.2f} | "
-                    f"{t.return_pct*100:.2f}% |"
-                )
-            lines.append("")
-
-        return "\n".join(lines)

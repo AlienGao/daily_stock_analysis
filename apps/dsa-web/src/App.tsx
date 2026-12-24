@@ -23,8 +23,6 @@ const SettingsPage = lazy(() => import('./pages/SettingsPage'));
 const LoginPage = lazy(() => import('./pages/LoginPage'));
 const NotFoundPage = lazy(() => import('./pages/NotFoundPage'));
 const ChatPage = lazy(() => import('./pages/ChatPage'));
-const DiscoveryPage = lazy(() => import('./pages/DiscoveryPage'));
-const FactorBacktestPage = lazy(() => import('./pages/FactorBacktestPage'));
 const FactorTuningPage = lazy(() => import('./pages/FactorTuningPage'));
 const LightGBMPage = lazy(() => import('./pages/LightGBMPage'));
 const BrokerRecommendPage = lazy(() => import('./pages/BrokerRecommendPage'));
@@ -101,8 +99,6 @@ const AppContent: React.FC = () => {
 const routeChildren = [
   { path: '/', element: <HomePage /> },
   { path: '/chat', element: <ChatPage /> },
-  { path: '/discovery', element: <DiscoveryPage /> },
-  { path: '/factor-backtest', element: <FactorBacktestPage /> },
   { path: '/simple-factor-backtest', element: <SimpleFactorBacktestPage /> },
   { path: '/factor-tuning', element: <FactorTuningPage /> },
   { path: '/lgb', element: <LightGBMPage /> },

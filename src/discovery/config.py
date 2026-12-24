@@ -55,10 +55,7 @@ class DiscoveryConfig:
     所有字段从环境变量读取，带合理默认值。
     """
 
-    # --- 自动发现开关 ---
-    auto_discover: bool = field(
-        default_factory=lambda: _env_bool("AUTO_DISCOVER", False)
-    )
+    # --- 自动发现数量 ---
     auto_discover_count: int = field(
         default_factory=lambda: _env_int("AUTO_DISCOVER_COUNT", 10)
     )
@@ -292,7 +289,6 @@ class DiscoveryConfig:
     def env_config_keys() -> List[str]:
         """返回所有环境变量键名，用于 .env.example 同步和 WebUI 配置。"""
         return [
-            "AUTO_DISCOVER",
             "AUTO_DISCOVER_COUNT",
             # --- 盘中权重 ---
             "DISCOVER_WEIGHT_SECTOR",
