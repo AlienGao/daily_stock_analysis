@@ -652,14 +652,14 @@ export type TopMoverItem = {
   segs_total: number;
 };
 
-/** [start, end] 区间内 A 股上升段累计涨幅从高到低前 limit 名（机会风险面板 Top 榜） */
-export async function fetchTopMovers(start: string, end: string, limit = 30, signal?: AbortSignal): Promise<TopMoverItem[]> {
-  const resp = await apiClient.get<{ items: TopMoverItem[] }>('/api/v1/market/top-movers', {
-    params: { start, end, market: 'A', limit },
+/** [start, end] 区间内上升段累计涨幅 Top 榜（机会风险面板）：items=A股，hkItems=港股通 */
+export async function fetchTopMovers(start: string, end: string, limit = 30, signal?: AbortSignal): Promise<{ items: TopMoverItem[]; hkItems: TopMoverItem[] }> {
+  const resp = await apiClient.get<{ items: TopMoverItem[]; hk_items: TopMoverItem[] }>('/api/v1/market/top-movers', {
+    params: { start, end, market: 'A', limit, hk_limit: 10 },
     timeout: 300_000, // 冷缓存下板块重算抢占 CPU，top-movers 可能被拖慢
     signal,
   });
-  return resp.data.items ?? [];
+  return { items: resp.data.items ?? [], hkItems: resp.data.hk_items ?? [] };
 }
 
 // ── 行业 KDJ 评分（行业仓位 tab 展开行） ──

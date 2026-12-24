@@ -131,6 +131,19 @@ interface FavRow {
   pct?: number | null;
 }
 
+// 默认排序：无数据排最后 → 亏损时段少者优先 → 三板块上升段收益均值降序（收藏列表与 Top 榜共用）
+const favRowDefaultCmp = (x: FavRow, y: FavRow): number => {
+  const nx = x.segTotal === 0 ? 1 : 0;
+  const ny = y.segTotal === 0 ? 1 : 0;
+  if (nx !== ny) return nx - ny;
+  if (x.lossTotal !== y.lossTotal) return x.lossTotal - y.lossTotal;
+  const avgRise = (r: FavRow) => {
+    const vals = FAV_BOARDS.map((b) => r.cells[b]?.rise).filter((v): v is number => v != null);
+    return vals.length ? vals.reduce((a, b) => a + b, 0) / vals.length : -Infinity;
+  };
+  return avgRise(y) - avgRise(x);
+};
+
 // 各板块在窗口内的之字分段（上升段 + 下降段），只随窗口变化，不随个股重复计算
 type BoardSegInfo = {
   bpts: KdjBreadthPoint[]; iStart: number; iEnd: number;
@@ -711,27 +724,17 @@ const OpportunityRiskPanel: React.FC = () => {
     const rows = favorites.map((f) => buildFavRow(f, boardSegsMemo, (k) => favSeriesCacheRef.current.get(k), segMode));
     // 默认排序：亏损时段少者优先（无数据排最后）；亏损时段相同再按三板块上升段收益均值降序。
     // 点击列头仍可按单列排序
-    const avgRise = (r: FavRow) => {
-      const vals = FAV_BOARDS.map((b) => r.cells[b]?.rise).filter((v): v is number => v != null);
-      return vals.length ? vals.reduce((a, b) => a + b, 0) / vals.length : -Infinity;
-    };
-    const noData = (r: FavRow) => r.segTotal === 0;
-    return rows.sort((x, y) => {
-      const nx = noData(x) ? 1 : 0;
-      const ny = noData(y) ? 1 : 0;
-      if (nx !== ny) return nx - ny;
-      if (x.lossTotal !== y.lossTotal) return x.lossTotal - y.lossTotal;
-      return avgRise(y) - avgRise(x);
-    });
+    return rows.sort(favRowDefaultCmp);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [favorites, favTableTick, boardSegsMemo, segMode]);
 
-  // ── 区间涨幅 Top 榜（A 股 · 排除已收藏）：展示在收藏列表下方 ──
+  // ── 区间涨幅 Top 榜（A 股 Top 7 + 港股通 Top 3 · 排除已收藏）：展示在收藏列表下方 ──
   const [topStocks, setTopStocks] = useState<FavStock[]>([]);
+  const [topHkStocks, setTopHkStocks] = useState<FavStock[]>([]);
   const [topPctMap, setTopPctMap] = useState<Record<string, number>>({});
   const [topLoading, setTopLoading] = useState(false);
 
-  // 打开抽屉且展示窗口变化（防抖 800ms）时拉取区间 A 股涨幅 Top 榜，并补拉缺失的个股序列
+  // 打开抽屉且展示窗口变化（防抖 800ms）时拉取区间涨幅 Top 榜（A 股 + 港股通），并补拉缺失的个股序列
   useEffect(() => {
     if (!favDrawerOpen || !pts.length) return;
     const winStart = pts[effStart]?.date;
@@ -743,20 +746,26 @@ const OpportunityRiskPanel: React.FC = () => {
     const timer = setTimeout(() => {
       setTopLoading(true);
       fetchTopMovers(winStart, winEnd, 30)
-        .then((items) => {
+        .then(({ items, hkItems }) => {
           const map: Record<string, number> = {};
           const stocks: FavStock[] = [];
+          const hkStocks: FavStock[] = [];
           for (const it of items) {
-            map[it.code] = it.pct;
+            map[`A:${it.code}`] = it.pct;
             stocks.push({ code: it.code, market: 'A', name: it.name ?? it.code, addedAt: 0 });
+          }
+          for (const it of hkItems) {
+            map[`HK:${it.code}`] = it.pct;
+            hkStocks.push({ code: it.code, market: 'HK', name: it.name ?? it.code, addedAt: 0 });
           }
           setTopPctMap(map);
           setTopStocks(stocks);
+          setTopHkStocks(hkStocks);
           void (async () => {
-            await Promise.all(stocks.map(async (s) => {
+            await Promise.all([...stocks, ...hkStocks].map(async (s) => {
               const key = `${s.market}:${s.code}`;
               if (favSeriesCacheRef.current.has(key)) return;
-              try { favSeriesCacheRef.current.set(key, await fetchStockPeriodSeries(s.code, fullStart, fullEnd, 'A')); } catch { /* 静默 */ }
+              try { favSeriesCacheRef.current.set(key, await fetchStockPeriodSeries(s.code, fullStart, fullEnd, s.market)); } catch { /* 静默 */ }
             }));
             setFavTableTick((t) => t + 1);
           })();
@@ -768,19 +777,18 @@ const OpportunityRiskPanel: React.FC = () => {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [favDrawerOpen, pts, effStart, effEnd]);
 
-  // Top 榜行：与收藏行同一套分段收益算法，按区间累计涨幅降序，已收藏的排除
+  // Top 榜行：A 股前 7 + 港股通前 3（各排除已收藏），默认排序与收藏列表一致（亏损时段少者优先）
   const topRows = useMemo<FavRow[]>(() => {
     const favKeys = new Set(favorites.map((f) => `${f.market}:${f.code}`));
-    const rows = topStocks
-      .filter((s) => !favKeys.has(`${s.market}:${s.code}`))
-      .slice(0, 10)
-      .map((s) => {
-        const r = buildFavRow(s, boardSegsMemo, (k) => favSeriesCacheRef.current.get(k), segMode);
-        r.pct = topPctMap[s.code] ?? null;
-        return r;
-      });
-    return rows.sort((x, y) => (y.pct ?? -Infinity) - (x.pct ?? -Infinity));
-  }, [topStocks, topPctMap, favorites, boardSegsMemo, segMode, favTableTick]);
+    const build = (s: FavStock) => {
+      const r = buildFavRow(s, boardSegsMemo, (k) => favSeriesCacheRef.current.get(k), segMode);
+      r.pct = topPctMap[`${s.market}:${s.code}`] ?? null;
+      return r;
+    };
+    const aRows = topStocks.filter((s) => !favKeys.has(`A:${s.code}`)).slice(0, 7).map(build);
+    const hkRows = topHkStocks.filter((s) => !favKeys.has(`HK:${s.code}`)).slice(0, 3).map(build);
+    return [...aRows, ...hkRows].sort(favRowDefaultCmp);
+  }, [topStocks, topHkStocks, topPctMap, favorites, boardSegsMemo, segMode, favTableTick]);
 
   const option = useMemo(() => {
     if (!data || !pts.length) return null;
@@ -1351,7 +1359,7 @@ const OpportunityRiskPanel: React.FC = () => {
             期间范围与主图展示区间同步：{pts[effStart]?.date ?? '--'} ~ {pts[effEnd]?.date ?? '--'}，拖动底部滚动条或切换时间范围自动重算。
             <span style={{ color: GOLD }}>★</span> 标记该个股上升段收益最高的板块模式。
             亏损时段 = 各板块当前分段模式（{segMode === 'fall' ? '下降' : '上升'}段）中个股段收益为负的时段数，与主图卡片口径一致；默认亏损时段少者优先，同数按三板块上升段收益均值降序。
-            下方 Top 10 按全市场上升段累计涨幅（段内首末后复权收盘复利，段覆盖 ≥80%）排名，与「全市场」列同口径。
+            下方 Top 10 = A 股前 7 名 + 港股通前 3 名（各排除已收藏），入选按全市场上升段累计涨幅（段内首末收盘复利，段覆盖 ≥80%），默认排序与收藏列表一致（亏损时段少者优先）；港股用原始收盘价（无复权）。
           </div>
           <Table<FavRow>
             size="small"
@@ -1387,7 +1395,7 @@ const OpportunityRiskPanel: React.FC = () => {
           />
           {/* 区间涨幅 Top 榜（A 股 · 排除已收藏），列结构与收藏列表一致 */}
           <div className="mt-3 flex items-center gap-2 text-[11px] font-medium text-secondary-text">
-            上升段累计涨幅 Top 10（A 股 · 不含已收藏）
+            上升段累计涨幅 Top 10（A 股 Top 7 + 港股通 Top 3 · 不含已收藏）
             {topLoading && <Loader2 className="h-3 w-3 animate-spin text-tertiary-text" />}
           </div>
           <Table<FavRow>

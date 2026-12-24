@@ -4233,7 +4233,8 @@ def get_top_movers(
     start: str = Query(..., description="开始日期 YYYY-MM-DD"),
     end: str = Query(..., description="结束日期 YYYY-MM-DD"),
     market: str = Query("A", description="目前仅支持 A（A股全市场）"),
-    limit: int = Query(20, ge=1, le=50, description="返回条数"),
+    limit: int = Query(20, ge=1, le=50, description="A股返回条数"),
+    hk_limit: int = Query(10, ge=0, le=50, description="港股通返回条数"),
     min_seg_ratio: float = Query(0.8, ge=0.0, le=1.0, description="最少覆盖上升段比例（过滤新股/长期停牌）"),
 ):
     """返回 [start, end] 区间内 A 股「上升段累计涨幅」（全市场风险曲线上升段，段内首末后复权收盘复利）从高到低前 limit 名。
@@ -4323,6 +4324,24 @@ def get_top_movers(
             " WHERE s.date >= :a AND s.date <= :b AND s.close IS NOT NULL"
             " AND s.code GLOB '[0-9][0-9][0-9][0-9][0-9][0-9]'"),
             {"a": start, "b": end}).fetchall()
+
+        # 港股通：最新快照成份集 + 港股日线窗口数据（trade_date 为 YYYYMMDD，无复权因子）
+        hk_start8, hk_end8 = start.replace("-", ""), end.replace("-", "")
+        latest_comp = conn.execute(text("SELECT MAX(trade_date) FROM hk_ggt_component")).scalar()
+        hk_comp: dict[str, str] = {}
+        hk_names: dict[str, str] = {}
+        if latest_comp:
+            for r in conn.execute(text(
+                "SELECT hk_code, name FROM hk_ggt_component WHERE trade_date = :d"),
+                {"d": latest_comp}).fetchall():
+                code = str(r[0])
+                hk_comp[code] = str(r[1] or "")
+                if r[1]:
+                    hk_names[code] = str(r[1])
+        hk_rows = conn.execute(text(
+            "SELECT hk_code, trade_date, close FROM hk_stock_daily"
+            " WHERE trade_date >= :a AND trade_date <= :b AND close IS NOT NULL"),
+            {"a": hk_start8, "b": hk_end8}).fetchall()
         session.commit()
 
     import pandas as _pd
@@ -4331,15 +4350,12 @@ def get_top_movers(
     df["ac"] = df["close"].astype(float) * df["adj_factor"]
     df = df.sort_values(["code", "date"], kind="stable")
 
-    total_segs = len(segs)
-    items: list[TopMoverItem] = []
-    if total_segs:
-        import math as _math
-        min_valid = max(1, _math.ceil(min_seg_ratio * total_segs) if min_seg_ratio > 0 else 1)
-        prod = _pd.Series(1.0, index=df["code"].unique())
+    def _compound_top(frame: "_pd.DataFrame", seg_list, min_valid: int, top_limit: int):
+        """段内首末 ac 复利 → (pct, valid) 两个 Series，截取前 top_limit 名。"""
+        prod = _pd.Series(1.0, index=frame["code"].unique())
         valid = _pd.Series(0, index=prod.index)
-        for seg_a, seg_b in segs:
-            sub = df[(df["date"] >= seg_a) & (df["date"] <= seg_b)]
+        for seg_a, seg_b in seg_list:
+            sub = frame[(frame["date"] >= seg_a) & (frame["date"] <= seg_b)]
             if sub.empty:
                 continue
             g = sub.groupby("code")["ac"]
@@ -4350,7 +4366,18 @@ def get_top_movers(
             valid = valid.add(ok.astype(int), fill_value=0)
         pct = ((prod - 1.0) * 100.0).round(2)
         pick = (valid[valid >= min_valid]).index
-        top = pct.loc[pick].sort_values(ascending=False).head(limit)
+        top = pct.loc[pick].sort_values(ascending=False).head(top_limit)
+        return top, valid.loc[top.index]
+
+    total_segs = len(segs)
+    items: list[TopMoverItem] = []
+    hk_items: list[TopMoverItem] = []
+    import math as _math
+    if total_segs:
+        min_valid = max(1, _math.ceil(min_seg_ratio * total_segs) if min_seg_ratio > 0 else 1)
+
+        # A 股 Top
+        top, valid = _compound_top(df, segs, min_valid, limit)
         names: dict = {}
         codes = [str(c) for c in top.index]
         with db.get_session() as session:
@@ -4369,8 +4396,26 @@ def get_top_movers(
             items.append(TopMoverItem(
                 code=str(c),
                 name=names.get(str(c)),
-                pct=float(pct.loc[c]),
+                pct=float(top.loc[c]),
                 days=int(valid.loc[c]),
                 segs_total=total_segs,
             ))
-    return TopMoversResponse(start=start, end=end, items=items)
+
+        # 港股通 Top（同一套上升段，段内首末原始收盘复利；无复权因子）
+        if hk_limit > 0 and hk_comp and hk_rows:
+            hk_df = _pd.DataFrame(hk_rows, columns=["code", "date", "close"])
+            hk_df = hk_df[hk_df["code"].isin(hk_comp.keys())]
+            if not hk_df.empty:
+                hk_df["ac"] = hk_df["close"].astype(float)
+                hk_df = hk_df.sort_values(["code", "date"], kind="stable")
+                hk_segs = [(a.replace("-", ""), b.replace("-", "")) for a, b in segs]
+                hk_top, hk_valid = _compound_top(hk_df, hk_segs, min_valid, hk_limit)
+                for c in [str(x) for x in hk_top.index]:
+                    hk_items.append(TopMoverItem(
+                        code=str(c),
+                        name=hk_names.get(str(c)),
+                        pct=float(hk_top.loc[c]),
+                        days=int(hk_valid.loc[c]),
+                        segs_total=total_segs,
+                    ))
+    return TopMoversResponse(start=start, end=end, items=items, hk_items=hk_items)

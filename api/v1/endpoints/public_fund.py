@@ -2600,8 +2600,39 @@ _NAV_DRIFT_MAX_WTOTAL = 1.05  # 披露权重合计（小数）>105% 为坏数据
 _NAV_DRIFT_MIN_COVERAGE = 0.5  # 行情覆盖率（匹配权重/披露权重）低于 50% 的当日不计
 
 
+def _drift_load_db(nav_date_str: str):
+    """从 fund_drift_stat 表读取指定锚点净值日的漂移统计（重启后兜底）。"""
+    try:
+        from src.storage import FundDriftStat
+
+        db = DatabaseManager()
+        with db.get_session() as session:
+            rows = session.query(FundDriftStat).filter(FundDriftStat.nav_date == nav_date_str).all()
+        if not rows:
+            return None
+        return {r.ts_code: {"cnt": r.cnt, "days": r.days} for r in rows}
+    except Exception:
+        logger.warning("fund_drift_stat 读取失败，跳过落库兜底", exc_info=True)
+        return None
+
+
+def _drift_save_db(nav_date_str: str, counts: dict) -> None:
+    """漂移统计覆盖写入 fund_drift_stat（按锚点净值日整批替换）。"""
+    from src.storage import FundDriftStat
+
+    db = DatabaseManager()
+    with db.get_session() as session:
+        session.query(FundDriftStat).filter(FundDriftStat.nav_date == nav_date_str).delete()
+        session.bulk_save_objects([
+            FundDriftStat(nav_date=nav_date_str, ts_code=str(code),
+                          cnt=int(d.get("cnt") or 0), days=int(d.get("days") or 0))
+            for code, d in counts.items()
+        ])
+        session.commit()
+
+
 def _nav_drift_rebuild_async(cache_key: str) -> None:
-    """后台重建收益漂移统计（幂等：重建中则跳过）。"""
+    """后台重建收益漂移统计（幂等：重建中则跳过）；完成后落库 + 更新内存缓存。"""
     if not _NAV_DRIFT_REBUILD_LOCK.acquire(blocking=False):
         return
 
@@ -2612,7 +2643,12 @@ def _nav_drift_rebuild_async(cache_key: str) -> None:
                 counts = _nav_drift_counts(session)
             _NAV_DRIFT_CACHE.clear()
             _NAV_DRIFT_CACHE[cache_key] = (time.time(), counts)
-            logger.info("基金收益漂移统计后台重建完成（%d 只，净值日 %s）", len(counts), cache_key)
+            try:
+                _drift_save_db(cache_key, counts)
+                logger.info("基金收益漂移统计后台重建完成并落库（%d 只，净值日 %s）", len(counts), cache_key)
+            except Exception:
+                logger.warning("基金收益漂移统计落库失败（内存缓存已更新）", exc_info=True)
+                logger.info("基金收益漂移统计后台重建完成（%d 只，净值日 %s）", len(counts), cache_key)
         except Exception as exc:
             logger.warning("基金收益漂移统计后台重建失败: %s", exc)
         finally:
@@ -3060,8 +3096,8 @@ def get_nav_overview(
             or _kw_match_pinyin(kw, r.get("name"))
         ]
 
-    # 收益漂移统计（近一年 |实际−估算|>2% 天数）：独立缓存 + 后台重建；
-    # 未命中时先用旧数据（如有）兜底并触发后台计算，本次该列暂空
+    # 收益漂移统计（近一年 |实际−估算|>2% 天数）：L1 内存缓存 → L2 fund_drift_stat 落库兜底；
+    # 都未命中时触发后台重建（完成后落库），本次该列暂空
     drift_map: dict[str, dict[str, int]] = {}
     drift_cached = _NAV_DRIFT_CACHE.get(cache_key)
     if drift_cached is not None and time.time() - drift_cached[0] < _NAV_DRIFT_CACHE_TTL:
@@ -3069,6 +3105,12 @@ def get_nav_overview(
     else:
         if _NAV_DRIFT_CACHE:
             drift_map = _NAV_DRIFT_CACHE[max(_NAV_DRIFT_CACHE)][1]  # key 即净值日，取最新
+        else:
+            db_map = _drift_load_db(cache_key)
+            if db_map is not None:
+                drift_map = db_map
+                # 回填 L1，避免每次请求都读表；后续由异步重建刷新
+                _NAV_DRIFT_CACHE[cache_key] = (time.time(), db_map)
         _nav_drift_rebuild_async(cache_key)
 
     # 综合评分（0-100）：近 1 年收益分位 ×60% + (100 − 漂移次数分位) ×40%。

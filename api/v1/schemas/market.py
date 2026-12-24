@@ -965,3 +965,4 @@ class TopMoversResponse(BaseModel):
     start: str
     end: str
     items: List[TopMoverItem] = []
+    hk_items: List[TopMoverItem] = Field(default=[], description="港股通成份上升段累计涨幅排名（hk_stock_daily 收盘，无复权）")

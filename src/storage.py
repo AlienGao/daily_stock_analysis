@@ -2362,6 +2362,28 @@ class PublicFundNav(Base):
         }
 
 
+class FundDriftStat(Base):
+    """基金收益漂移统计（基金全量列持久化）。
+
+    近一年 |实际收益 − 持仓估算收益| > 2% 的天数统计结果，按统计锚点净值日落库。
+    后端重启后直接读表兜底（内存缓存冷启动需 7-8 分钟重建），异步重建完成后覆盖刷新。
+    """
+
+    __tablename__ = 'fund_drift_stat'
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    nav_date = Column(String(10), nullable=False, index=True)  # 统计锚点净值日 YYYY-MM-DD
+    ts_code = Column(String(12), nullable=False)               # 基金主代码（A/C 份额归并）
+    cnt = Column(Integer, nullable=False, default=0)           # 漂移超阈值天数
+    days = Column(Integer, nullable=False, default=0)          # 参与统计天数（净值已披露且覆盖率≥50%）
+    computed_at = Column(DateTime, default=datetime.now)
+
+    __table_args__ = (
+        UniqueConstraint('nav_date', 'ts_code', name='uix_fds_nav_date_ts_code'),
+        Index('ix_fds_nav_date_ts', 'nav_date', 'ts_code'),
+    )
+
+
 class IndustryMarginDaily(Base):
     """行业融资余额（按同花顺行业聚合，日线）。
 

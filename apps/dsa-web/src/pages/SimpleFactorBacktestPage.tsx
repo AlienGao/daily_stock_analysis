@@ -28,6 +28,19 @@ function pct(v: number): string {
   return `${(v * 100).toFixed(2)}%`;
 }
 
+// VIX 右侧刻度：20/30/40 按恐慌级别着色（与分界参考线同色系）
+function VixRightTick(props: { x?: number; y?: number; payload?: { value?: number | string } }) {
+  const x = Number(props.x ?? 0);
+  const y = Number(props.y ?? 0);
+  const v = Number(props.payload?.value ?? 0);
+  const color = v >= 40 ? '#dc2626' : v >= 30 ? '#f87171' : '#facc15';
+  return (
+    <text x={x + 4} y={y} dy={3} fill={color} fontSize={11} fontWeight={600} textAnchor="start">
+      {v}
+    </text>
+  );
+}
+
 const CAPITAL_COLORS = ['#22c55e', '#3b82f6', '#f59e0b', '#8b5cf6', '#ef4444'];
 
 const FACTOR_LABELS: Record<string, string> = {
@@ -854,6 +867,14 @@ const SimpleFactorBacktestPage: React.FC = () => {
     return vixCurve.filter((p) => p.date >= startDate && p.date <= endDate);
   }, [vixCurve, brushRange, chartData]);
 
+  // VIX 轴域（左右两轴共用同一 domain，保证右侧 20/30/40 刻度与分界参考线对齐）
+  const vixDomain = useMemo<[number, number]>(() => {
+    const vals = visibleVixData.map((d) => Number(d.close)).filter((v) => Number.isFinite(v));
+    const min = vals.length ? Math.floor(Math.min(...vals) - 2) : 0;
+    const max = vals.length ? Math.max(45, Math.ceil(Math.max(...vals) + 2)) : 50;
+    return [min, max];
+  }, [visibleVixData]);
+
 
   // VIX 恐慌标记：单日涨幅 ≥15%、首次突破 30/40，叠加手工历史事件表（日期 YYYYMMDD）
   // desc 为事件背景/数值上下文，悬停时显示在事件名下方
@@ -971,6 +992,15 @@ const SimpleFactorBacktestPage: React.FC = () => {
     const hd = Number(summaryPeriod);
     return result.trade_records.filter((t) => t.hold_days === hd);
   }, [result, summaryPeriod]);
+
+  // 交易记录分页：默认展示最新一页（回测结果或持有期变化时自动跳到末页）
+  const [tradePage, setTradePage] = useState(1);
+  const [tradePageSize, setTradePageSize] = useState(100);
+  useEffect(() => {
+    if (displayTrades.length === 0) return;
+    setTradePage(Math.max(1, Math.ceil(displayTrades.length / tradePageSize)));
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [displayTrades]);
 
   // 按个股汇总已平仓盈亏，取贡献 Top5
   const topContributionStocks = useMemo(() => {
@@ -1747,8 +1777,20 @@ const SimpleFactorBacktestPage: React.FC = () => {
                         tickFormatter={(v: string) => v.slice(5)}
                       />
                       <YAxis
+                        width={36}
                         tick={{ fontSize: 11, fill: '#888' }}
-                        domain={['auto', (dataMax: number) => Math.max(45, dataMax)]}
+                        domain={vixDomain}
+                      />
+                      {/* 右侧刻度轴：20/30/40 恐慌分界，与左侧同 domain 保证对齐；加宽让曲线整体左移给文字留位 */}
+                      <YAxis
+                        yAxisId="vix-right"
+                        orientation="right"
+                        width={48}
+                        domain={vixDomain}
+                        ticks={[20, 30, 40]}
+                        tick={<VixRightTick />}
+                        axisLine={false}
+                        tickLine={false}
                       />
                       <Tooltip
                         cursor={{ stroke: '#3b3b52' }}
@@ -1793,25 +1835,25 @@ const SimpleFactorBacktestPage: React.FC = () => {
                           );
                         }}
                       />
-                      {/* 恐慌程度分界参考线：20 = 担忧 / 30 = 恐慌 */}
+                      {/* 恐慌程度分界参考线：20 = 担忧 / 30 = 恐慌 / 40 = 极度恐慌（数值见右侧刻度） */}
                       <ReferenceLine
                         y={20}
                         stroke="#facc15"
                         strokeDasharray="4 4"
-                        label={{ value: '20', position: 'right', fill: '#facc15', fontSize: 11 }}
+                        label={{ value: '担忧 20', position: 'right', fill: '#facc15', fontSize: 11 }}
                       />
                       <ReferenceLine
                         y={30}
                         stroke="#f87171"
                         strokeDasharray="4 4"
-                        label={{ value: '30', position: 'right', fill: '#f87171', fontSize: 11 }}
+                        label={{ value: '恐慌 30', position: 'right', fill: '#f87171', fontSize: 11 }}
                       />
                       <ReferenceLine
                         y={40}
                         stroke="#dc2626"
                         strokeDasharray="4 4"
                         strokeWidth={1.5}
-                        label={{ value: '40 极度恐慌', position: 'right', fill: '#dc2626', fontSize: 11 }}
+                        label={{ value: '极度恐慌 40', position: 'right', fill: '#dc2626', fontSize: 11 }}
                       />
                       {/* 当前区间历史点位 3% 分位线 */}
                       {vixPct3 != null && (
@@ -1820,7 +1862,7 @@ const SimpleFactorBacktestPage: React.FC = () => {
                           stroke="#22d3ee"
                           strokeDasharray="2 4"
                           label={{
-                            value: `3%分位 ${vixPct3.toFixed(2)}`,
+                            value: `3% ${vixPct3.toFixed(2)}`,
                             position: 'right',
                             fill: '#22d3ee',
                             fontSize: 11,
@@ -1937,7 +1979,13 @@ const SimpleFactorBacktestPage: React.FC = () => {
                     rowKey={(r) => `${r.trade_date}_${r.stock_code}_${r.hold_days}`}
                     size="small"
                     scroll={{ y: 640 }}
-                    pagination={{ pageSize: 100, showSizeChanger: true, showTotal: (t) => `共 ${t} 条` }}
+                    pagination={{
+                      current: tradePage,
+                      pageSize: tradePageSize,
+                      showSizeChanger: true,
+                      showTotal: (t) => `共 ${t} 条`,
+                      onChange: (p, ps) => { setTradePage(p); setTradePageSize(ps); },
+                    }}
                     expandable={{
                       expandedRowKeys: expandedKey ? [expandedKey] : [],
                       onExpand: (expanded, record) => setExpandedKey(expanded ? `${record.trade_date}_${record.stock_code}_${record.hold_days}` : ''),
