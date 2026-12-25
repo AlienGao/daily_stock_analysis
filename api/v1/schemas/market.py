@@ -583,6 +583,46 @@ class VixCurveResponse(BaseModel):
     points: List[VixCurvePoint] = Field(default_factory=list)
 
 
+class IndexOverlayPoint(BaseModel):
+    t: int  # 相对启动日的交易日偏移（启动日=0，向前为负）
+    date: str
+    close: float
+    pct: float  # 相对窗口起点（T-150）收盘涨跌幅 %
+
+
+class IndexOverlayEvent(BaseModel):
+    name: str
+    date: str
+    t: int
+    close: float
+
+
+class IndexOverlayWindow(BaseModel):
+    key: str  # "519" | "924"
+    name: str
+    color: str
+    event_date: str  # 启动日
+    points: List[IndexOverlayPoint] = Field(default_factory=list)
+    events: List[IndexOverlayEvent] = Field(default_factory=list)
+
+
+class IndexOverlayStats(BaseModel):
+    win519_days: int
+    win924_days: int
+    start519: float
+    start924: float
+    peak519: IndexOverlayPoint
+    peak924: IndexOverlayPoint
+    last924: IndexOverlayPoint
+
+
+class IndexOverlayResponse(BaseModel):
+    as_of: str  # 数据最新交易日 YYYY-MM-DD
+    total_days: int  # 上证指数总交易日数
+    windows: List[IndexOverlayWindow] = Field(default_factory=list)
+    stats: IndexOverlayStats
+
+
 class MvKlinePoint(BaseModel):
     date: str
     open: float

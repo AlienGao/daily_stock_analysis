@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react';
-import { Activity, ArrowUpRight, BarChart3, Brain, Database, Globe2, Home, Landmark, LogOut, PieChart, Search, Settings2, Sliders, TrendingUp, Users } from 'lucide-react';
+import { Activity, ArrowUpRight, BarChart3, Brain, Database, Globe2, Home, Landmark, LineChart, LogOut, PieChart, Search, Settings2, Sliders, TrendingUp, Users } from 'lucide-react';
 import { NavLink } from 'react-router-dom';
 import { SCREENING_CONFIG_CHANGED_EVENT, SYSTEM_CONFIG_CHANGED_EVENT, screeningApi } from '../../api/screening';
 import { useAuth } from '../../contexts/AuthContext';
@@ -29,6 +29,7 @@ type NavItem = {
 
 const NAV_ITEMS: NavItem[] = [
   { key: 'home', labelKey: 'layout.nav.home', to: '/', icon: Home, exact: true },
+  { key: 'market-overlay', label: '行情对比', to: '/market-overlay', icon: LineChart },
   { key: 'hk-monitor', label: '港股', to: '/hk-monitor', icon: Globe2 },
   { key: 'public-fund', label: '公募', to: '/public-fund', icon: Landmark },
   { key: 'simple-factor-backtest', label: '快测', to: '/simple-factor-backtest', icon: BarChart3 },

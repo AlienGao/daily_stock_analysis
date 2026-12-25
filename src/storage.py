@@ -2384,6 +2384,26 @@ class FundDriftStat(Base):
     )
 
 
+class UsVixDaily(Base):
+    """美股 VIX 恐慌指数日线（快测页恐慌曲线持久化）。
+
+    数据来源：Tushare vix_index API。首次请求按区间全量回补，之后只增量抓取
+    缺口（美股隔夜数据次日发布，盘中请求尾部可能暂缺，属正常）。按 trade_date 唯一。
+    """
+
+    __tablename__ = 'us_vix_daily'
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    trade_date = Column(String(8), nullable=False, index=True)  # 交易日 YYYYMMDD
+    close = Column(Float, nullable=False)                       # 收盘价
+    pct_change = Column(Float)                                  # 日涨跌幅 %
+    updated_at = Column(DateTime, default=datetime.now, onupdate=datetime.now)
+
+    __table_args__ = (
+        UniqueConstraint('trade_date', name='uix_us_vix_trade_date'),
+    )
+
+
 class IndustryMarginDaily(Base):
     """行业融资余额（按同花顺行业聚合，日线）。
 

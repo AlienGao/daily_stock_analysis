@@ -43,6 +43,11 @@ from api.v1.schemas.market import (
     HkStockRealtimeResponse,
     VixCurvePoint,
     VixCurveResponse,
+    IndexOverlayEvent,
+    IndexOverlayPoint,
+    IndexOverlayResponse,
+    IndexOverlayStats,
+    IndexOverlayWindow,
     MvKlinePoint,
     AshareMvKlineResponse,
     MarginMktRatioPoint,
@@ -703,6 +708,37 @@ _VIX_CACHE: dict = {}
 _VIX_CACHE_TTL = 600  # 秒
 
 
+def _vix_fetch_tushare(api: Any, start: str, end: str) -> list[dict]:
+    """从 Tushare vix_index 拉取 [start, end]（YYYYMMDD），返回 [{'trade_date','close','pct_change'}]。"""
+    frames = []
+    offset = 0
+    while True:
+        df = api.vix_index(start_date=start, end_date=end, offset=offset)
+        if df is None or df.empty:
+            break
+        frames.append(df)
+        if len(df) < 300:  # 单次返回上限 300 行
+            break
+        offset += 300
+
+    out: list[dict] = []
+    for df in frames:
+        for _, row in df.iterrows():
+            raw = str(row.get("trade_date", ""))
+            if len(raw) != 8:
+                continue
+            close = row.get("close")
+            if close is None or close != close:  # NaN 过滤
+                continue
+            pct = row.get("pct_change")
+            out.append({
+                "trade_date": raw,
+                "close": float(close),
+                "pct_change": (float(pct) if pct is not None and pct == pct else None),
+            })
+    return out
+
+
 @router.get(
     "/vix-curve",
     response_model=VixCurveResponse,
@@ -713,59 +749,280 @@ def get_vix_curve(
     start_date: str = Query(..., description="起始日期 YYYY-MM-DD"),
     end_date: str = Query(..., description="结束日期 YYYY-MM-DD"),
 ) -> VixCurveResponse:
-    """按日期区间返回 VIX 日收盘序列（升序），供回测资金曲线叠加对比。"""
-    import time as _time
+    """按日期区间返回 VIX 日收盘序列（升序），供恐慌曲线展示。
 
-    from data_provider.tushare_fetcher import TushareFetcher
+    持久化：us_vix_daily 表（首次按区间回补，之后只增量抓缺口）。
+    美股隔夜数据由 Tushare 次日发布，尾部暂缺时短缓存 30s 自动重试。
+    """
+    import time as _time
+    from datetime import date as _date, timedelta as _timedelta
+
+    from src.storage import DatabaseManager, UsVixDaily
 
     start = start_date.replace("-", "")
     end = end_date.replace("-", "")
     cache_key = (start, end)
     cached = _VIX_CACHE.get(cache_key)
-    if cached is not None and _time.time() - cached[0] < _VIX_CACHE_TTL:
-        return cached[1]
+    if cached is not None and _time.time() - cached[0] < cached[1]:
+        return cached[2]
 
-    api = TushareFetcher.get_instance()._api
-    if api is None:
-        raise HTTPException(status_code=500, detail={"error": "internal_error", "message": "Tushare API 未初始化"})
+    db = DatabaseManager()
+    with db.get_session() as session:
+        rows = (
+            session.query(UsVixDaily)
+            .filter(UsVixDaily.trade_date >= start, UsVixDaily.trade_date <= end)
+            .order_by(UsVixDaily.trade_date)
+            .all()
+        )
+        min_stored = rows[0].trade_date if rows else None
+        max_stored = rows[-1].trade_date if rows else None
 
-    try:
-        frames = []
-        offset = 0
-        while True:
-            df = api.vix_index(start_date=start, end_date=end, offset=offset)
-            if df is None or df.empty:
-                break
-            frames.append(df)
-            if len(df) < 300:  # 单次返回上限 300 行
-                break
-            offset += 300
-    except Exception as exc:
-        logger.error("vix_index fetch failed [%s, %s]: %s", start_date, end_date, exc)
-        raise HTTPException(status_code=500, detail={"error": "internal_error", "message": str(exc)}) from exc
+        # 数据库未覆盖请求区间 → 从 Tushare 增量回补缺口（头/尾）
+        from data_provider.tushare_fetcher import TushareFetcher
 
-    points: list[VixCurvePoint] = []
-    for df in frames:
-        for _, row in df.iterrows():
-            raw = str(row.get("trade_date", ""))
-            if len(raw) != 8:
-                continue
-            close = row.get("close")
-            if close is None or close != close:  # NaN 过滤
-                continue
-            pct = row.get("pct_change")
-            points.append(
-                VixCurvePoint(
-                    date=f"{raw[:4]}-{raw[4:6]}-{raw[6:]}",
-                    close=float(close),
-                    pct_change=(float(pct) if pct is not None and pct == pct else None),
-                )
+        api = TushareFetcher.get_instance()._api
+        gaps: list[tuple[str, str]] = []
+        if api is not None:
+            if min_stored is None or min_stored > start:
+                gap_end = end if max_stored is None else min(end, max_stored)
+                if gap_end >= start:
+                    gaps.append((start, gap_end))
+            if max_stored is not None and max_stored < end:
+                gaps.append((max_stored, end))
+        fetched_new = False
+        for g_start, g_end in gaps:
+            try:
+                fetched = _vix_fetch_tushare(api, g_start, g_end)
+            except Exception as exc:
+                logger.error("vix_index fetch failed [%s, %s]: %s", g_start, g_end, exc)
+                raise HTTPException(
+                    status_code=500, detail={"error": "internal_error", "message": str(exc)}
+                ) from exc
+            existing = {r.trade_date for r in rows}
+            for item in fetched:
+                if item["trade_date"] in existing:
+                    continue
+                session.add(UsVixDaily(**item))
+                fetched_new = True
+        if fetched_new:
+            session.commit()
+            rows = (
+                session.query(UsVixDaily)
+                .filter(UsVixDaily.trade_date >= start, UsVixDaily.trade_date <= end)
+                .order_by(UsVixDaily.trade_date)
+                .all()
             )
-    points.sort(key=lambda p: p.date)
+
+        points = [
+            VixCurvePoint(
+                date=f"{r.trade_date[:4]}-{r.trade_date[4:6]}-{r.trade_date[6:]}",
+                close=float(r.close),
+                pct_change=(float(r.pct_change) if r.pct_change is not None else None),
+            )
+            for r in rows
+        ]
 
     resp = VixCurveResponse(start_date=start_date, end_date=end_date, total=len(points), points=points)
+    # 尾部缺失（Tushare 发布延迟，美股隔夜数据次日才更新）时只短缓存 30s，避免 10 分钟内反复返回旧尾部
+    end_is_recent = end >= (_date.today() - _timedelta(days=7)).strftime("%Y%m%d")
+    tail_missing = bool(points) and points[-1].date.replace("-", "") < end
+    ttl = 30 if (tail_missing and end_is_recent) else _VIX_CACHE_TTL
     _VIX_CACHE.clear()
-    _VIX_CACHE[cache_key] = (_time.time(), resp)
+    _VIX_CACHE[cache_key] = (_time.time(), ttl, resp)
+    return resp
+
+
+# ── 上证指数历史行情叠加（5·19 vs 9·24；AkShare 新浪接口直取全历史，无需回补） ──
+
+_INDEX_OVERLAY_CACHE: dict = {}
+_INDEX_OVERLAY_CACHE_TTL = 600  # 秒
+_OVERLAY_FETCH_LOCK = threading.Lock()
+
+
+def _overlay_fetch_sina() -> list[tuple[str, float]]:
+    """AkShare 新浪接口一次性拉取上证指数全历史日线（1990 至今），返回升序 [(YYYYMMDD, close)]。"""
+    import os as _os
+
+    import akshare as ak
+
+    # 新浪接口对代理环境敏感：调用期间临时摘掉代理环境变量，结束后恢复
+    proxy_keys = ("http_proxy", "https_proxy", "all_proxy", "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY")
+    saved = {k: _os.environ.pop(k) for k in proxy_keys if k in _os.environ}
+    try:
+        df = ak.stock_zh_index_daily(symbol="sh000001")
+    finally:
+        _os.environ.update(saved)
+
+    if df is None or df.empty:
+        raise RuntimeError("新浪接口未返回上证指数数据")
+    series: list[tuple[str, float]] = []
+    for _, row in df.iterrows():
+        raw = str(row["date"])
+        close = row["close"]
+        if close is None or close != close:  # NaN 过滤
+            continue
+        series.append((raw.replace("-", ""), float(close)))
+    series.sort(key=lambda x: x[0])
+    return series
+
+
+def _overlay_build_windows(rows: list[tuple[str, float]]) -> dict:
+    """移植 scripts/build_519_924_overlay.py 的窗口/事件/统计逻辑（纯内存计算）。"""
+    dates = [d for d, _ in rows]
+    closes = [c for _, c in rows]
+
+    def find_idx(target: str) -> int:
+        target = target.replace("-", "")  # 兼容传入 YYYY-MM-DD
+        if target in dates:
+            return dates.index(target)
+        for i, d in enumerate(dates):
+            if d >= target:
+                return i
+        raise ValueError(f"日期 {target} 超出数据范围")
+
+    def _dash(d: str) -> str:
+        return f"{d[:4]}-{d[4:6]}-{d[6:]}"
+
+    def build_window(event_idx: int, before: int, after: Optional[int]) -> list[dict]:
+        lo = event_idx - before
+        hi = len(rows) - 1 if after is None else min(event_idx + after, len(rows) - 1)
+        base = closes[lo]
+        return [
+            {
+                "t": i - event_idx,  # 以启动日为 T0，向前为负（-150 起）
+                "date": _dash(dates[i]),
+                "close": round(closes[i], 2),
+                "pct": round((closes[i] / base - 1) * 100, 2),
+            }
+            for i in range(lo, hi + 1)
+        ]
+
+    def peak_in(win: list[dict], d1: str, d2: str) -> dict:
+        sub = [p for p in win if d1 <= p["date"] <= d2]
+        return max(sub, key=lambda p: p["close"])
+
+    def point_by_date(win: list[dict], d: str) -> Optional[dict]:
+        return next((p for p in win if p["date"] == d), None)
+
+    def make_events(win: list[dict], specs: list[tuple[str, str]]) -> list[dict]:
+        out = []
+        for name, d in specs:
+            p = point_by_date(win, d)
+            if p:
+                out.append({"name": name, "date": p["date"], "t": p["t"], "close": p["close"]})
+        return out
+
+    win519 = build_window(find_idx("1999-05-19"), 150, 1500)
+    win924 = build_window(find_idx("2024-09-24"), 150, None)
+
+    ev519_specs = [
+        ("人民日报社论", "1999-06-15"),
+        ("第一波高点", peak_in(win519, "1999-06-01", "1999-07-31")["date"]),
+        ("2245 大顶", peak_in(win519, "2000-06-01", "2001-12-31")["date"]),
+    ]
+    ev924_specs = [
+        ("9·26 政治局定调", "2024-09-26"),
+        ("第一波高点", peak_in(win924, "2024-09-24", "2024-11-01")["date"]),
+        ("区间最高", peak_in(win924, "2025-01-01", win924[-1]["date"])["date"]),
+    ]
+
+    start519 = point_by_date(win519, "1999-05-19")
+    start924 = point_by_date(win924, "2024-09-24")
+    if start519 is None or start924 is None:
+        raise ValueError("窗口内缺少启动日数据")
+
+    return {
+        "windows": [
+            {
+                "key": "519",
+                "name": "5·19 行情（1999-05-19，T+1500 交易日）",
+                "color": "#f59e0b",
+                "event_date": "1999-05-19",
+                "points": win519,
+                "events": make_events(win519, ev519_specs),
+            },
+            {
+                "key": "924",
+                "name": "9·24 行情（2024-09-24 启动）",
+                "color": "#38bdf8",
+                "event_date": "2024-09-24",
+                "points": win924,
+                "events": make_events(win924, ev924_specs),
+            },
+        ],
+        "stats": {
+            "win519_days": len(win519),
+            "win924_days": len(win924),
+            "start519": start519["close"],
+            "start924": start924["close"],
+            "peak519": max(win519, key=lambda p: p["close"]),
+            "peak924": max(win924, key=lambda p: p["close"]),
+            "last924": win924[-1],
+        },
+    }
+
+
+@router.get(
+    "/index-overlay",
+    response_model=IndexOverlayResponse,
+    responses={500: {"model": ErrorResponse}},
+    summary="上证指数历史行情叠加（5·19 vs 9·24）",
+)
+def get_index_overlay() -> IndexOverlayResponse:
+    """返回按启动日对齐的两段行情窗口（各含前 150 个交易日）。
+
+    5·19 窗口至 T+1500；9·24 窗口至最新交易日。数据源：AkShare 新浪接口
+    一次性返回全历史（含 5·19），进程内缓存；当天尾盘数据未出时短缓存 30s
+    自动重试，曲线随交易日自动延伸。9·24 启动后的横向拉伸由前端渲染时应用。
+    """
+    import time as _time
+    from datetime import date as _date
+
+    cache_key = "index-overlay"
+    cached = _INDEX_OVERLAY_CACHE.get(cache_key)
+    if cached is not None and _time.time() - cached[0] < cached[1]:
+        return cached[2]
+
+    today = _date.today().strftime("%Y%m%d")
+    with _OVERLAY_FETCH_LOCK:
+        # 双检缓存：等锁期间其他请求可能已完成拉取
+        cached = _INDEX_OVERLAY_CACHE.get(cache_key)
+        if cached is not None and _time.time() - cached[0] < cached[1]:
+            return cached[2]
+        try:
+            series = _overlay_fetch_sina()
+        except Exception as exc:
+            logger.error("sina index fetch failed: %s", exc, exc_info=True)
+            raise HTTPException(
+                status_code=500, detail={"error": "internal_error", "message": f"获取上证指数数据失败: {exc}"}
+            ) from exc
+
+    if len(series) < 200:
+        raise HTTPException(
+            status_code=500,
+            detail={"error": "internal_error", "message": "上证指数日线数据不足"},
+        )
+
+    try:
+        built = _overlay_build_windows(series)
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=500, detail={"error": "internal_error", "message": str(exc)}
+        ) from exc
+
+    resp = IndexOverlayResponse(
+        as_of=f"{series[-1][0][:4]}-{series[-1][0][4:6]}-{series[-1][0][6:]}",
+        total_days=len(series),
+        windows=[IndexOverlayWindow(**w) for w in built["windows"]],
+        stats=IndexOverlayStats(**built["stats"]),
+    )
+
+    # 尾部未到今天且今天是工作日（盘后数据发布延迟）时短缓存 30s，其余 10 分钟
+    tail_missing = series[-1][0] < today
+    is_weekday = _date.today().weekday() < 5
+    ttl = 30 if (tail_missing and is_weekday) else _INDEX_OVERLAY_CACHE_TTL
+    _INDEX_OVERLAY_CACHE.clear()
+    _INDEX_OVERLAY_CACHE[cache_key] = (_time.time(), ttl, resp)
     return resp
 
 

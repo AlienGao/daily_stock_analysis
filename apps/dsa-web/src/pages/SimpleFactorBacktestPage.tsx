@@ -309,34 +309,45 @@ const SimpleFactorBacktestPage: React.FC = () => {
   const [summaryPeriod, setSummaryPeriod] = useState('5');
   const [hiddenLines, setHiddenLines] = useState<Set<string>>(new Set());
 
-  // 美股 VIX 恐慌指数曲线（跟随回测日期区间自动加载，独立图表展示原始点位）
+  // 美股 VIX 恐慌指数曲线（跟随页面日期区间自动加载，独立图表展示原始点位；与回测无关）
   const [vixCurve, setVixCurve] = useState<Array<{ date: string; close: number }> | null>(null);
   useEffect(() => {
-    const start = result?.date_range?.start;
-    const end = result?.date_range?.end;
-    if (!start || !end) {
+    const start = startDate;
+    const end = endDate || dayjs().format('YYYYMMDD');
+    if (!start) {
       setVixCurve(null);
       return;
     }
     let alive = true;
-    apiClient
-      .get('/api/v1/market/vix-curve', { params: { start_date: start, end_date: end } })
-      .then((resp) => {
-        if (alive) {
+    // 美股隔夜数据由 Tushare 次日才发布：若返回尾部早于结束日，延迟重试（最多 3 次，30s 间隔）
+    let retries = 0;
+    const fetchVix = () => {
+      apiClient
+        .get('/api/v1/market/vix-curve', { params: { start_date: start, end_date: end } })
+        .then((resp) => {
+          if (!alive) return;
           // 回测曲线日期为 YYYYMMDD 无横线格式，VIX 统一转换成同格式以便联动过滤
-          setVixCurve((resp.data.points ?? []).map((p: { date: string; close: number }) => ({
+          const pts = (resp.data.points ?? []).map((p: { date: string; close: number }) => ({
             date: p.date.replace(/-/g, ''),
             close: p.close,
-          })));
-        }
-      })
-      .catch(() => {
-        if (alive) setVixCurve(null);
-      });
+          }));
+          setVixCurve(pts);
+          const last = pts.length ? pts[pts.length - 1].date : '';
+          if (last < end && retries < 3) {
+            retries += 1;
+            setTimeout(() => { if (alive) fetchVix(); }, 30_000);
+          }
+        })
+        .catch(() => {
+          if (alive) setVixCurve(null);
+        });
+    };
+    fetchVix();
     return () => {
       alive = false;
     };
-  }, [result]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [startDate, endDate]);
 
 
   // 切换持有期时，重置为只展示当前持有期曲线
