@@ -2490,6 +2490,9 @@ class ThsIndustryIndexDaily(Base):
     ts_code = Column(String(20), nullable=False, index=True)  # 如 881101.TI
     trade_date = Column(String(8), nullable=False, index=True)  # YYYYMMDD
     name = Column(String(100))  # 行业名，如 种植业与林业（与 ths_industry_map 一致）
+    open = Column(Float)
+    high = Column(Float)
+    low = Column(Float)
     close = Column(Float)
     pct_change = Column(Float)  # 当日涨跌幅 %（ths_daily 字段名）
     vol = Column(Float)
@@ -3295,6 +3298,7 @@ class DatabaseManager(metaclass=_DatabaseManagerMeta):
             self._ensure_llm_usage_telemetry_columns()
             self._ensure_decision_signal_profile_schema()
             self._ensure_stock_daily_canonical_id()
+            self._ensure_ths_industry_index_ohlc_columns()
             self._ensure_portfolio_cash_source_uid()
             self._ensure_intelligence_item_scope_values()
             self._ensure_schema_migration_record()
@@ -3327,6 +3331,33 @@ class DatabaseManager(metaclass=_DatabaseManagerMeta):
             # 候选实例失败：仅丢弃候选自身；类级单例与已发布的健康实例
             # 保持原样（是否发布由 __new__ 决定）。
             raise
+
+    def _ensure_ths_industry_index_ohlc_columns(self) -> None:
+        """SQLite: add ths_industry_index_daily.open/high/low if missing."""
+        if not self._is_sqlite_engine:
+            return
+        try:
+            with self._engine.connect() as conn:
+                rows = conn.execute(
+                    text("PRAGMA table_info(ths_industry_index_daily)")
+                ).fetchall()
+            if not rows:
+                return
+            col_names = {r[1] for r in rows}
+        except Exception as exc:
+            logger.warning("Failed to inspect ths_industry_index_daily columns: %s", exc)
+            return
+        for col in ("open", "high", "low"):
+            if col in col_names:
+                continue
+            try:
+                with self._engine.begin() as conn:
+                    conn.execute(
+                        text(f"ALTER TABLE ths_industry_index_daily ADD COLUMN {col} FLOAT")
+                    )
+                logger.info("Added column ths_industry_index_daily.%s", col)
+            except Exception as exc:
+                logger.warning("Failed to add ths_industry_index_daily.%s: %s", col, exc)
 
     def _ensure_analysis_history_query_source_column(self) -> None:
         """SQLite: add analysis_history.query_source if missing (no Alembic in this project)."""
@@ -12385,7 +12416,7 @@ class StockRiskTag(Base):
     """A股个股风险标签（公告标题关键词分级打分，持久化）。
 
     由 scripts/compute_risk_tags.py 全量/增量计算：
-    score = Σ 事件权重 × 时间衰减（立案/处罚与退市风险不衰减，永久保留），
+    score = Σ 事件权重 × 时间衰减（立案/处罚与退市风险不衰减，退市风险持续到撤销或换壳截断），
     level 取所有命中标签的最高级（high/mid/low）。
     """
 

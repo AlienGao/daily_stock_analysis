@@ -15,6 +15,7 @@ from fastapi import APIRouter, HTTPException, Query
 from pydantic import BaseModel
 from sqlalchemy import bindparam, case, func, or_, text
 
+from api.v1.schemas.market import StockIndicatorSignals
 from src.data.stock_index_loader import get_index_stock_name
 from src.storage import (
     DatabaseManager,
@@ -115,6 +116,7 @@ class PublicFundPortfolioTopItem(BaseModel):
     rzye_change_pct: Optional[float] = None  # 较上一交易日涨跌（%）
     kdj_score: Optional[int] = None  # 个股 KDJ 多信号评分（stock_kdj_daily 最新日）
     kdj_rating: Optional[str] = None  # 操作评级（积极参与/逢低布局/观望/谨慎防御）
+    indicator_signals: Optional[StockIndicatorSignals] = None  # 5 指标信号（MACD/OBV/KDJ/RSI/MA）
     board_corr: Optional[float] = None  # 与所处板块指数近 120 日日收益相关系数
     board_index: Optional[str] = None  # 对应板块指数名称（如 创业板指 / 科创50）
     risk_level: Optional[str] = None  # 风险级别 high/mid/low（无标签为 None）
@@ -519,6 +521,7 @@ def get_portfolio_top(
     sort_order: str = Query("desc", pattern="^(asc|desc)$", description="排序方向"),
     keyword: Optional[str] = Query(None, max_length=40, description="模糊搜索：代码/名称/行业（不区分大小写，包含匹配）"),
     universe: str = Query("holdings", pattern="^(holdings|all)$", description="holdings=基金持仓视角；all=全市场视角（全量 A 股，含非持仓股）"),
+    risk_level: Optional[str] = Query(None, pattern="^(high|mid|low)$", description="风险等级筛选：high=高危 / mid=中危 / low=提示，缺省不过滤"),
 ):
     """全量个股持仓（服务端分页 + 服务端排序，含环比）。universe=all 时扩展为全量 A 股。"""
     _SORT_FIELDS = {
@@ -648,14 +651,32 @@ def get_portfolio_top(
         ]
         matched_symbols = len(records)
 
+    # 风险等级筛选（high/mid/low，基于公告风险标签；与关键词过滤可叠加）
+    if risk_level:
+        records = [r for r in records if r.get("risk_level") == risk_level]
+        matched_symbols = len(records)
+
     records.sort(key=lambda r: _skey(r[sort_key]), reverse=reverse)
 
     items: List[PublicFundPortfolioTopItem] = []
     page_records = records[(page - 1) * page_size: page * page_size]
+    indicator_map: dict[str, StockIndicatorSignals] = {}
+    if page_records:
+        try:
+            from api.v1.endpoints.market import load_stock_indicator_signals_batch
+
+            indicator_map = load_stock_indicator_signals_batch(
+                db,
+                [str(r.get("symbol") or "").split(".")[0].strip() for r in page_records],
+            )
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("Failed to compute stock indicator signals for portfolio list: %s", exc)
     for i, rec in enumerate(page_records, 1):
+        bare_code = str(rec.get("symbol") or "").split(".")[0].strip()
         items.append(PublicFundPortfolioTopItem(
             rank=(page - 1) * page_size + i,
             report_date=report_date_str,
+            indicator_signals=indicator_map.get(bare_code),
             **rec,
         ))
 
@@ -664,8 +685,8 @@ def get_portfolio_top(
         prev_report_date=prev_date_str,
         margin_date=margin_date,
         total_rows=total_rows,
-        # 搜索时以匹配数作为分页 total，避免翻页总页数与实际不符
-        total_symbols=matched_symbols if kw else total_symbols,
+        # 搜索/风险筛选时以匹配数作为分页 total，避免翻页总页数与实际不符
+        total_symbols=matched_symbols if (kw or risk_level) else total_symbols,
         page=page,
         page_size=page_size,
         sort_by=sort_key,
@@ -694,9 +715,11 @@ def get_risk_announcements(
             {"c": bare},
         ).fetchall()
     items: List[RiskAnnouncementItem] = []
-    name = None
+    # 名称以当前简称为准（公司改名后，历史公告的 name 仍是旧简称）；
+    # 解析不到时退回最新一条公告的 name，避免循环覆盖成最早一条的旧名。
+    name = _resolve_stock_name(bare)
     for ann_date, title, url, source, nm in rows:
-        if nm:
+        if not name and nm:
             name = str(nm)
         tags = match_events(str(title or ""), str(ann_date)[:10])
         if not tags:

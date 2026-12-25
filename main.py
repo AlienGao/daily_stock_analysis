@@ -571,7 +571,7 @@ def parse_arguments(argv: Optional[List[str]] = None) -> argparse.Namespace:
     parser.add_argument(
         '--discover-only',
         action='store_true',
-        help='仅运行盘后数据同步（行情/资金流/基金等全量 refresh），不扫描评分、不 LLM 分析'
+        help='运行盘后数据同步与因子评分快照落库（行情/资金流/基金等全量 refresh + postmarket 因子快照），不做 LLM 分析'
     )
     parser.add_argument(
         '--scan',
@@ -2739,12 +2739,13 @@ def main(argv: Optional[List[str]] = None) -> int:
                 raise _ModeExit(1)
             raise _ModeExit(0)
 
-        # 模式: 仅股票发现
+        # 模式: 盘后数据同步 + 因子评分
         if getattr(args, 'discover_only', False):
-            logger.info("模式: 盘后数据同步（不扫描、不分析）")
+            logger.info("模式: 盘后数据同步与因子评分（不做 LLM 分析）")
             from data_provider.tushare_fetcher import TushareFetcher
             from data_provider.akshare_fetcher import AkshareFetcher
             from src.discovery.engine import is_trading_day
+            from src.discovery.scanner import ensure_postmarket_scan
 
             if not is_trading_day():
                 logger.info("今日非 A 股交易日，跳过盘后数据同步")
@@ -2755,9 +2756,9 @@ def main(argv: Optional[List[str]] = None) -> int:
                 logger.error("Tushare 不可用，无法运行盘后数据同步")
                 return 1
 
-            # 仅数据同步：全量 refresh_* 步骤，不做因子评分与扫描
-            from src.discovery.scanner import refresh_postmarket_data
-            refresh_postmarket_data(tushare_fetcher, AkshareFetcher())
+            # 全量 refresh_* + postmarket 因子评分 + factor_score_snapshots / scan_result_postmarket 落库
+            # （快测页面依赖 postmarket 因子快照，不能只做数据同步）
+            ensure_postmarket_scan(tushare_fetcher, AkshareFetcher(), force=True)
 
             # ── ETF 数据更新 ──
             logger.info("更新 ETF 日线数据…")

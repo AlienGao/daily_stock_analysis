@@ -1,11 +1,11 @@
 import type React from 'react';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { DatePicker, Input, Modal, Segmented, Select, Slider, Table } from 'antd';
+import { DatePicker, Input, Modal, Segmented, Select, Slider, Table, Tooltip as AntTooltip } from 'antd';
 import dayjs from 'dayjs';
 import type { ColumnsType } from 'antd/es/table';
 import { pinyin } from 'pinyin-pro';
 import { Brush, Legend, Line, LineChart, ReferenceDot, ReferenceLine, ResponsiveContainer, Tooltip, XAxis, YAxis } from 'recharts';
-import { Landmark, Loader2, RefreshCw, Search } from 'lucide-react';
+import { Check, Landmark, Loader2, Minus, RefreshCw, Search, X } from 'lucide-react';
 import { AppPage, Button, Card, EmptyState } from '../components/common';
 import { CandlestickMiniChart } from '../components/charts/CandlestickMiniChart';
 import OpportunityRiskPanel from '../components/charts/OpportunityRiskPanel';
@@ -50,6 +50,7 @@ import {
   type PublicFundIndustryTrendPoint,
   type IndustryKdjResponse,
   type IndustryKdjAllResponse,
+  type StockIndicatorSignals,
   type StockKdjResponse,
   type StockKdjLatestResponse,
   type StockKdjRecommendItem,
@@ -389,6 +390,57 @@ function RiskAnnouncementModal({ req, onClose }: { req: { code: string; name?: s
   );
 }
 
+// ── 技术指标信号（个股全量 / 行业仓位表头列 · 红勾绿叉，悬浮展示 5 项详情） ──
+
+const INDICATOR_COLUMN_TITLE = (
+  <div className="flex flex-col items-center leading-tight">
+    <span className="whitespace-nowrap">技术指标</span>
+    <span className="whitespace-nowrap font-mono text-[10px] font-normal text-tertiary-text">
+      红✓ 绿✗
+    </span>
+  </div>
+) as React.ReactNode;
+
+const IndicatorSignalIcons: React.FC<{ signals?: StockIndicatorSignals | null }> = ({ signals }) => {
+  const items = signals?.items ?? [];
+  if (!items.length) return <span className="text-xs text-tertiary-text">--</span>;
+
+  const renderIcon = (passed: boolean | null | undefined, key: string) => {
+    if (passed == null) return <Minus key={key} className="h-3 w-3 text-tertiary-text" />;
+    if (passed) return <Check key={key} className="h-3 w-3" style={{ color: '#ef4444' }} strokeWidth={3.2} />;
+    return <X key={key} className="h-3 w-3" style={{ color: '#22c55e' }} strokeWidth={3.2} />;
+  };
+
+  const detail = (
+    <div className="space-y-1 text-xs" style={{ width: 430, maxWidth: 'calc(100vw - 40px)' }}>
+      <div className="mb-1 flex items-center justify-between gap-3 border-b border-white/10 pb-1">
+        <span className="font-medium">技术指标信号</span>
+        {signals?.date && <span className="font-mono opacity-70">{signals.date}</span>}
+      </div>
+      {items.map((s) => (
+        <div
+          key={s.key}
+          className="grid items-center gap-x-2 whitespace-nowrap"
+          style={{ gridTemplateColumns: '12px 40px 1fr auto' }}
+        >
+          {renderIcon(s.passed, `tip-${s.key}`)}
+          <span className="font-medium">{s.label}</span>
+          <span className="opacity-60">{s.condition}</span>
+          <span className="font-mono text-right">{s.passed == null ? '数据不足' : (s.detail || '--')}</span>
+        </div>
+      ))}
+    </div>
+  );
+
+  return (
+    <AntTooltip title={detail} mouseEnterDelay={0.05} styles={{ root: { maxWidth: 'none' } }}>
+      <span className="inline-flex cursor-help items-center justify-center gap-1" aria-label="5 个技术指标信号">
+        {items.map((s) => renderIcon(s.passed, s.key))}
+      </span>
+    </AntTooltip>
+  );
+};
+
 const stockColumns = (marginDate?: string | null, onRiskClick?: (row: PublicFundPortfolioTopItem) => void): ColumnsType<PublicFundPortfolioTopItem> => [
   {
     title: '#',
@@ -412,23 +464,19 @@ const stockColumns = (marginDate?: string | null, onRiskClick?: (row: PublicFund
     ),
   },
   {
-    title: '所属行业',
-    dataIndex: 'industry',
-    key: 'industry',
-    width: 80,
-    render: (ind: string | null | undefined) =>
-      ind ? (
-        <span className="text-sm text-secondary-text">{ind}</span>
-      ) : (
-        <span className="text-xs text-tertiary-text">--</span>
-      ),
+    title: INDICATOR_COLUMN_TITLE,
+    dataIndex: 'symbol',
+    key: 'indicator_signals',
+    width: 98,
+    align: 'center',
+    render: (_v, row) => <IndicatorSignalIcons signals={row.indicator_signals} />,
   },
   {
     title: '评分',
     dataIndex: 'kdj_score',
     key: 'kdj_score',
     width: 70,
-    align: 'right',
+    align: 'center',
     sorter: () => 0, // 服务端排序（见 Table onChange）
     sortDirections: ['descend', 'ascend'] as ('descend' | 'ascend')[],
     render: (v?: number | null) => {
@@ -448,7 +496,7 @@ const stockColumns = (marginDate?: string | null, onRiskClick?: (row: PublicFund
     title: '评级',
     dataIndex: 'kdj_rating',
     key: 'kdj_rating',
-    align: 'right',
+    align: 'center',
     width: 70,
     render: (v?: string | null) => {
       if (!v) return <span className="text-xs text-tertiary-text">--</span>;
@@ -465,7 +513,7 @@ const stockColumns = (marginDate?: string | null, onRiskClick?: (row: PublicFund
     dataIndex: 'board_corr',
     key: 'board_corr',
     width: 100,
-    align: 'right',
+    align: 'center',
     sorter: () => 0, // 服务端排序
     sortDirections: ['descend', 'ascend'] as ('descend' | 'ascend')[],
     render: (v?: number | null, row?: PublicFundPortfolioTopItem) => {
@@ -483,6 +531,34 @@ const stockColumns = (marginDate?: string | null, onRiskClick?: (row: PublicFund
           title={`与${row?.board_index ?? '所处板块指数'}近 120 个交易日日收益相关系数`}
         >
           {v.toFixed(2)}
+        </span>
+      );
+    },
+  },
+  {
+    title: '风险',
+    dataIndex: 'risk_score',
+    key: 'risk_score',
+    width: 96,
+    align: 'center',
+    sorter: () => 0, // 服务端排序（见 Table onChange）
+    sortDirections: ['descend', 'ascend'] as ('descend' | 'ascend')[],
+    render: (v?: number | null, row?: PublicFundPortfolioTopItem) => {
+      if (!row || row.risk_level == null || v == null) {
+        return <span className="text-xs text-tertiary-text">--</span>;
+      }
+      const meta = RISK_LEVEL_META[row.risk_level] ?? RISK_LEVEL_META.low;
+      const tags = (row.risk_tags ?? '').split(',').filter(Boolean);
+      const first = RISK_TAG_LABEL[tags[0]] ?? tags[0] ?? '';
+      const extra = tags.length > 1 ? `+${tags.length - 1}` : '';
+      return (
+        <span
+          onClick={() => onRiskClick?.(row)}
+          className="inline-flex cursor-pointer items-center rounded px-1.5 py-0.5 text-[11px] font-medium hover:opacity-80"
+          style={{ color: meta.color, background: meta.bg }}
+          title={`${meta.label} · 风险分 ${v.toFixed(1)} · 命中 ${(row.risk_tags ?? '').split(',').filter(Boolean).map((t) => RISK_TAG_LABEL[t] ?? t).join('/')} · 点击查看风险公告`}
+        >
+          {first}{extra}
         </span>
       );
     },
@@ -508,23 +584,11 @@ const stockColumns = (marginDate?: string | null, onRiskClick?: (row: PublicFund
   //   render: (v?: number | null) => <ChangeText value={v} unit="count" />,
   // },
   {
-    title: '持仓市值(亿元)',
-    dataIndex: 'total_mkv',
-    key: 'total_mkv',
-    width: 130,
-    align: 'right',
-    sorter: () => 0,
-    sortDirections: ['descend', 'ascend'] as ('descend' | 'ascend')[],
-    render: (mkv: number) => (
-      <span className="font-mono text-sm font-medium text-foreground">{fmtYi(mkv)}</span>
-    ),
-  },
-  {
     title: '市值环比',
     dataIndex: 'mkv_change_pct',
     key: 'mkv_change_pct',
     width: 90,
-    align: 'right',
+    align: 'center',
     sorter: () => 0,
     sortDirections: ['descend', 'ascend'] as ('descend' | 'ascend')[],
     render: (v?: number | null) => <ChangeText value={v} />,
@@ -534,7 +598,7 @@ const stockColumns = (marginDate?: string | null, onRiskClick?: (row: PublicFund
     dataIndex: 'share_change_pp',
     key: 'share_change_pp',
     width: 90,
-    align: 'right',
+    align: 'center',
     sorter: () => 0,
     sortDirections: ['descend', 'ascend'] as ('descend' | 'ascend')[],
     render: (v?: number | null) => <ChangeText value={v} unit="pp" />,
@@ -551,7 +615,7 @@ const stockColumns = (marginDate?: string | null, onRiskClick?: (row: PublicFund
     dataIndex: 'rzye',
     key: 'rzye',
     width: 130,
-    align: 'right',
+    align: 'center',
     sorter: () => 0, // 服务端排序（见 Table onChange）
     sortDirections: ['descend', 'ascend'] as ('descend' | 'ascend')[],
     onCell: (row) => ({ style: { backgroundColor: marginCellBg(row.rzye_change_pct) } }),
@@ -569,51 +633,47 @@ const stockColumns = (marginDate?: string | null, onRiskClick?: (row: PublicFund
     ),
   },
   {
-    title: '风险',
-    dataIndex: 'risk_score',
-    key: 'risk_score',
-    width: 96,
-    align: 'right',
-    sorter: () => 0, // 服务端排序（见 Table onChange）
-    sortDirections: ['descend', 'ascend'] as ('descend' | 'ascend')[],
-    render: (v?: number | null, row?: PublicFundPortfolioTopItem) => {
-      if (!row || row.risk_level == null || v == null) {
-        return <span className="text-xs text-tertiary-text">--</span>;
-      }
-      const meta = RISK_LEVEL_META[row.risk_level] ?? RISK_LEVEL_META.low;
-      const tags = (row.risk_tags ?? '').split(',').filter(Boolean);
-      const first = RISK_TAG_LABEL[tags[0]] ?? tags[0] ?? '';
-      const extra = tags.length > 1 ? `+${tags.length - 1}` : '';
-      return (
-        <span
-          onClick={() => onRiskClick?.(row)}
-          className="inline-flex cursor-pointer items-center rounded px-1.5 py-0.5 text-[11px] font-medium hover:opacity-80"
-          style={{ color: meta.color, background: meta.bg }}
-          title={`${meta.label} · 风险分 ${v.toFixed(1)} · 命中 ${(row.risk_tags ?? '').split(',').filter(Boolean).map((t) => RISK_TAG_LABEL[t] ?? t).join('/')} · 点击查看风险公告`}
-        >
-          {first}{extra}
-        </span>
-      );
-    },
-  },
-  {
     title: '融资余额涨跌',
     dataIndex: 'rzye_change_pct',
     key: 'rzye_change_pct',
     width: 120,
-    align: 'right',
+    align: 'center',
     sorter: () => 0, // 服务端排序（见 Table onChange），no-op 防止本地重排
     sortDirections: ['descend', 'ascend'] as ('descend' | 'ascend')[],
     render: (v?: number | null) => <ChangeText value={v} />,
   },
   {
-    title: '基金市值占比',
-    dataIndex: 'avg_stk_mkv_ratio',
-    key: 'avg_stk_mkv_ratio',
-    width: 100,
-    align: 'right',
-    render: (v?: number | null) => <span className="text-sm text-secondary-text">{fmtPct(v)}</span>,
+    title: '持仓市值(亿元)',
+    dataIndex: 'total_mkv',
+    key: 'total_mkv',
+    width: 130,
+    align: 'center',
+    sorter: () => 0,
+    sortDirections: ['descend', 'ascend'] as ('descend' | 'ascend')[],
+    render: (mkv: number) => (
+      <span className="font-mono text-sm font-medium text-foreground">{fmtYi(mkv)}</span>
+    ),
   },
+  {
+    title: '所属行业',
+    dataIndex: 'industry',
+    key: 'industry',
+    width: 80,
+    render: (ind: string | null | undefined) =>
+      ind ? (
+        <span className="text-sm text-secondary-text">{ind}</span>
+      ) : (
+        <span className="text-xs text-tertiary-text">--</span>
+      ),
+  },
+  // {
+  //   title: '基金市值占比',
+  //   dataIndex: 'avg_stk_mkv_ratio',
+  //   key: 'avg_stk_mkv_ratio',
+  //   width: 100,
+  //   align: 'right',
+  //   render: (v?: number | null) => <span className="text-sm text-secondary-text">{fmtPct(v)}</span>,
+  // },
 ];
 
 // ── 行业仓位视图 ──────────────────────────────────────────────
@@ -623,7 +683,7 @@ const industryColumns: ColumnsType<PublicFundIndustryItem> = [
     title: '#',
     dataIndex: 'rank',
     key: 'rank',
-    width: 56,
+    width: 44,
     render: (rank: number) => (
       <span className={rank <= 10 ? 'font-semibold text-foreground' : 'text-secondary-text'}>{rank}</span>
     ),
@@ -632,13 +692,14 @@ const industryColumns: ColumnsType<PublicFundIndustryItem> = [
     title: '行业',
     dataIndex: 'industry',
     key: 'industry',
+    width: 126,
     render: (name: string) => <span className="font-medium text-foreground">{name}</span>,
   },
   {
     title: '仓位占比',
     dataIndex: 'share_pct',
     key: 'share_pct',
-    width: 220,
+    width: 170,
     align: 'right',
     sorter: (a, b) => a.share_pct - b.share_pct,
     render: (v: number) => (
@@ -657,7 +718,7 @@ const industryColumns: ColumnsType<PublicFundIndustryItem> = [
     title: '持仓市值（亿元）',
     dataIndex: 'total_mkv',
     key: 'total_mkv',
-    width: 140,
+    width: 126,
     align: 'right',
     sorter: (a, b) => a.total_mkv - b.total_mkv,
     render: (mkv: number) => (
@@ -668,7 +729,7 @@ const industryColumns: ColumnsType<PublicFundIndustryItem> = [
     title: '市值环比',
     dataIndex: 'mkv_change_pct',
     key: 'mkv_change_pct',
-    width: 95,
+    width: 76,
     align: 'right',
     sorter: (a, b) => (a.mkv_change_pct ?? -9999) - (b.mkv_change_pct ?? -9999),
     render: (v?: number | null) => <ChangeText value={v} />,
@@ -677,7 +738,7 @@ const industryColumns: ColumnsType<PublicFundIndustryItem> = [
     title: '占比环比',
     dataIndex: 'share_change_pp',
     key: 'share_change_pp',
-    width: 95,
+    width: 76,
     align: 'right',
     sorter: (a, b) => (a.share_change_pp ?? -9999) - (b.share_change_pp ?? -9999),
     render: (v?: number | null) => <ChangeText value={v} unit="pp" />,
@@ -686,20 +747,20 @@ const industryColumns: ColumnsType<PublicFundIndustryItem> = [
     title: '持仓个股数',
     dataIndex: 'stock_count',
     key: 'stock_count',
-    width: 105,
+    width: 88,
     align: 'right',
     sorter: (a, b) => a.stock_count - b.stock_count,
     render: (cnt: number) => <span className="text-sm">{cnt.toLocaleString('zh-CN')}</span>,
   },
-  {
-    title: '持仓基金数',
-    dataIndex: 'fund_count',
-    key: 'fund_count',
-    width: 105,
-    align: 'right',
-    sorter: (a, b) => a.fund_count - b.fund_count,
-    render: (cnt: number) => <span className="text-sm">{cnt.toLocaleString('zh-CN')}</span>,
-  },
+  // {
+  //   title: '持仓基金数',
+  //   dataIndex: 'fund_count',
+  //   key: 'fund_count',
+  //   width: 105,
+  //   align: 'right',
+  //   sorter: (a, b) => a.fund_count - b.fund_count,
+  //   render: (cnt: number) => <span className="text-sm">{cnt.toLocaleString('zh-CN')}</span>,
+  // },
 ];
 
 const industryStockColumns: ColumnsType<PublicFundIndustryItem['top_stocks'][number]> = [
@@ -5277,7 +5338,9 @@ const PublicFundPage: React.FC = () => {
   const [data, setData] = useState<PublicFundPortfolioTopResponse | null>(null);
   const [industryData, setIndustryData] = useState<PublicFundIndustryResponse | null>(null);
   // 个股全量：持仓视角 / 全市场视角（all = 全量 A 股，含非持仓股）
-  const [universe, setUniverse] = useState<'holdings' | 'all'>('holdings');
+  const [universe, setUniverse] = useState<'holdings' | 'all'>('all');
+  // 个股全量：风险等级筛选（后端按公告风险标签过滤，all=不过滤）
+  const [riskFilter, setRiskFilter] = useState<'all' | 'high' | 'mid' | 'low'>('all');
   // 风险公告弹窗（点击风险徽标打开）
   const [riskModalReq, setRiskModalReq] = useState<{ code: string; name?: string | null } | null>(null);
   // 全行业 KDJ 评分（批量端点一次拉齐，列表评分列 + 展开行卡片共用）
@@ -5411,7 +5474,7 @@ const PublicFundPage: React.FC = () => {
     }
     try {
       const [topResp, indResp] = await Promise.all([
-        fetchPortfolioTop(page, pageSize, sortBy, sortOrder, keyword || null, universe),
+        fetchPortfolioTop(page, pageSize, sortBy, sortOrder, keyword || null, universe, riskFilter === 'all' ? null : riskFilter),
         view === 'stocks' && industryData ? Promise.resolve(industryData) : fetchPortfolioIndustry(0).catch(() => null),
       ]);
       setData(topResp);
@@ -5424,7 +5487,7 @@ const PublicFundPage: React.FC = () => {
     }
     // industryData 仅用于判断是否已加载，避免翻页时重复请求
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [page, pageSize, sortBy, sortOrder, keyword, universe]);
+  }, [page, pageSize, sortBy, sortOrder, keyword, universe, riskFilter]);
 
   useEffect(() => {
     void load();
@@ -5558,6 +5621,16 @@ const PublicFundPage: React.FC = () => {
   }, [industryKdjAll]);
 
   const industryColumnsWithKdj = useMemo<ColumnsType<PublicFundIndustryItem>>(() => {
+    const indicatorCol: ColumnsType<PublicFundIndustryItem>[number] = {
+      title: INDICATOR_COLUMN_TITLE,
+      dataIndex: 'industry',
+      key: 'indicator_signals',
+      width: 98,
+      align: 'center',
+      render: (_v, record) => (
+        <IndicatorSignalIcons signals={industryKdjMap.get(record.industry)?.indicator_signals} />
+      ),
+    };
     const scoreCol: ColumnsType<PublicFundIndustryItem>[number] = {
       title: (
         <div className="flex flex-col items-end leading-tight">
@@ -5569,7 +5642,7 @@ const PublicFundPage: React.FC = () => {
       ) as React.ReactNode,
       dataIndex: 'industry',
       key: 'kdj_score',
-      width: 110,
+      width: 96,
       align: 'right',
       defaultSortOrder: 'descend' as const,
       sorter: (a, b) => (industryKdjMap.get(a.industry)?.score ?? -1) - (industryKdjMap.get(b.industry)?.score ?? -1),
@@ -5595,7 +5668,7 @@ const PublicFundPage: React.FC = () => {
       title: '评分环比',
       dataIndex: 'industry',
       key: 'kdj_score_chg',
-      width: 90,
+      width: 72,
       align: 'right',
       sorter: (a, b) => (scoreChgOf(a.industry) ?? -1e9) - (scoreChgOf(b.industry) ?? -1e9),
       render: (_v, record) => {
@@ -5613,7 +5686,7 @@ const PublicFundPage: React.FC = () => {
       title: '评级',
       dataIndex: 'industry',
       key: 'kdj_rating',
-      width: 80,
+      width: 68,
       align: 'right',
       sorter: (a, b) => (industryKdjMap.get(a.industry)?.score ?? -1) - (industryKdjMap.get(b.industry)?.score ?? -1),
       render: (_v, record) => {
@@ -5623,8 +5696,16 @@ const PublicFundPage: React.FC = () => {
         return <span className="text-xs font-medium" style={{ color: c }}>{it.rating}</span>;
       },
     };
-    // 插在「行业」列之后、仓位占比之前
-    return [industryColumns[0], industryColumns[1], scoreCol, scoreChgCol, ratingCol, ...industryColumns.slice(2)];
+    // 插在「行业」列之后、仓位占比之前；技术指标位于 KDJ 评分之前
+    return [
+      industryColumns[0],
+      industryColumns[1],
+      indicatorCol,
+      scoreCol,
+      scoreChgCol,
+      ratingCol,
+      ...industryColumns.slice(2),
+    ];
   }, [industryKdjMap]);
 
   // 个股 6 位代码 → 最新评分映射（行业展开个股列表用）
@@ -6221,7 +6302,7 @@ const PublicFundPage: React.FC = () => {
                 loading={isLoading}
                 pagination={false}
                 sticky
-                scroll={{ y: 'calc(100vh - 260px)' }}
+                scroll={{ x: 1088, y: 'calc(100vh - 260px)' }}
                 expandable={{
                   defaultExpandAllRows: false,
                   expandedRowKeys: expandedIndustries,
@@ -6359,6 +6440,20 @@ const PublicFundPage: React.FC = () => {
                 options={[
                   { label: '持仓视角', value: 'holdings' },
                   { label: '全市场', value: 'all' },
+                ]}
+                size="small"
+              />
+              <Segmented<'all' | 'high' | 'mid' | 'low'>
+                value={riskFilter}
+                onChange={(v) => {
+                  setRiskFilter(v);
+                  setPage(1);
+                }}
+                options={[
+                  { label: '全部', value: 'all' },
+                  { label: '高危', value: 'high' },
+                  { label: '中危', value: 'mid' },
+                  { label: '提示', value: 'low' },
                 ]}
                 size="small"
               />

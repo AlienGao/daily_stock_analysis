@@ -735,6 +735,19 @@ class KdjBreadthResponse(BaseModel):
     points: List[KdjBreadthPoint]
 
 
+class StockIndicatorSignal(BaseModel):
+    key: str
+    label: str
+    condition: str
+    passed: Optional[bool] = None  # True=满足 / False=不满足 / None=数据不足
+    detail: Optional[str] = None
+
+
+class StockIndicatorSignals(BaseModel):
+    date: Optional[str] = None  # 指标对应交易日
+    items: List[StockIndicatorSignal] = []
+
+
 class IndustryKdjPoint(BaseModel):
     date: str
     over_pct: Optional[float] = None  # 行业超买占比 %
@@ -755,6 +768,7 @@ class IndustryKdjResponse(BaseModel):
     market_state: str
     rating: str
     points: List[IndustryKdjPoint]
+    indicator_signals: Optional[StockIndicatorSignals] = None
 
 
 class IndustryKdjAllResponse(BaseModel):
@@ -790,6 +804,7 @@ class StockKdjResponse(BaseModel):
     market_state: str  # 偏热/中性/偏冷
     rating: str  # 操作评级
     points: List[StockKdjPoint]
+    indicator_signals: Optional[StockIndicatorSignals] = None
 
 
 class StockKdjLatestItem(BaseModel):
@@ -947,6 +962,23 @@ class EtfFlowTop20(BaseModel):
     rows: List[EtfFlowTopRow] = []
 
 
+class EtfFlowIndicatorRow(BaseModel):
+    """宽基技术指标行：横轴为宽基分类，value=True 红 / False 绿。"""
+    key: str  # macd / obv / kdj / rsi / ma
+    label: str  # 纵轴标签
+    condition: str = ""  # 判定条件说明
+    values: Dict[str, Optional[bool]] = {}  # 分类名 → 是否满足条件（None=无数据）
+    details: Dict[str, Optional[str]] = {}  # 分类名 → 指标数值（tooltip）
+
+
+class EtfFlowIndicators(BaseModel):
+    """宽基技术指标表（仅宽基看板返回）。"""
+    date: str = ""  # 当前展示的信号日期 YYYY-MM-DD（所选日期对应的交易日）
+    latest_date: str = ""  # 最新可查看日期 YYYY-MM-DD（日期选择器上限）
+    available_dates: List[str] = []  # 可切换交易日（升序，预热完成后的全部交易日）
+    rows: List[EtfFlowIndicatorRow] = []
+
+
 class EtfFlowBoardResponse(BaseModel):
     cols: List[str]  # 宽基列名
     rows: List[EtfFlowBoardRow]
@@ -955,6 +987,7 @@ class EtfFlowBoardResponse(BaseModel):
     sh_close: Optional[Dict[str, float]] = None  # YYYY-MM-DD → 上证指数收盘（仅宽基）
     sh_pct_chg: Optional[Dict[str, float]] = None  # YYYY-MM-DD → 上证指数当日涨跌幅%（仅宽基）
     top20: Optional[EtfFlowTop20] = None  # 成交额前 20 宽基 ETF 每日净买入（仅宽基）
+    indicators: Optional[EtfFlowIndicators] = None  # 宽基技术指标信号表（仅宽基）
 
 
 class EtfFlowRankItem(BaseModel):

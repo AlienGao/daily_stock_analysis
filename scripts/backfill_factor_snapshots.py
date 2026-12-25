@@ -10,6 +10,7 @@
     python scripts/backfill_factor_snapshots.py --start 20260324 --end 20260515
     python scripts/backfill_factor_snapshots.py --dry-run          # 预览不写入
     python scripts/backfill_factor_snapshots.py --factors chip     # 仅回补 chip 快照
+    python scripts/backfill_factor_snapshots.py --start 20261224 --end 20261224 --mode postmarket  # 仅补盘后快照
     # 默认每 50 个交易日 WAL checkpoint(TRUNCATE)，可用 --wal-checkpoint-every 调整
 """
 
@@ -121,32 +122,9 @@ def get_trading_dates(start: str, end: str) -> List[str]:
 
 
 def load_all_factors():
-    """返回所有内置因子实例列表（同 engine._default_factors）。"""
-    from src.discovery.factors import (
-        MaEntryFactor,
-        MomentumFactor, MoneyFlowFactor, SectorFactor, TechnicalFactor,
-        BrokerRecommendFactor, FundamentalFactor, HotMoneyFactor, MarginFactor,
-        ChipFactor, InsiderBuyFactor, InstitutionHoldFactor, LimitFactor,
-        PerformanceFactor, PopularityFactor, RankingMomentumFactor, ReboundFactor,
-        BuybackFactor, ProfitForecastFactor, ConceptHeatFactor,
-    )
-    from src.discovery.factors.alpha042_factor import Alpha042Factor
-    from src.discovery.factors.vwap_deviation_factor import VwapDeviationFactor
-    from src.discovery.factors.gap_reversal_factor import GapReversalFactor
-    from src.discovery.factors.liquid_oversold_factor import LiquidOversoldFactor
-    from src.discovery.factors.vwap_reversal_factor import VwapReversalFactor
-    from src.discovery.factors.gtja114_factor import Gtja114Factor
-
-    return [
-        MaEntryFactor(),
-        MomentumFactor(), MoneyFlowFactor(), SectorFactor(), TechnicalFactor(),
-        BrokerRecommendFactor(), FundamentalFactor(), HotMoneyFactor(), MarginFactor(),
-        ChipFactor(), InsiderBuyFactor(), InstitutionHoldFactor(), LimitFactor(),
-        PerformanceFactor(), PopularityFactor(), RankingMomentumFactor(), ReboundFactor(),
-        BuybackFactor(), ProfitForecastFactor(), ConceptHeatFactor(),
-        Alpha042Factor(), VwapDeviationFactor(), GapReversalFactor(),
-        LiquidOversoldFactor(), VwapReversalFactor(), Gtja114Factor(),
-    ]
+    """返回所有内置因子实例列表（复用 engine 注册列表，避免因子增删后漂移）。"""
+    from src.discovery.engine import _all_factors
+    return _all_factors()
 
 
 # ---------------------------------------------------------------------------
@@ -175,6 +153,7 @@ def backfill(
     dry_run: bool = False,
     factor_filter: Optional[List[str]] = None,
     wal_checkpoint_every: int = 50,
+    modes: Optional[List[str]] = None,
 ):
     trading_dates = get_trading_dates(start_date, end_date)
     if not trading_dates:
@@ -183,7 +162,13 @@ def backfill(
 
     logger.info("交易日区间: %s ~ %s, 共 %d 个交易日", trading_dates[0], trading_dates[-1], len(trading_dates))
 
-    tushare_mock = MockTushareFetcher(trading_dates)
+    # chip/margin 等因子通过 _get_trade_dates() 取 5 日回看窗口，
+    # Mock 需带区间前足够的历史交易日，否则单日回补会退化为单日信号。
+    start_iso = start_date if "-" in start_date else f"{start_date[:4]}-{start_date[4:6]}-{start_date[6:]}"
+    lookback_start = (datetime.strptime(start_iso, "%Y-%m-%d") - timedelta(days=60)).strftime("%Y-%m-%d")
+    mock_trading_dates = get_trading_dates(lookback_start, end_date)
+    tushare_mock = MockTushareFetcher(mock_trading_dates)
+    target_modes = modes or ["intraday", "postmarket"]
     akshare_mock = MockAkshareFetcher()
     all_factors = load_all_factors()
     if factor_filter:
@@ -206,7 +191,7 @@ def backfill(
 
         logger.info("[%d/%d] %s", i + 1, len(trading_dates), td_str)
 
-        for mode in ("intraday", "postmarket"):
+        for mode in target_modes:
             raw_scores: Dict[str, pd.Series] = {}
             available = [f for f in all_factors if f.is_available(mode)]
             if not available:
@@ -279,6 +264,12 @@ def main():
         default=50,
         help="每处理 N 个交易日执行 WAL checkpoint(TRUNCATE)，0=仅结束时执行",
     )
+    parser.add_argument(
+        "--mode",
+        choices=("both", "intraday", "postmarket"),
+        default="both",
+        help="回补模式（默认 both；仅补盘后预测可用 postmarket）",
+    )
     args = parser.parse_args()
 
     factor_filter = None
@@ -290,13 +281,15 @@ def main():
     if args.end and len(args.end) == 8:
         end_date = f"{args.end[:4]}-{args.end[4:6]}-{args.end[6:]}"
 
-    logger.info("回补区间: %s ~ %s, dry_run=%s", start_date, end_date, args.dry_run)
+    logger.info("回补区间: %s ~ %s, dry_run=%s, mode=%s", start_date, end_date, args.dry_run, args.mode)
+    modes = ["intraday", "postmarket"] if args.mode == "both" else [args.mode]
     backfill(
         start_date,
         end_date,
         dry_run=args.dry_run,
         factor_filter=factor_filter,
         wal_checkpoint_every=args.wal_checkpoint_every,
+        modes=modes,
     )
 
 

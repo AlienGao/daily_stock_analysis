@@ -38,13 +38,13 @@ def fetch_881_index_list(fetcher) -> list[tuple[str, str]]:
 
 
 def fetch_ths_daily(fetcher, ts_code: str, start_date: str, end_date: str):
-    """拉取单个行业指数日线（ts_code, trade_date, close, pct_change, vol, amount）。"""
+    """拉取单个行业指数日线（ts_code, trade_date, open/high/low/close, pct_change, vol, amount）。"""
     fetcher._check_rate_limit()
     df = fetcher._api.ths_daily(
         ts_code=ts_code,
         start_date=start_date.replace("-", ""),
         end_date=end_date.replace("-", ""),
-        fields="ts_code,trade_date,close,pct_change,vol,amount",
+        fields="ts_code,trade_date,open,high,low,close,pct_change,vol,amount",
     )
     if df is None or df.empty:
         return None
@@ -81,11 +81,15 @@ def upsert_rows(db, ts_code: str, name: str, df) -> int:
         }
         for r in rows:
             td = str(r["trade_date"])
+            op, hi, lo = _v(r.get("open")), _v(r.get("high")), _v(r.get("low"))
             close, pct = _v(r.get("close")), _v(r.get("pct_change"))
             vol, amt = _v(r.get("vol")), _v(r.get("amount"))
             e = existing.get(td)
             if e is not None:
                 e.name = name
+                e.open = op
+                e.high = hi
+                e.low = lo
                 e.close = close
                 e.pct_change = pct
                 e.vol = vol
@@ -94,6 +98,7 @@ def upsert_rows(db, ts_code: str, name: str, df) -> int:
             else:
                 session.add(ThsIndustryIndexDaily(
                     ts_code=ts_code, trade_date=td, name=name,
+                    open=op, high=hi, low=lo,
                     close=close, pct_change=pct, vol=vol, amount=amt,
                 ))
             saved += 1

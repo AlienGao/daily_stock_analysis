@@ -151,22 +151,60 @@ def compute_industry_mv_daily(connection, win_start: str, end_date: str, industr
     return out
 
 
-def load_industry_index_daily(connection, win_start: str, end_date: str) -> dict[str, dict[str, tuple[float, float | None]]]:
-    """读取同花顺行业指数日线（ths_industry_index_daily，881xxx），返回 {行业名: {YYYY-MM-DD: (收盘, 涨跌幅%)}}。
+def load_industry_index_daily(
+    connection, win_start: str, end_date: str
+) -> dict[str, dict[str, tuple[float, float | None, float | None, float | None, float | None, float | None]]]:
+    """读取同花顺行业指数日线（ths_industry_index_daily，881xxx）。
 
-    行业名与 ths_industry_map.industry_name 一一对应（90/90 验证匹配）。
+    返回 {行业名: {YYYY-MM-DD: (收盘, 涨跌幅%, 开盘, 最高, 最低, 成交量)}}。
+    行业名与 ths_industry_map.industry_name 一一对应（90/90 验证匹配）；OHLC 缺失时对应元素为 None。
     """
     sql = """
-        SELECT name, trade_date, close, pct_change
+        SELECT name, trade_date, close, pct_change, open, high, low, vol
         FROM ths_industry_index_daily
         WHERE trade_date >= :ws AND trade_date <= :we
     """
     rows = connection.execute(text(sql), {"ws": win_start.replace("-", ""), "we": end_date.replace("-", "")}).all()
-    out: dict[str, dict[str, tuple[float, float | None]]] = {}
-    for name, td, close, pct in rows:
+    out: dict[str, dict[str, tuple[
+        float, float | None, float | None, float | None, float | None, float | None
+    ]]] = {}
+    for name, td, close, pct, op, hi, lo, vol in rows:
         d = str(td)
         iso = f"{d[:4]}-{d[4:6]}-{d[6:]}" if len(d) == 8 and "-" not in d else d
         if close is None:
             continue
-        out.setdefault(str(name), {})[iso] = (float(close), float(pct) if pct is not None else None)
+        out.setdefault(str(name), {})[iso] = (
+            float(close),
+            float(pct) if pct is not None else None,
+            float(op) if op is not None else None,
+            float(hi) if hi is not None else None,
+            float(lo) if lo is not None else None,
+            float(vol) if vol is not None else None,
+        )
     return out
+
+
+def build_industry_index_frame(idx_ind: dict[str, tuple]) -> pd.DataFrame:
+    """将单行业指数日线映射转为按日期升序的 OHLCV DataFrame。
+
+    open/high/low 缺失时以收盘价兜底（兼容尚未回填 OHLC 的历史行）。
+    """
+    rows: list[dict] = []
+    for d in sorted(idx_ind):
+        v = idx_ind[d]
+        close = v[0] if v else None
+        if close is None:
+            continue
+        op = v[2] if len(v) > 2 and v[2] is not None else close
+        hi = v[3] if len(v) > 3 and v[3] is not None else close
+        lo = v[4] if len(v) > 4 and v[4] is not None else close
+        vol = v[5] if len(v) > 5 else None
+        rows.append({
+            "date": d,
+            "open": float(op),
+            "high": float(hi),
+            "low": float(lo),
+            "close": float(close),
+            "volume": float(vol) if vol is not None else None,
+        })
+    return pd.DataFrame(rows, columns=["date", "open", "high", "low", "close", "volume"])

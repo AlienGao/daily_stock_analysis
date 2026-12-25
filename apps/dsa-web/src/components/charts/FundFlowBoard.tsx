@@ -4,7 +4,10 @@ import { BarChart } from 'echarts/charts';
 import { GridComponent, TooltipComponent } from 'echarts/components';
 import { CanvasRenderer } from 'echarts/renderers';
 import { Loader2, RefreshCw } from 'lucide-react';
+import { DatePicker } from 'antd';
+import dayjs, { type Dayjs } from 'dayjs';
 import { fetchEtfFlowBoard, fetchEtfFlowRank, fetchEtfThemeBoard, fetchEtfThemeRank, type EtfFlowBoardResponse, type EtfFlowRankResponse } from '../../api/publicFund';
+import { indicatorBg, indicatorDetailValues } from '../../utils/indicatorSignals';
 
 echarts.use([BarChart, GridComponent, TooltipComponent, CanvasRenderer]);
 
@@ -34,7 +37,6 @@ const textColor = (v: number | null): string => {
 /** 资金看板：宽基 / 行业主题 ETF 按类型聚合的日规模差值热力表（红=净流入，绿=净流出） */
 const FundFlowBoard: React.FC<{ kind?: 'base' | 'theme' }> = ({ kind = 'base' }) => {
   const isTheme = kind === 'theme';
-  const fetchBoard = isTheme ? fetchEtfThemeBoard : fetchEtfFlowBoard;
   const fetchRank = isTheme ? fetchEtfThemeRank : fetchEtfFlowRank;
   const title = isTheme ? '行业主题 ETF 资金看板' : '资金看板';
   const rankTitle = isTheme ? '行业主题 ETF · 区间净流入排行' : '宽基 ETF · 区间净流入排行';
@@ -45,6 +47,12 @@ const FundFlowBoard: React.FC<{ kind?: 'base' | 'theme' }> = ({ kind = 'base' })
   const [loading, setLoading] = useState(true);
   const [err, setErr] = useState<string | null>(null);
   const [range, setRange] = useState<'1m' | '3m' | '1y' | '3y'>('1m');
+  // 技术指标信号日期（null=最新交易日）；切换日期只刷新指标表，不重载看板
+  const [indicatorDate, setIndicatorDate] = useState<string | null>(null);
+  const [indicatorLoading, setIndicatorLoading] = useState(false);
+  const [indicatorErr, setIndicatorErr] = useState<string | null>(null);
+  const boardReqSeq = useRef(0);
+  const indicatorReqSeq = useRef(0);
   const days = RANGE_OPTIONS.find((o) => o.value === range)?.days ?? 22;
 
   // 底部汇总行：当前时间范围内各分类累计净流入（列求和，口径与排行图逐日累加一致）
@@ -72,16 +80,72 @@ const FundFlowBoard: React.FC<{ kind?: 'base' | 'theme' }> = ({ kind = 'base' })
 
   // 成本线/浮盈行（仅宽基）：后端返回 cost 字段时展示
   const hasCostRows = !!(data && !isTheme && data.cost && Object.keys(data.cost).length > 0);
+  // 技术指标表（仅宽基）：横轴与热力图宽基列一致（去掉右端“汇总”列）
+  const indicatorData = !isTheme && data?.indicators?.rows?.length ? data.indicators : null;
+  const indicatorCats = useMemo(
+    () => (data ? data.cols.filter((c) => c !== '汇总') : []),
+    [data],
+  );
+  const indicatorLatestDate = indicatorData?.latest_date || indicatorData?.date || '';
+  const indicatorAvailable = useMemo(
+    () => new Set(indicatorData?.available_dates ?? []),
+    [indicatorData],
+  );
+  const indicatorActiveDate = indicatorDate ?? indicatorData?.date ?? '';
+  const disabledIndicatorDate = (current: Dayjs): boolean => {
+    if (!current) return false;
+    const ds = current.format('YYYY-MM-DD');
+    if (indicatorLatestDate && ds > indicatorLatestDate) return true;
+    if (indicatorAvailable.size > 0) return !indicatorAvailable.has(ds);
+    return false;
+  };
   // 底部固定行高（px），用于 sticky bottom 偏移：浮盈在最底(0)、成本线(38)、汇总(76)
   const FOOT_H = 38;
 
-  const load = (d: number = days) => {
+  const load = (d: number = days, date: string | null = indicatorDate) => {
+    const seq = ++boardReqSeq.current;
+    // 区间/刷新会重新拉取看板与指标，作废进行中的指标单项请求
+    indicatorReqSeq.current += 1;
+    setIndicatorLoading(false);
+    setIndicatorErr(null);
     setLoading(true);
     setErr(null);
-    fetchBoard(d)
-      .then((resp) => setData(resp))
-      .catch((e: unknown) => setErr(e instanceof Error ? e.message : String(e)))
-      .finally(() => setLoading(false));
+    const request = isTheme ? fetchEtfThemeBoard(d) : fetchEtfFlowBoard(d, date);
+    request
+      .then((resp) => {
+        if (seq !== boardReqSeq.current) return;
+        setData(resp);
+      })
+      .catch((e: unknown) => {
+        if (seq !== boardReqSeq.current) return;
+        setErr(e instanceof Error ? e.message : String(e));
+      })
+      .finally(() => {
+        if (seq === boardReqSeq.current) setLoading(false);
+      });
+  };
+
+  const loadIndicators = (date: string) => {
+    const prevDate = indicatorDate;
+    const seq = ++indicatorReqSeq.current;
+    setIndicatorDate(date);
+    setIndicatorLoading(true);
+    setIndicatorErr(null);
+    fetchEtfFlowBoard(days, date)
+      .then((resp) => {
+        if (seq !== indicatorReqSeq.current) return;
+        // 输入非交易日/超范围日期时后端会落至最近可用交易日，选择器同步为实际生效日期
+        setIndicatorDate(resp.indicators?.date ?? date);
+        setData((cur) => (cur ? { ...cur, indicators: resp.indicators } : resp));
+      })
+      .catch((e: unknown) => {
+        if (seq !== indicatorReqSeq.current) return;
+        setIndicatorDate(prevDate);
+        setIndicatorErr(e instanceof Error ? e.message : String(e));
+      })
+      .finally(() => {
+        if (seq === indicatorReqSeq.current) setIndicatorLoading(false);
+      });
   };
 
   useEffect(() => {
@@ -162,6 +226,117 @@ const FundFlowBoard: React.FC<{ kind?: 'base' | 'theme' }> = ({ kind = 'base' })
 
   return (
     <div className="flex flex-col gap-2">
+      {indicatorData && (
+        <div className="overflow-hidden rounded-lg border border-white/10 bg-black/20">
+          <div className="flex flex-wrap items-center justify-between gap-2 px-3 py-2">
+            <div>
+              <h3 className="text-sm font-semibold text-foreground">宽基技术指标信号</h3>
+              <p className="mt-0.5 text-[11px] text-tertiary-text">
+                单元格为指标数值（顺序同条件） · 红底=满足，绿底=不满足，灰=数据不足
+                {indicatorData.date ? ` · 指标日期 ${indicatorData.date}` : ''}
+                {indicatorErr ? <span className="ml-2 text-red-400">指标加载失败：{indicatorErr}</span> : null}
+              </p>
+            </div>
+            <div className="flex items-center gap-3 text-[11px] text-tertiary-text">
+              <span className="flex items-center gap-1">
+                <span className="inline-block h-2.5 w-2.5 rounded-sm bg-red-500/80" />
+                满足
+              </span>
+              <span className="flex items-center gap-1">
+                <span className="inline-block h-2.5 w-2.5 rounded-sm bg-green-500/80" />
+                不满足
+              </span>
+              <span className="flex items-center gap-1.5">
+                {indicatorLoading && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
+                <DatePicker
+                  size="small"
+                  allowClear={false}
+                  format="YYYY-MM-DD"
+                  value={indicatorActiveDate ? dayjs(indicatorActiveDate) : null}
+                  disabled={loading || indicatorLoading}
+                  disabledDate={disabledIndicatorDate}
+                  onChange={(d) => {
+                    if (d) loadIndicators(d.format('YYYY-MM-DD'));
+                  }}
+                  style={{ width: 132 }}
+                />
+              </span>
+            </div>
+          </div>
+          <div className="overflow-x-auto border-t border-white/10">
+            <table className="w-full table-fixed text-[13px]">
+              <thead>
+                <tr>
+                  <th className="w-[104px] border-b border-r border-white/10 bg-[#12141c] px-2 py-2 text-left font-medium text-secondary-text">
+                    指标
+                  </th>
+                  {indicatorCats.map((c) => (
+                    <th
+                      key={c}
+                      className="border-b border-white/10 bg-[#12141c] px-2 py-2 text-center font-medium whitespace-nowrap text-secondary-text"
+                    >
+                      {c}
+                    </th>
+                  ))}
+                </tr>
+              </thead>
+              <tbody>
+                {indicatorData.rows.map((row) => {
+                  return (
+                    <tr key={row.key} className="hover:bg-white/5">
+                      <td
+                        className="border-b border-r border-white/10 bg-[#12141c] px-2 py-2"
+                        title={row.condition ? `${row.label}：${row.condition}` : row.label}
+                      >
+                        <div className="font-medium leading-tight text-foreground">{row.label}</div>
+                        {row.condition && (
+                          <div className="mt-0.5 truncate text-[10px] leading-tight text-tertiary-text">
+                            {row.condition}
+                          </div>
+                        )}
+                      </td>
+                      {indicatorCats.map((c) => {
+                        const v = row.values?.[c] ?? null;
+                        const detail = row.details?.[c];
+                        const detailValues = indicatorDetailValues(detail);
+                        const status = v == null ? '数据不足' : v ? '满足' : '不满足';
+                        const title = `${c} · ${row.label}：${status}（${row.condition || row.label}${
+                          detail ? ` · ${detail}` : ''
+                        }）`;
+                        return (
+                          <td
+                            key={c}
+                            className={`border-b border-white/5 px-1 py-1.5 text-center font-mono tabular-nums ${
+                              v == null ? 'text-[11px] font-semibold' : 'text-[10px] font-medium'
+                            }`}
+                            style={{
+                              background: indicatorBg(v),
+                              color: v == null ? 'var(--text-tertiary, #64748b)' : '#ffffff',
+                            }}
+                            title={title}
+                          >
+                            {v == null || detailValues.length === 0 ? (
+                              '--'
+                            ) : (
+                              <div className="flex flex-col items-center gap-0.5 leading-[1.25]">
+                                {detailValues.map((value, i) => (
+                                  <span key={`${value}-${i}`} className="whitespace-nowrap">
+                                    {value}
+                                  </span>
+                                ))}
+                              </div>
+                            )}
+                          </td>
+                        );
+                      })}
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      )}
       <div className="flex items-center justify-between">
         <div>
           <h2 className="text-lg font-semibold text-foreground">{title}</h2>

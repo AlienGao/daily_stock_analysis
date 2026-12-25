@@ -5,7 +5,9 @@
   score = Σ 事件权重 × 0.5^(距今天数 / 半衰期)
   - 立案/处罚、退市风险类不衰减（half_life_days=None，永久保留）
   - 中危/提示类按半衰期衰减，贡献 <5% 时标签失效
-负向语境标题（撤销/不存在/解除等）整条跳过，不产生事件。
+负向语境标题（撤销/不存在/解除等）整条跳过，不产生事件；
+另：已撤销退市风险警示的，撤销日前的退市风险事件失效；重大资产置换
+完成后更名的换壳公司，按置换完成日截断历史事件（见 detect_reorg_reset_date）。
 """
 from __future__ import annotations
 
@@ -40,7 +42,7 @@ RISK_TAG_RULES: tuple[RiskTagRule, ...] = (
         tag='delisting', label='退市风险', level='high', weight=10.0,
         half_life_days=None,  # 持续到风险警示撤销
         keywords=(
-            '退市风险警示', '*ST', '＊ST', '终止上市', '强制退市', '暂停上市',
+            '退市风险警示', '终止上市', '强制退市', '暂停上市',
             '无法表示意见', '否定意见', '持续经营存在重大不确定性',
             '叠加实施其他风险警示',
         ),
@@ -75,7 +77,7 @@ RISK_TAG_RULES: tuple[RiskTagRule, ...] = (
 # ── 负向语境：标题命中任一短语则整条公告跳过（不产生事件） ──
 NEGATIVE_PHRASES: tuple[str, ...] = (
     '撤销', '撤回', '解除', '不存在', '取消', '终止调查', '终止核查',
-    '无需', '未发生', '不会', '豁免',
+    '无需', '未发生', '不会', '豁免', '免于', '不予', '已消除',
     # 例行合规披露（每家公司每年一条，非风险事件）
     '专项说明', '专项报告', '专项审计', '往来情况', '情况的说明', '自查报告',
 )
@@ -89,6 +91,82 @@ _ANY_KW_PATTERN = re.compile('|'.join(sorted({re.escape(k) for r in RISK_TAG_RUL
 _TAG_RULE_MAP = {r.tag: r for r in RISK_TAG_RULES}
 
 LEVEL_ORDER = {'high': 3, 'mid': 2, 'low': 1}
+
+# 已完成撤销退市风险警示的标题特征：排除申请/进展/继续被实施退市风险警示等未生效情形
+_REVOKE_EXCLUDE = ('申请', '争取', '拟撤销', '暂不', '进展', '已取消', '取消', '可能')
+# 撤销后仍继续/仍处于退市风险警示（含财务类、规范类等部分撤销），或撤销其他风险警示同时实施退市风险警示
+_REVOKE_ONGOING_RE = re.compile(r'(?:继续|仍)[^，。；]{0,12}退市风险警示')
+_REVOKE_REIMPOSE_RE = re.compile(
+    r'(?:其他风险警示|相关风险警示)[^，。；]{0,20}(?:实施|实行|被实施)退市风险警示'
+)
+
+# 重大资产置换完成公告（排除进展、中介核查/法律意见、摘要、评估等文档）
+_REORG_COMPLETION_RE = re.compile(r'重大资产置换.*(?:实施情况|实施完成|实施完毕|过户完成|完成过户)')
+_REORG_EXCLUDE = (
+    '进展', '核查意见', '法律意见', '独立财务顾问', '财务顾问', '持续督导',
+    '摘要', '评估', '减值', '业绩承诺', '问询', '保荐', '审计', '备考', '说明',
+)
+_REORG_RENAME_WINDOW_DAYS = 730
+
+
+def _parse_iso_date(value: object) -> Optional[date]:
+    try:
+        return datetime.strptime(str(value)[:10], '%Y-%m-%d').date()
+    except (TypeError, ValueError):
+        return None
+
+
+def is_delisting_revocation(title: str) -> bool:
+    """标题是否为已完成撤销退市风险警示的公告（非申请、进展或仍继续被实施退市风险警示）。"""
+    t = title or ''
+    if '撤销' not in t or '退市风险警示' not in t:
+        return False
+    if any(p in t for p in _REVOKE_EXCLUDE):
+        return False
+    if _REVOKE_ONGOING_RE.search(t) or _REVOKE_REIMPOSE_RE.search(t):
+        return False
+    return True
+
+
+def _is_reorg_completion(title: str) -> bool:
+    t = title or ''
+    if not _REORG_COMPLETION_RE.search(t):
+        return False
+    return not any(p in t for p in _REORG_EXCLUDE)
+
+
+def _is_rename_announcement(title: str) -> bool:
+    t = title or ''
+    return '证券简称' in t and ('变更' in t or '更名' in t) and '进展' not in t
+
+
+def detect_reorg_reset_date(announcements) -> Optional[str]:
+    """检测重大资产置换完成并随后更名的换壳公司，返回风险历史截断日（置换完成日）。
+
+    announcements: 可迭代的 (ann_date, title)。仅当重大资产置换实施完成/过户完成公告
+    之后 2 年内出现证券简称变更公告才认定为换壳，避免普通更名/一般重组误伤。
+    """
+    comp_dates: list[date] = []
+    rename_dates: list[date] = []
+    for ann_date, title in announcements:
+        dt = _parse_iso_date(ann_date)
+        if dt is None:
+            continue
+        if _is_reorg_completion(str(title or '')):
+            comp_dates.append(dt)
+        if _is_rename_announcement(str(title or '')):
+            rename_dates.append(dt)
+    if not comp_dates or not rename_dates:
+        return None
+    comp_dates = sorted(set(comp_dates))
+    for rdt in sorted(set(rename_dates), reverse=True):
+        matched = [
+            cdt for cdt in comp_dates
+            if 0 <= (rdt - cdt).days <= _REORG_RENAME_WINDOW_DAYS
+        ]
+        if matched:
+            return min(matched).isoformat()
+    return None
 
 
 @dataclass
@@ -125,10 +203,19 @@ def match_events(title: str, ann_date: str) -> list[str]:
     return tags
 
 
-def compute_risk(code: str, events: list[RiskEvent], name: str = '') -> RiskTagResult:
+def compute_risk(
+    code: str,
+    events: list[RiskEvent],
+    name: str = '',
+    *,
+    delisting_revocations=None,
+    since_date: Optional[str] = None,
+) -> RiskTagResult:
     """按事件列表计算个股风险分与标签。
 
     事件 = (标签, 公告日期, 标题)。重复公告（如同一事件的多条进展）按规则累加。
+    delisting_revocations: 已完成撤销退市风险警示的日期列表，撤销日及之前的退市风险事件作废。
+    since_date: 风险历史截断日（换壳/重大资产置换完成日），之前的事件不参与计算。
     """
     today = date.today()
     res = RiskTagResult(code=code, name=name)
@@ -136,13 +223,23 @@ def compute_risk(code: str, events: list[RiskEvent], name: str = '') -> RiskTagR
     level_rank = 0
     last_dt: Optional[date] = None
 
+    revoke_dt: Optional[date] = None
+    for raw_dt in (delisting_revocations or ()):
+        parsed = _parse_iso_date(raw_dt)
+        if parsed is not None and (revoke_dt is None or parsed > revoke_dt):
+            revoke_dt = parsed
+    reset_dt = _parse_iso_date(since_date) if since_date else None
+
     for ev in events:
         rule = _TAG_RULE_MAP.get(ev.tag)
         if rule is None:
             continue
-        try:
-            ev_dt = datetime.strptime(ev.ann_date, '%Y-%m-%d').date()
-        except ValueError:
+        ev_dt = _parse_iso_date(ev.ann_date)
+        if ev_dt is None:
+            continue
+        if reset_dt is not None and ev_dt < reset_dt:
+            continue
+        if ev.tag == 'delisting' and revoke_dt is not None and ev_dt <= revoke_dt:
             continue
         days = (today - ev_dt).days
         if days < 0:

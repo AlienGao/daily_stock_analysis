@@ -19,6 +19,7 @@ export type PublicFundPortfolioTopItem = {
   rzye_change_pct?: number | null; // 融资余额较上一交易日涨跌 %
   kdj_score?: number | null; // 个股 KDJ 多信号评分（stock_kdj_daily 最新日）
   kdj_rating?: string | null; // 操作评级
+  indicator_signals?: StockIndicatorSignals | null; // 5 指标信号（MACD/OBV/KDJ/RSI/MA）
   board_corr?: number | null; // 与所处板块指数近 120 日日收益相关系数
   board_index?: string | null; // 对应板块指数名称
   risk_level?: string | null; // 风险级别 high/mid/low（无标签为 null）
@@ -73,6 +74,7 @@ export async function fetchPortfolioTop(
   sortOrder: 'asc' | 'desc' = 'desc',
   keyword?: string | null,
   universe: 'holdings' | 'all' = 'holdings',
+  riskLevel?: 'high' | 'mid' | 'low' | null,
 ): Promise<PublicFundPortfolioTopResponse> {
   const resp = await apiClient.get<PublicFundPortfolioTopResponse>('/api/v1/public-fund/portfolio-top', {
     params: {
@@ -81,6 +83,7 @@ export async function fetchPortfolioTop(
       ...(sortBy ? { sort_by: sortBy, sort_order: sortOrder } : {}),
       ...(keyword ? { keyword } : {}),
       universe,
+      ...(riskLevel ? { risk_level: riskLevel } : {}),
     },
     timeout: 90_000, // 冷缓存首次聚合百万行持仓较慢，放宽默认 30s
   });
@@ -714,6 +717,7 @@ export type IndustryKdjResponse = {
   market_state: string;
   rating: string;
   points: IndustryKdjPoint[];
+  indicator_signals?: StockIndicatorSignals | null;
 };
 
 export type IndustryKdjAllResponse = {
@@ -755,6 +759,19 @@ export type StockKdjPoint = {
   down_streak: number | null;
 };
 
+export type StockIndicatorSignal = {
+  key: string;
+  label: string;
+  condition: string;
+  passed: boolean | null; // true=满足 / false=不满足 / null=数据不足
+  detail: string | null;
+};
+
+export type StockIndicatorSignals = {
+  date: string | null; // 指标对应交易日
+  items: StockIndicatorSignal[];
+};
+
 export type StockKdjResponse = {
   code: string;
   latest_date: string;
@@ -764,6 +781,7 @@ export type StockKdjResponse = {
   market_state: string;
   rating: string;
   points: StockKdjPoint[];
+  indicator_signals?: StockIndicatorSignals | null;
 };
 
 export async function fetchStockKdjScore(code: string, days = 750): Promise<StockKdjResponse> {
@@ -960,6 +978,21 @@ export type EtfFlowTop20 = {
   rows: EtfFlowTopRow[];
 };
 
+export type EtfFlowIndicatorRow = {
+  key: string; // macd / obv / kdj / rsi / ma
+  label: string;
+  condition?: string;
+  values: Record<string, boolean | null>; // 分类名 → 是否满足（null=数据不足）
+  details?: Record<string, string | null>; // 分类名 → 指标数值（tooltip）
+};
+
+export type EtfFlowIndicators = {
+  date?: string; // 当前展示的指标信号日期 YYYY-MM-DD
+  latest_date?: string; // 最新可查看日期 YYYY-MM-DD（日期选择器上限）
+  available_dates?: string[]; // 可切换交易日（升序）
+  rows: EtfFlowIndicatorRow[];
+};
+
 export type EtfFlowBoardResponse = {
   cols: string[];
   rows: EtfFlowBoardRow[];
@@ -968,11 +1001,15 @@ export type EtfFlowBoardResponse = {
   sh_close?: Record<string, number> | null; // YYYY-MM-DD → 上证指数收盘（仅宽基）
   sh_pct_chg?: Record<string, number> | null; // YYYY-MM-DD → 上证指数当日涨跌幅%（仅宽基）
   top20?: EtfFlowTop20 | null; // 成交额前 20 宽基 ETF 每日净买入（仅宽基）
+  indicators?: EtfFlowIndicators | null; // 宽基技术指标信号表（仅宽基）
 };
 
-export async function fetchEtfFlowBoard(days = 20): Promise<EtfFlowBoardResponse> {
+export async function fetchEtfFlowBoard(
+  days = 20,
+  indicatorDate?: string | null,
+): Promise<EtfFlowBoardResponse> {
   const resp = await apiClient.get<EtfFlowBoardResponse>('/api/v1/market/etf-flow-board', {
-    params: { days },
+    params: indicatorDate ? { days, indicator_date: indicatorDate } : { days },
     timeout: 120_000, // 近 3 年窗口冷查询约数秒，放宽默认 30s
   });
   return resp.data;

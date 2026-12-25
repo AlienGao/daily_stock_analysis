@@ -83,13 +83,13 @@
 
 ## 三、盘后扫描（ensure_postmarket_scan）
 
-**入口**: `pipeline.py:2136` → `auto_discover` 触发
+**入口**: `main.py --discover-only` → `ensure_postmarket_scan(tushare_fetcher, akshare_fetcher, force=True)`
 
 ### 时序
 
-由 `StockAnalysisPipeline._run_impl()` 中的 `auto_discover` 标志控制，每日运行一次（通常在 15:30+ 数据刷新后）。
+每日盘后运行一次：先执行全量盘后数据同步，再做 `engine.discover(mode="postmarket")`，并落库 `factor_score_snapshots` 与 `scan_result_postmarket`（快测页面依赖 postmarket 因子快照）。
 
-### 完整流程 (scanner.py:1815-1941)
+### 完整流程 (scanner.py)
 
 ```
 ensure_postmarket_scan(tushare_fetcher, akshare_fetcher)

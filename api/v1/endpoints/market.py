@@ -9,7 +9,7 @@ import threading
 from typing import Any, Optional
 
 from fastapi import APIRouter, HTTPException, Query
-from sqlalchemy import text
+from sqlalchemy import bindparam, text
 
 from api.v1.schemas.common import ErrorResponse
 from api.v1.schemas.market import (
@@ -58,6 +58,8 @@ from api.v1.schemas.market import (
     IndustryKdjPoint,
     IndustryKdjResponse,
     IndustryKdjAllResponse,
+    StockIndicatorSignal,
+    StockIndicatorSignals,
     StockKdjPoint,
     StockKdjResponse,
     StockKdjLatestItem,
@@ -77,6 +79,7 @@ from api.v1.schemas.market import (
     SwMemberStock,
     EtfFlowBoardResponse,
     EtfFlowCostItem,
+    EtfFlowIndicators,
     EtfFlowRankItem,
     EtfFlowRankResponse,
     EtfFlowBoardRow,
@@ -1869,6 +1872,27 @@ def _board_kdj_breadth_uncached(board: str) -> KdjBreadthResponse:
     return resp
 
 
+def _build_industry_indicator_signals(idx_ind: dict) -> StockIndicatorSignals:
+    """行业指数 5 指标信号：复用宽基/个股同口径，基于同花顺行业指数 OHLCV。"""
+    from src.etf_flow_indicators import (
+        build_indicator_signal_items,
+        compute_etf_flow_indicator_signals,
+    )
+    from src.market_kdj import build_industry_index_frame
+
+    frame = build_industry_index_frame(idx_ind)
+    if frame.empty:
+        return StockIndicatorSignals(
+            date=None,
+            items=[StockIndicatorSignal(**it) for it in build_indicator_signal_items()],
+        )
+    signals = compute_etf_flow_indicator_signals(frame)
+    return StockIndicatorSignals(
+        date=str(frame["date"].iloc[-1]),
+        items=[StockIndicatorSignal(**it) for it in build_indicator_signal_items(signals)],
+    )
+
+
 @router.get(
     "/industry-kdj-breadth",
     response_model=IndustryKdjResponse,
@@ -2001,6 +2025,7 @@ def get_industry_kdj_breadth(
         market_state=market_state,
         rating=rating,
         points=points,
+        indicator_signals=_build_industry_indicator_signals(idx_ind),
     )
     _INDUSTRY_KDJ_CACHE.clear()
     _INDUSTRY_KDJ_CACHE[(industry, days, latest_str)] = (_time.time(), resp)
@@ -2112,6 +2137,7 @@ def get_industry_kdj_all(
         return IndustryKdjResponse(
             industry=industry, latest_date=last.date, stock_n=int(last.stock_n or 0),
             score=score, market_state=market_state, rating=rating, points=points,
+            indicator_signals=_build_industry_indicator_signals(idx_ind),
         )
 
     import bisect as _bisect
@@ -2143,6 +2169,88 @@ def _norm_stock_code(code: str) -> str:
     if "." in c:
         c = c.split(".")[0]
     return c
+
+
+def load_stock_indicator_signals_batch(
+    db, codes: list[str], end_date: Optional[str] = None
+) -> dict[str, StockIndicatorSignals]:
+    """批量计算个股 5 指标信号（6 位裸码 → 信号），复用资金看板同一口径。
+
+    单次查询每个代码截至 end_date 的最近 180 根 stock_daily OHLCV；无行情代码
+    返回 5 项均为 None 的结构（前端展示为灰横线/数据不足）。
+    """
+    import pandas as _pd
+
+    from src.etf_flow_indicators import (
+        build_indicator_signal_items,
+        compute_etf_flow_indicator_signals,
+    )
+
+    bare_codes = sorted({
+        str(c or "").split(".")[0].strip()
+        for c in codes
+        if str(c or "").strip()
+    })
+    if not bare_codes:
+        return {}
+    out: dict[str, StockIndicatorSignals] = {
+        code: StockIndicatorSignals(
+            date=None,
+            items=[StockIndicatorSignal(**it) for it in build_indicator_signal_items()],
+        )
+        for code in bare_codes
+    }
+
+    with db.get_session() as session:
+        conn = session.connection()
+        effective_date = end_date
+        if not effective_date:
+            effective_date = conn.execute(text(
+                "SELECT MAX(date) FROM stock_daily "
+                "WHERE code NOT LIKE 'HK%' AND code NOT LIKE '%.HK'"
+            )).scalar()
+        if not effective_date:
+            session.commit()
+            return out
+        stmt = text("""
+            SELECT code, date, open, high, low, close, volume
+            FROM (
+                SELECT code, date, open, high, low, close, volume,
+                       ROW_NUMBER() OVER (PARTITION BY code ORDER BY date DESC) AS rn
+                FROM stock_daily
+                WHERE code IN :codes AND date <= :d
+            ) t
+            WHERE rn <= 180
+            ORDER BY code, date
+        """).bindparams(bindparam("codes", expanding=True))
+        df = _pd.read_sql(
+            stmt,
+            conn,
+            params={"codes": bare_codes, "d": effective_date},
+            parse_dates=["date"],
+        )
+        session.commit()
+    if df.empty:
+        return out
+    for code, sub in df.groupby("code", sort=False):
+        sub = sub.reset_index(drop=True)
+        signals = compute_etf_flow_indicator_signals(sub)
+        out[str(code).split(".")[0].strip()] = StockIndicatorSignals(
+            date=str(sub["date"].iloc[-1])[:10],
+            items=[StockIndicatorSignal(**it) for it in build_indicator_signal_items(signals)],
+        )
+    return out
+
+
+def _load_stock_indicator_signals(db, code: str, end_date: str) -> Optional[StockIndicatorSignals]:
+    """单只个股 5 指标信号（个股展开行等单股场景）。"""
+    try:
+        return load_stock_indicator_signals_batch(db, [code], end_date).get(
+            str(code).split(".")[0].strip()
+        )
+    except Exception as exc:
+        logger.warning("Failed to load stock indicator bars for %s: %s", code, exc)
+        return None
 
 
 def _stock_kdj_incremental(db) -> str:
@@ -2322,6 +2430,7 @@ def get_stock_kdj_score(
         market_state=market_state_of(last.risk_pct),
         rating=rating_of(score),
         points=points,
+        indicator_signals=_load_stock_indicator_signals(db, code, latest_str),
     )
     _STOCK_KDJ_CACHE.clear()
     _STOCK_KDJ_CACHE[(code, days, latest_str)] = (_time.time(), resp)
@@ -3246,7 +3355,8 @@ def get_sw_quadrant_members(
 
 # ---------- 资金看板：宽基 ETF 分类聚合规模日差值 ----------
 
-_ETF_FLOW_CACHE: dict = {}  # key: days → (时间戳, EtfFlowBoardResponse)
+_ETF_FLOW_CACHE: dict = {}  # key: days → (时间戳, EtfFlowBoardResponse 基础数据，不含 indicators)
+_ETF_FLOW_INDICATOR_CACHE: dict = {}  # key: 指标请求日期 or "__latest__" → (时间戳, EtfFlowIndicators)
 _ETF_FLOW_TTL = 600  # 秒
 _ETF_TOP20_CACHE: dict = {}  # trade_date → (时间戳, list[EtfFlowTopItem])
 
@@ -3321,6 +3431,246 @@ _ETF_FLOW_INDEX: dict[str, str] = {
     "上证180": "000010.SH",
 }
 
+# 宽基技术指标所用代表指数：科创板优先用科创综指（已有日线），缺失时回退 `_ETF_FLOW_INDEX`
+_ETF_FLOW_INDICATOR_INDEX: dict[str, str] = {
+    **_ETF_FLOW_INDEX,
+    "科创板": "000680.SH",
+}
+_ETF_FLOW_INDICATOR_BARS = 180  # 指标计算读取的日线根数（含 EMA/MA/RSI 预热）
+_ETF_FLOW_INDICATOR_MIN_BARS = 60  # 少于该根数时尝试从 Tushare 补拉历史
+_ETF_FLOW_INDICATOR_DATE_LIMIT = 1500  # 日期选择器最多提供的交易日数（约 6 年）
+
+
+def _etf_flow_indicator_index_code(cat: str) -> str | None:
+    return _ETF_FLOW_INDICATOR_INDEX.get(cat)
+
+
+def _fmt_trade_date(d: Optional[str]) -> str:
+    s = str(d or "").strip()
+    if len(s) == 8 and s.isdigit():
+        return f"{s[:4]}-{s[4:6]}-{s[6:]}"
+    return s
+
+
+def _normalize_indicator_date(raw: Optional[str]) -> Optional[str]:
+    """校验并归一化指标日期查询参数为 YYYYMMDD；空值表示最新交易日。"""
+    if raw is None:
+        return None
+    s = str(raw).strip()
+    if not s:
+        return None
+    s2 = s.replace("-", "")
+    if len(s2) != 8 or not s2.isdigit():
+        raise HTTPException(status_code=400, detail={
+            "error": "invalid_indicator_date",
+            "message": "indicator_date 需为 YYYY-MM-DD 或 YYYYMMDD",
+        })
+    from datetime import datetime as _dt
+    try:
+        _dt.strptime(s2, "%Y%m%d")
+    except ValueError:
+        raise HTTPException(status_code=400, detail={
+            "error": "invalid_indicator_date",
+            "message": "indicator_date 不是有效日期",
+        })
+    return s2
+
+
+def _load_index_daily_frame(
+    db,
+    api,
+    idx_code: str,
+    latest_d: Optional[str] = None,
+    end_d: Optional[str] = None,
+):
+    """读取指数截至 end_d（默认 latest_d）的近 N 根日线（不足时懒补 Tushare 并落库），返回升序 DataFrame。"""
+    import pandas as _pd
+    from datetime import datetime as _dt, timedelta as _td
+
+    cutoff = str(end_d or latest_d or "").strip()
+
+    def _query():
+        sql = (
+            "SELECT trade_date, open, high, low, close, vol FROM index_daily "
+            "WHERE ts_code = :c AND close IS NOT NULL"
+        )
+        params: dict[str, object] = {"c": idx_code, "n": _ETF_FLOW_INDICATOR_BARS}
+        if cutoff:
+            sql += " AND trade_date <= :e"
+            params["e"] = cutoff
+        sql += " ORDER BY trade_date DESC LIMIT :n"
+        with db.get_session() as session:
+            rows = session.connection().execute(text(sql), params).fetchall()
+            session.commit()
+        return rows
+
+    rows = _query()
+    if len(rows) < _ETF_FLOW_INDICATOR_MIN_BARS and api is not None:
+        try:
+            end_dt = _dt.strptime(cutoff, "%Y%m%d") if cutoff else _dt.now()
+        except ValueError:
+            end_dt = _dt.now()
+        end_str = cutoff if cutoff.isdigit() and len(cutoff) == 8 else end_dt.strftime("%Y%m%d")
+        start_d = (end_dt - _td(days=600)).strftime("%Y%m%d")
+        try:
+            df = api.index_daily(ts_code=idx_code, start_date=start_d, end_date=end_str)
+        except Exception:  # noqa: BLE001
+            df = None
+        if df is not None and not df.empty:
+            def _num(v):
+                if v is None or v != v:
+                    return None
+                try:
+                    return float(v)
+                except (TypeError, ValueError):
+                    return None
+
+            irows = []
+            for r in df.itertuples():
+                d = str(getattr(r, "trade_date", "") or "")
+                cl = _num(getattr(r, "close", None))
+                if not d or cl is None:
+                    continue
+                irows.append({
+                    "ts_code": idx_code, "trade_date": d,
+                    "open": _num(getattr(r, "open", None)),
+                    "high": _num(getattr(r, "high", None)),
+                    "low": _num(getattr(r, "low", None)),
+                    "close": cl,
+                    "pre_close": _num(getattr(r, "pre_close", None)),
+                    "pct_chg": _num(getattr(r, "pct_chg", None)),
+                    "vol": _num(getattr(r, "vol", None)),
+                    "amount": _num(getattr(r, "amount", None)),
+                })
+            if irows:
+                with db.get_session() as session:
+                    conn = session.connection()
+                    conn.execute(text("""
+                        INSERT INTO index_daily (ts_code, trade_date, open, high, low, close,
+                            pre_close, pct_chg, vol, amount)
+                        VALUES (:ts_code, :trade_date, :open, :high, :low, :close,
+                            :pre_close, :pct_chg, :vol, :amount)
+                        ON CONFLICT(ts_code, trade_date) DO UPDATE SET
+                            close=excluded.close, open=excluded.open, high=excluded.high,
+                            low=excluded.low, pre_close=excluded.pre_close, pct_chg=excluded.pct_chg,
+                            vol=excluded.vol, amount=excluded.amount, updated_at=CURRENT_TIMESTAMP
+                    """), irows)
+                    session.commit()
+                rows = _query()
+
+    if not rows:
+        return None
+    recs = [
+        {
+            "date": str(r.trade_date),
+            "open": r.open,
+            "high": r.high,
+            "low": r.low,
+            "close": r.close,
+            "volume": r.vol,
+        }
+        for r in reversed(rows)
+    ]
+    return _pd.DataFrame(recs, columns=["date", "open", "high", "low", "close", "volume"])
+
+
+def _etf_flow_trade_dates(db, latest_d: Optional[str] = None) -> list[str]:
+    """读取可用于指标日期切换的交易日（升序；基准沪深300，缺数据时回退上证指数）。"""
+    def _load(ts_code: str) -> list[str]:
+        sql = (
+            "SELECT trade_date AS d FROM index_daily "
+            "WHERE ts_code = :c AND close IS NOT NULL"
+        )
+        params: dict[str, object] = {"c": ts_code, "n": _ETF_FLOW_INDICATOR_DATE_LIMIT}
+        if latest_d:
+            sql += " AND trade_date <= :e"
+            params["e"] = latest_d
+        sql += " ORDER BY trade_date DESC LIMIT :n"
+        with db.get_session() as session:
+            rows = session.connection().execute(text(sql), params).fetchall()
+            session.commit()
+        return [str(r.d) for r in rows]
+
+    dates = sorted(set(_load("000300.SH")))
+    if not dates:
+        dates = sorted(set(_load("000001.SH")))
+    return dates
+
+
+def _build_etf_flow_indicators(
+    db,
+    api,
+    cols: list[str],
+    latest_d: Optional[str] = None,
+    target_date: Optional[str] = None,
+) -> Optional[EtfFlowIndicators]:
+    """按各宽基代表指数计算指定交易日（默认最新）的 5 个技术指标信号。
+
+    只使用目标日及之前的日线，避免未来数据；历史日期不回源 Tushare，避免一次请求触发多只指数补拉。
+    """
+    from src.etf_flow_indicators import build_etf_flow_indicator_rows, resolve_indicator_target_date
+
+    all_dates = _etf_flow_trade_dates(db, latest_d)
+    effective, available = resolve_indicator_target_date(all_dates, target_date)
+    latest_available = available[-1] if available else None
+
+    # 仅默认/最新交易日允许懒补 Tushare；历史日期只读库内数据
+    fetch_api = api if (
+        api is not None and effective is not None and effective == latest_available
+    ) else None
+
+    cutoff = effective or latest_d
+    frames: dict[str, object] = {}
+    for cat in cols:
+        code = _etf_flow_indicator_index_code(cat)
+        if not code:
+            continue
+        df = _load_index_daily_frame(db, fetch_api, code, cutoff, end_d=cutoff)
+        if (df is None or len(df) < 20) and cat == "科创板":
+            fallback = _ETF_FLOW_INDEX.get(cat)
+            if fallback and fallback != code:
+                df = _load_index_daily_frame(db, fetch_api, fallback, cutoff, end_d=cutoff)
+        if df is not None and not df.empty:
+            frames[cat] = df
+
+    if not all_dates and frames:
+        # 基准指数缺失时用各代表指数日期并集兜底（正常库内 000300.SH 均有数据）
+        derived = sorted({str(x) for df in frames.values() for x in df["date"].tolist()})
+        effective, available = resolve_indicator_target_date(derived, target_date)
+        latest_available = available[-1] if available else None
+
+    if not frames and not all_dates:
+        return None
+
+    rows = build_etf_flow_indicator_rows(frames, cols)
+    return EtfFlowIndicators(
+        date=_fmt_trade_date(effective),
+        latest_date=_fmt_trade_date(latest_available),
+        available_dates=[_fmt_trade_date(d) for d in available],
+        rows=rows,
+    )
+
+
+def _get_etf_flow_indicators(
+    db,
+    api,
+    cols: list[str],
+    latest_d: Optional[str] = None,
+    target_date: Optional[str] = None,
+) -> Optional[EtfFlowIndicators]:
+    """按请求日期缓存并返回宽基技术指标（"__latest__" 与具体日期分开缓存）。"""
+    import time as _time
+
+    key = target_date or "__latest__"
+    cached = _ETF_FLOW_INDICATOR_CACHE.get(key)
+    if cached and _time.time() - cached[0] < _ETF_FLOW_TTL:
+        return cached[1]
+    indicators = _build_etf_flow_indicators(db, api, cols, latest_d, target_date)
+    if indicators is not None:
+        _ETF_FLOW_INDICATOR_CACHE[key] = (_time.time(), indicators)
+    return indicators
+
+
 # 行业/主题/债券/货币关键词：命中则不算宽基
 _ETF_FLOW_EXCLUDE = [
     "半导体", "芯片", "集成电路", "存储", "人工智能", "AI", "机器人", "算力", "大数据", "云计算",
@@ -3394,6 +3744,10 @@ def _etf_flow_classify(name: str | None) -> str | None:
 )
 def get_etf_flow_board(
     days: int = Query(20, ge=5, le=800, description="展示最近 N 个交易日（含差值需多取一天），最大近三年"),
+    indicator_date: Optional[str] = Query(
+        None,
+        description="宽基技术指标信号日期 YYYY-MM-DD（默认最新交易日；晚于最新或非交易日落至最近可用交易日）",
+    ),
 ) -> EtfFlowBoardResponse:
     """从本地 etf_share_size_daily 读最近 N 交易日，宽基按名称分类聚合规模（万元→亿元），
     当日与前一交易日合计规模差值为单元格值；缺失交易日自动从 Tushare 增量补拉。"""
@@ -3403,11 +3757,18 @@ def get_etf_flow_board(
 
     from src.storage import DatabaseManager
 
+    target_indicator_date = _normalize_indicator_date(indicator_date)
+    db = DatabaseManager()
+    api = TushareFetcher.get_instance()._api
+
     cached = _ETF_FLOW_CACHE.get(days)
     if cached and _time.time() - cached[0] < _ETF_FLOW_TTL:
-        return cached[1]
+        base = cached[1]
+        indicators = _get_etf_flow_indicators(
+            db, api, _ETF_FLOW_COLS, None, target_indicator_date,
+        )
+        return base.model_copy(update={"indicators": indicators})
 
-    db = DatabaseManager()
     with db.get_session() as session:
         conn = session.connection()
         conn.execute(text("""
@@ -3432,7 +3793,6 @@ def get_etf_flow_board(
     win_start = cal_asc[-days - 1] if len(cal_asc) > days else cal_asc[0]
 
     # 懒补缺失交易日（只补最早展示日起的交易日；单次最多 8 个，避免大范围补拉拖慢请求）
-    api = TushareFetcher.get_instance()._api
     need = [d for d in cal_desc if d >= win_start and d not in have]
     if need and api is not None:
         import pandas as _pd0
@@ -3682,7 +4042,7 @@ def get_etf_flow_board(
                 rows=top_rows,
             )
 
-    resp = EtfFlowBoardResponse(
+    base_resp = EtfFlowBoardResponse(
         cols=cols_sorted + ["汇总"],
         rows=out_rows,
         note="宽基 ETF 按名称聚合，单元格=当日总规模−前一交易日总规模（亿元）；列按最新交易日成交额降序；红=净流入，绿=净流出",
@@ -3690,9 +4050,13 @@ def get_etf_flow_board(
         sh_close=sh_close or None,
         sh_pct_chg=sh_pct_chg or None,
         top20=top20,
+        indicators=None,
     )
-    _ETF_FLOW_CACHE[days] = (_time.time(), resp)
-    return resp
+    _ETF_FLOW_CACHE[days] = (_time.time(), base_resp)
+    indicators = _get_etf_flow_indicators(
+        db, api, cols_sorted, latest_d, target_indicator_date,
+    )
+    return base_resp.model_copy(update={"indicators": indicators})
 
 
 _ETF_FLOW_RANK_CACHE: dict = {}  # period → (时间戳, EtfFlowRankResponse)
