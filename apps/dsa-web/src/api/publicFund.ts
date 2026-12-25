@@ -21,8 +21,37 @@ export type PublicFundPortfolioTopItem = {
   kdj_rating?: string | null; // 操作评级
   board_corr?: number | null; // 与所处板块指数近 120 日日收益相关系数
   board_index?: string | null; // 对应板块指数名称
+  risk_level?: string | null; // 风险级别 high/mid/low（无标签为 null）
+  risk_score?: number | null; // 风险分（公告关键词加权 + 时间衰减）
+  risk_tags?: string | null; // 命中标签（逗号分隔）
+  risk_last_event_date?: string | null; // 最近风险事件公告日
+  risk_last_event_title?: string | null; // 最近风险事件公告标题
   report_date: string;
 };
+
+// ── 个股风险公告（点击风险标签徽标弹窗用） ──
+export type RiskAnnouncementItem = {
+  ann_date: string;
+  title: string;
+  tags: string[];
+  url?: string | null;
+  source?: string | null;
+};
+
+export type RiskAnnouncementResponse = {
+  code: string;
+  name?: string | null;
+  total: number;
+  items: RiskAnnouncementItem[];
+};
+
+export async function fetchRiskAnnouncements(code: string, limit = 200): Promise<RiskAnnouncementResponse> {
+  const resp = await apiClient.get<RiskAnnouncementResponse>('/api/v1/public-fund/risk-announcements', {
+    params: { code, limit },
+    timeout: 30_000,
+  });
+  return resp.data;
+}
 
 export type PublicFundPortfolioTopResponse = {
   report_date: string;
@@ -43,6 +72,7 @@ export async function fetchPortfolioTop(
   sortBy?: string | null,
   sortOrder: 'asc' | 'desc' = 'desc',
   keyword?: string | null,
+  universe: 'holdings' | 'all' = 'holdings',
 ): Promise<PublicFundPortfolioTopResponse> {
   const resp = await apiClient.get<PublicFundPortfolioTopResponse>('/api/v1/public-fund/portfolio-top', {
     params: {
@@ -50,6 +80,7 @@ export async function fetchPortfolioTop(
       page_size: pageSize,
       ...(sortBy ? { sort_by: sortBy, sort_order: sortOrder } : {}),
       ...(keyword ? { keyword } : {}),
+      universe,
     },
     timeout: 90_000, // 冷缓存首次聚合百万行持仓较慢，放宽默认 30s
   });
@@ -653,9 +684,9 @@ export type TopMoverItem = {
 };
 
 /** [start, end] 区间内上升段累计涨幅 Top 榜（机会风险面板）：items=A股，hkItems=港股通 */
-export async function fetchTopMovers(start: string, end: string, limit = 30, signal?: AbortSignal): Promise<{ items: TopMoverItem[]; hkItems: TopMoverItem[] }> {
+export async function fetchTopMovers(start: string, end: string, limit = 7, hkLimit = 3, board: 'all' | 'cyb' | 'star' = 'all', signal?: AbortSignal): Promise<{ items: TopMoverItem[]; hkItems: TopMoverItem[] }> {
   const resp = await apiClient.get<{ items: TopMoverItem[]; hk_items: TopMoverItem[] }>('/api/v1/market/top-movers', {
-    params: { start, end, market: 'A', limit, hk_limit: 10 },
+    params: { start, end, market: 'A', board, limit, hk_limit: hkLimit },
     timeout: 300_000, // 冷缓存下板块重算抢占 CPU，top-movers 可能被拖慢
     signal,
   });

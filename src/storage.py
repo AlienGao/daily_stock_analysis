@@ -12381,6 +12381,27 @@ def _coerce_llm_usage_non_negative_int(value: Any) -> Optional[int]:
     return None
 
 
+class StockRiskTag(Base):
+    """A股个股风险标签（公告标题关键词分级打分，持久化）。
+
+    由 scripts/compute_risk_tags.py 全量/增量计算：
+    score = Σ 事件权重 × 时间衰减（立案/处罚与退市风险不衰减，永久保留），
+    level 取所有命中标签的最高级（high/mid/low）。
+    """
+
+    __tablename__ = 'stock_risk_tag'
+
+    code = Column(String(10), primary_key=True)                 # 股票代码（6 位）
+    name = Column(String(40))                                   # 股票名称（最新一条公告的简称）
+    level = Column(String(8), nullable=False, index=True)       # 最高级别 high/mid/low
+    score = Column(Float, nullable=False, default=0.0)          # 风险分（加权 + 时间衰减）
+    tags_json = Column(String(200), nullable=False, default='[]')  # 命中标签列表
+    event_cnt = Column(Integer, nullable=False, default=0)      # 命中事件总数
+    last_event_date = Column(String(10))                        # 最近事件日 YYYY-MM-DD
+    last_event_title = Column(String(120))                      # 最近事件公告标题（截断）
+    computed_at = Column(DateTime, default=datetime.now)
+
+
 if __name__ == "__main__":
     # 测试代码
     logging.basicConfig(level=logging.DEBUG)

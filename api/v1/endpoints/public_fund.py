@@ -117,6 +117,11 @@ class PublicFundPortfolioTopItem(BaseModel):
     kdj_rating: Optional[str] = None  # 操作评级（积极参与/逢低布局/观望/谨慎防御）
     board_corr: Optional[float] = None  # 与所处板块指数近 120 日日收益相关系数
     board_index: Optional[str] = None  # 对应板块指数名称（如 创业板指 / 科创50）
+    risk_level: Optional[str] = None  # 风险级别 high/mid/low（无标签为 None）
+    risk_score: Optional[float] = None  # 风险分（公告标题关键词加权 + 时间衰减）
+    risk_tags: Optional[str] = None  # 命中标签（逗号分隔，如 investigation,delisting）
+    risk_last_event_date: Optional[str] = None  # 最近风险事件公告日
+    risk_last_event_title: Optional[str] = None  # 最近风险事件公告标题
     report_date: str
 
 
@@ -132,6 +137,21 @@ class PublicFundPortfolioTopResponse(BaseModel):
     sort_order: str = "desc"
     keyword: Optional[str] = None  # 模糊搜索关键词（匹配代码/名称/行业）
     items: List[PublicFundPortfolioTopItem]
+
+
+class RiskAnnouncementItem(BaseModel):
+    ann_date: str  # 公告日期 YYYY-MM-DD
+    title: str
+    tags: List[str]  # 命中的风险标签
+    url: Optional[str] = None
+    source: Optional[str] = None
+
+
+class RiskAnnouncementResponse(BaseModel):
+    code: str
+    name: Optional[str] = None
+    total: int  # 命中公告总数（过滤后）
+    items: List[RiskAnnouncementItem]
 
 
 def _parse_period(period: str) -> date:
@@ -214,6 +234,41 @@ def _latest_stock_kdj_map() -> dict[str, tuple[int, str]]:
     except Exception as exc:  # noqa: BLE001
         logger.warning("个股 KDJ 评分读取失败（不影响持仓列表）: %s", exc)
         return {}
+
+
+# ── 个股风险标签（stock_risk_tag 落库表，10 分钟缓存） ──────────────────────
+_RISK_TAG_CACHE: dict = {}
+_RISK_TAG_TTL = 600  # 秒
+
+
+def _risk_tag_map() -> dict[str, dict]:
+    """code → {level, score, tags, last_event_date, last_event_title}。"""
+    import time as _time
+
+    cached = _RISK_TAG_CACHE.get("map")
+    if cached is not None and _time.time() - cached[0] < _RISK_TAG_TTL:
+        return cached[1]
+    out: dict[str, dict] = {}
+    try:
+        from src.risk_tags import RISK_TAG_RULES
+        label_of = {r.tag: r.label for r in RISK_TAG_RULES}
+        from src.storage import DatabaseManager, StockRiskTag
+        with DatabaseManager().get_session() as session:
+            for obj in session.query(StockRiskTag).all():
+                out[obj.code] = {
+                    "level": obj.level,
+                    "score": float(obj.score),
+                    "tags": obj.tags_json or "",
+                    "tag_labels": [label_of.get(t, t) for t in (obj.tags_json or "").split(",") if t],
+                    "event_cnt": int(obj.event_cnt or 0),
+                    "last_event_date": obj.last_event_date,
+                    "last_event_title": obj.last_event_title,
+                }
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("风险标签读取失败（不影响列表）: %s", exc)
+    _RISK_TAG_CACHE.clear()
+    _RISK_TAG_CACHE["map"] = (_time.time(), out)
+    return out
 
 
 # ── 个股与所处板块指数涨跌相关性（近 120 个交易日日收益 Pearson 相关） ─────
@@ -463,8 +518,9 @@ def get_portfolio_top(
     sort_by: Optional[str] = Query(None, description="排序字段: total_mkv/mkv_change_pct/fund_count/fund_count_change，默认 total_mkv"),
     sort_order: str = Query("desc", pattern="^(asc|desc)$", description="排序方向"),
     keyword: Optional[str] = Query(None, max_length=40, description="模糊搜索：代码/名称/行业（不区分大小写，包含匹配）"),
+    universe: str = Query("holdings", pattern="^(holdings|all)$", description="holdings=基金持仓视角；all=全市场视角（全量 A 股，含非持仓股）"),
 ):
-    """全量个股持仓（服务端分页 + 服务端排序，含环比）。"""
+    """全量个股持仓（服务端分页 + 服务端排序，含环比）。universe=all 时扩展为全量 A 股。"""
     _SORT_FIELDS = {
         "total_mkv",
         "mkv_change_pct",
@@ -475,6 +531,7 @@ def get_portfolio_top(
         "rzye_change_pct",
         "kdj_score",
         "board_corr",
+        "risk_score",
     }
     if sort_by is not None and sort_by not in _SORT_FIELDS:
         raise HTTPException(status_code=400, detail=f"非法排序字段: {sort_by}，可选 {sorted(_SORT_FIELDS)}")
@@ -507,18 +564,71 @@ def get_portfolio_top(
     # 现取最新 KDJ 评分/评级并拷贝记录（排序/过滤不污染 meta 缓存）
     kdj_map = _latest_stock_kdj_map()
     corr_map = _board_correlation_map()
+    risk_map = _risk_tag_map()
     records = []
+    seen_codes = set()
     for rec in meta["records"]:
         bare_code = str(rec.get("symbol") or "").split(".")[0].strip()
+        seen_codes.add(bare_code)
         kdj = kdj_map.get(bare_code)
         corr = corr_map.get(bare_code)
+        risk = risk_map.get(bare_code)
         records.append({
             **rec,
             "kdj_score": kdj[0] if kdj else None,
             "kdj_rating": kdj[1] if kdj else None,
             "board_corr": corr[0] if corr else None,
             "board_index": corr[1] if corr else None,
+            "risk_level": risk["level"] if risk else None,
+            "risk_score": risk["score"] if risk else None,
+            "risk_tags": risk["tags"] if risk else None,
+            "risk_last_event_date": risk["last_event_date"] if risk else None,
+            "risk_last_event_title": risk["last_event_title"] if risk else None,
         })
+
+    # 全市场视角：补齐 KDJ 评分覆盖但不在基金持仓中的个股（持仓字段置空）
+    if universe == "all":
+        industry_map_all: dict[str, str] = {}
+        with db.get_session() as session:
+            from src.storage import ThsIndustryMap
+            industry_map_all = {
+                str(c).strip(): str(n).strip()
+                for c, n in session.query(ThsIndustryMap.stock_code, ThsIndustryMap.industry_name).all()
+            }
+        extra = 0
+        for bare_code, (score, rating) in kdj_map.items():
+            if bare_code in seen_codes:
+                continue
+            risk = risk_map.get(bare_code)
+            records.append({
+                "symbol": bare_code,
+                "name": _resolve_stock_name(bare_code),
+                "industry": industry_map_all.get(bare_code),
+                "fund_count": 0,
+                "total_mkv": 0.0,
+                "avg_stk_mkv_ratio": None,
+                "share_pct": None,
+                "prev_share_pct": None,
+                "share_change_pp": None,
+                "prev_fund_count": None,
+                "prev_mkv": None,
+                "mkv_change_pct": None,
+                "fund_count_change": None,
+                "rzye": None,
+                "rzye_change_pct": None,
+                "kdj_score": score,
+                "kdj_rating": rating,
+                "board_corr": None,
+                "board_index": None,
+                "risk_level": risk["level"] if risk else None,
+                "risk_score": risk["score"] if risk else None,
+                "risk_tags": risk["tags"] if risk else None,
+                "risk_last_event_date": risk["last_event_date"] if risk else None,
+                "risk_last_event_title": risk["last_event_title"] if risk else None,
+            })
+            extra += 1
+        total_rows = len(records)
+        total_symbols = len(records)
 
     def _skey(v):
         # 排序时空值始终排最后（升序/降序均如此）
@@ -563,6 +673,44 @@ def get_portfolio_top(
         keyword=kw or None,
         items=items,
     )
+
+
+@router.get("/risk-announcements", response_model=RiskAnnouncementResponse, summary="个股风险公告（标题命中风险关键词）")
+def get_risk_announcements(
+    code: str = Query(..., min_length=5, max_length=10, description="股票代码（6 位裸码或带后缀）"),
+    limit: int = Query(200, ge=1, le=500, description="返回条数上限"),
+):
+    """返回该股标题命中风险关键词的公告（负向语境已过滤），按日期倒序。"""
+    from src.risk_tags import match_events
+    from src.storage import DatabaseManager
+    from sqlalchemy import text as _text
+
+    bare = code.split(".")[0].strip()
+    db = DatabaseManager()
+    with db.get_session() as session:
+        rows = session.execute(_text(
+            "SELECT ann_date, title, url, source, name FROM stock_announcement "
+            "WHERE code = :c ORDER BY ann_date DESC LIMIT 3000"),
+            {"c": bare},
+        ).fetchall()
+    items: List[RiskAnnouncementItem] = []
+    name = None
+    for ann_date, title, url, source, nm in rows:
+        if nm:
+            name = str(nm)
+        tags = match_events(str(title or ""), str(ann_date)[:10])
+        if not tags:
+            continue
+        items.append(RiskAnnouncementItem(
+            ann_date=str(ann_date)[:10],
+            title=str(title),
+            tags=tags,
+            url=url,
+            source=source,
+        ))
+        if len(items) >= limit:
+            break
+    return RiskAnnouncementResponse(code=bare, name=name, total=len(items), items=items)
 
 
 class PublicFundIndustryStockItem(BaseModel):

@@ -4490,14 +4490,16 @@ def get_top_movers(
     start: str = Query(..., description="开始日期 YYYY-MM-DD"),
     end: str = Query(..., description="结束日期 YYYY-MM-DD"),
     market: str = Query("A", description="目前仅支持 A（A股全市场）"),
+    board: str = Query("all", pattern="^(all|cyb|star)$", description="分段用 KDJ 曲线：all=全市场 cyb=创业板 star=科创板"),
     limit: int = Query(20, ge=1, le=50, description="A股返回条数"),
     hk_limit: int = Query(10, ge=0, le=50, description="港股通返回条数"),
     min_seg_ratio: float = Query(0.8, ge=0.0, le=1.0, description="最少覆盖上升段比例（过滤新股/长期停牌）"),
 ):
-    """返回 [start, end] 区间内 A 股「上升段累计涨幅」（全市场风险曲线上升段，段内首末后复权收盘复利）从高到低前 limit 名。
+    """返回 [start, end] 区间内 A 股/港股通「上升段累计涨幅」（指定板块风险曲线上升段，段内首末收盘复利）从高到低前 limit 名。
 
-    口径与机会风险面板主图卡片一致：market_kdj_daily 全市场超买占比 → 3 日居中平滑 →
-    之字转折分段（≥2pct）→ 上升段裁剪到窗口 → 段内首末有值收盘复利。
+    口径与机会风险面板主图卡片一致：board 对应的超买占比曲线（all=market_kdj_daily，
+    cyb/star=板块成分股实时计算带 30 分钟缓存）→ 3 日居中平滑 → 之字转折分段（≥2pct）→
+    上升段裁剪到窗口 → 段内首末有值收盘复利。A 股与港股通使用同一组分段。
     """
     try:
         date.fromisoformat(start)
@@ -4509,16 +4511,27 @@ def get_top_movers(
 
     import bisect as _bisect
 
+    # 分段用 KDJ 曲线：all 读落库表；cyb/star 复用板块 breadth（30 分钟缓存）
     from src.storage import DatabaseManager
     db = DatabaseManager()
-    with db.get_session() as session:
-        conn = session.connection()
-        kdj_rows = conn.execute(text(
-            "SELECT date, over_pct FROM market_kdj_daily WHERE over_pct IS NOT NULL ORDER BY date")).fetchall()
+    if board != "all":
+        board_resp = _board_kdj_breadth(board)
+        kdj_rows = [(p.date, p.over_pct) for p in board_resp.points if p.over_pct is not None]
+        if not kdj_rows:
+            raise HTTPException(status_code=404, detail={"error": "not_found",
+                "message": f"板块 {board} KDJ 曲线为空"})
+    else:
+        with db.get_session() as session:
+            conn = session.connection()
+            kdj_rows = conn.execute(text(
+                "SELECT date, over_pct FROM market_kdj_daily WHERE over_pct IS NOT NULL ORDER BY date")).fetchall()
+            session.commit()
         if not kdj_rows:
             raise HTTPException(status_code=404, detail={"error": "not_found",
                 "message": "market_kdj_daily 无数据，请先运行 scripts/backfill_kdj_breadth.py"})
 
+    with db.get_session() as session:
+        conn = session.connection()
         # 3 日居中移动平均（末尾 2 点用真实值），与前端 smooth3 一致
         vals = [float(r[1]) for r in kdj_rows]
         dates = [str(r[0]) for r in kdj_rows]

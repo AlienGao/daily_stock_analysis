@@ -1,6 +1,6 @@
 import type React from 'react';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { DatePicker, Input, Segmented, Select, Slider, Table } from 'antd';
+import { DatePicker, Input, Modal, Segmented, Select, Slider, Table } from 'antd';
 import dayjs from 'dayjs';
 import type { ColumnsType } from 'antd/es/table';
 import { pinyin } from 'pinyin-pro';
@@ -36,6 +36,7 @@ import {
   fetchNavDeviationScatter,
   fetchPortfolioIndustry,
   fetchPortfolioTop,
+  fetchRiskAnnouncements,
   fetchStockKdjScore,
   fetchStockKdjScoresLatest,
   fetchStockKdjRecommend,
@@ -63,6 +64,7 @@ import {
   type PublicFundPortfolioStockItem,
   type PublicFundPortfolioTopItem,
   type PublicFundPortfolioTopResponse,
+  type RiskAnnouncementResponse,
   type PublicFundStyleRatioResponse,
   type MarginMktRatioPoint,
   type IndexPeBasicItem,
@@ -279,7 +281,115 @@ const StockKdjScoreCard: React.FC<{ code: string; name?: string | null }> = ({ c
   );
 };
 
-const stockColumns = (marginDate?: string | null): ColumnsType<PublicFundPortfolioTopItem> => [
+// ── 风险标签展示（A股个股公告风险分级） ──────────────────────────────────────
+const RISK_TAG_LABEL: Record<string, string> = {
+  investigation: '立案',
+  delisting: '退市',
+  regulatory: '监管',
+  financial: '财务',
+  governance: '治理',
+};
+const RISK_LEVEL_META: Record<string, { color: string; bg: string; label: string }> = {
+  high: { color: '#f87171', bg: 'rgba(248,113,113,0.14)', label: '高危' },
+  mid: { color: '#fbbf24', bg: 'rgba(251,191,36,0.14)', label: '中危' },
+  low: { color: '#a3e635', bg: 'rgba(163,230,53,0.12)', label: '提示' },
+};
+// 标签 → 严重程度（与后端 src/risk_tags.py 规则一致：investigation/delisting=高危，regulatory/financial=中危，governance=提示）
+const RISK_TAG_LEVEL: Record<string, string> = {
+  investigation: 'high',
+  delisting: 'high',
+  regulatory: 'mid',
+  financial: 'mid',
+  governance: 'low',
+};
+
+// ── 个股风险公告弹窗（点击风险徽标打开） ────────────────────────────────────
+function RiskAnnouncementModal({ req, onClose }: { req: { code: string; name?: string | null } | null; onClose: () => void }) {
+  const [loading, setLoading] = useState(false);
+  const [resp, setResp] = useState<RiskAnnouncementResponse | null>(null);
+
+  useEffect(() => {
+    if (!req) {
+      setResp(null);
+      return;
+    }
+    let alive = true;
+    setLoading(true);
+    fetchRiskAnnouncements(req.code)
+      .then((d) => {
+        if (alive) setResp(d);
+      })
+      .catch(() => {
+        if (alive) setResp({ code: req.code, name: req.name, total: 0, items: [] });
+      })
+      .finally(() => {
+        if (alive) setLoading(false);
+      });
+    return () => {
+      alive = false;
+    };
+  }, [req]);
+
+  return (
+    <Modal
+      open={!!req}
+      onCancel={onClose}
+      footer={null}
+      width={760}
+      title={
+        req ? (
+          <span className="text-sm">
+            风险公告 · {resp?.name || req.name || ''} <span className="font-mono text-tertiary-text">{req.code}</span>
+          </span>
+        ) : '风险公告'
+      }
+    >
+      {loading ? (
+        <div className="flex items-center justify-center py-10 text-sm text-secondary-text">
+          <Loader2 className="mr-2 h-4 w-4 animate-spin" /> 加载公告中…
+        </div>
+      ) : !resp || resp.items.length === 0 ? (
+        <div className="py-10 text-center text-sm text-tertiary-text">该股暂无命中风险关键词的公告</div>
+      ) : (
+        <div className="max-h-[60vh] space-y-1.5 overflow-y-auto pr-1">
+          {resp.items.map((it, i) => (
+            <div key={`${it.ann_date}-${i}`} className="flex items-start gap-2 rounded px-1 py-1 text-xs leading-5 hover:bg-white/5">
+              <span className="shrink-0 font-mono text-tertiary-text">{it.ann_date}</span>
+              <span className="flex shrink-0 gap-1">
+                {it.tags.map((t) => {
+                  const meta = Object.entries(RISK_TAG_LABEL).find(([k]) => k === t);
+                  const levelMeta = RISK_LEVEL_META[RISK_TAG_LEVEL[t] ?? 'high'] ?? RISK_LEVEL_META.high;
+                  return (
+                    <span
+                      key={t}
+                      className="rounded px-1"
+                      style={{
+                        color: levelMeta.color,
+                        background: levelMeta.bg,
+                        fontSize: 10,
+                      }}
+                    >
+                      {meta?.[1] ?? t}
+                    </span>
+                  );
+                })}
+              </span>
+              {it.url ? (
+                <a href={it.url} target="_blank" rel="noreferrer" className="text-secondary-text hover:text-foreground hover:underline">
+                  {it.title}
+                </a>
+              ) : (
+                <span className="text-secondary-text">{it.title}</span>
+              )}
+            </div>
+          ))}
+        </div>
+      )}
+    </Modal>
+  );
+}
+
+const stockColumns = (marginDate?: string | null, onRiskClick?: (row: PublicFundPortfolioTopItem) => void): ColumnsType<PublicFundPortfolioTopItem> => [
   {
     title: '#',
     dataIndex: 'rank',
@@ -387,16 +497,16 @@ const stockColumns = (marginDate?: string | null): ColumnsType<PublicFundPortfol
   //   sortDirections: ['descend', 'ascend'] as ('descend' | 'ascend')[],
   //   render: (cnt: number) => <span className="text-sm">{cnt.toLocaleString('zh-CN')}</span>,
   // },
-  {
-    title: '基金数环比',
-    dataIndex: 'fund_count_change',
-    key: 'fund_count_change',
-    width: 100,
-    align: 'right',
-    sorter: () => 0,
-    sortDirections: ['descend', 'ascend'] as ('descend' | 'ascend')[],
-    render: (v?: number | null) => <ChangeText value={v} unit="count" />,
-  },
+  // {
+  //   title: '基金数环比',
+  //   dataIndex: 'fund_count_change',
+  //   key: 'fund_count_change',
+  //   width: 100,
+  //   align: 'right',
+  //   sorter: () => 0,
+  //   sortDirections: ['descend', 'ascend'] as ('descend' | 'ascend')[],
+  //   render: (v?: number | null) => <ChangeText value={v} unit="count" />,
+  // },
   {
     title: '持仓市值(亿元)',
     dataIndex: 'total_mkv',
@@ -457,6 +567,34 @@ const stockColumns = (marginDate?: string | null): ColumnsType<PublicFundPortfol
         {fmtYi(v)}
       </span>
     ),
+  },
+  {
+    title: '风险',
+    dataIndex: 'risk_score',
+    key: 'risk_score',
+    width: 96,
+    align: 'right',
+    sorter: () => 0, // 服务端排序（见 Table onChange）
+    sortDirections: ['descend', 'ascend'] as ('descend' | 'ascend')[],
+    render: (v?: number | null, row?: PublicFundPortfolioTopItem) => {
+      if (!row || row.risk_level == null || v == null) {
+        return <span className="text-xs text-tertiary-text">--</span>;
+      }
+      const meta = RISK_LEVEL_META[row.risk_level] ?? RISK_LEVEL_META.low;
+      const tags = (row.risk_tags ?? '').split(',').filter(Boolean);
+      const first = RISK_TAG_LABEL[tags[0]] ?? tags[0] ?? '';
+      const extra = tags.length > 1 ? `+${tags.length - 1}` : '';
+      return (
+        <span
+          onClick={() => onRiskClick?.(row)}
+          className="inline-flex cursor-pointer items-center rounded px-1.5 py-0.5 text-[11px] font-medium hover:opacity-80"
+          style={{ color: meta.color, background: meta.bg }}
+          title={`${meta.label} · 风险分 ${v.toFixed(1)} · 命中 ${(row.risk_tags ?? '').split(',').filter(Boolean).map((t) => RISK_TAG_LABEL[t] ?? t).join('/')} · 点击查看风险公告`}
+        >
+          {first}{extra}
+        </span>
+      );
+    },
   },
   {
     title: '融资余额涨跌',
@@ -5138,6 +5276,10 @@ const PublicFundPage: React.FC = () => {
   const [view, setView] = useState<ViewKey>(() => lastPageState.view ?? 'style');
   const [data, setData] = useState<PublicFundPortfolioTopResponse | null>(null);
   const [industryData, setIndustryData] = useState<PublicFundIndustryResponse | null>(null);
+  // 个股全量：持仓视角 / 全市场视角（all = 全量 A 股，含非持仓股）
+  const [universe, setUniverse] = useState<'holdings' | 'all'>('holdings');
+  // 风险公告弹窗（点击风险徽标打开）
+  const [riskModalReq, setRiskModalReq] = useState<{ code: string; name?: string | null } | null>(null);
   // 全行业 KDJ 评分（批量端点一次拉齐，列表评分列 + 展开行卡片共用）
   const [industryKdjAll, setIndustryKdjAll] = useState<IndustryKdjAllResponse | null>(null);
   const industryKdjAllFetchedRef = useRef(false);
@@ -5269,7 +5411,7 @@ const PublicFundPage: React.FC = () => {
     }
     try {
       const [topResp, indResp] = await Promise.all([
-        fetchPortfolioTop(page, pageSize, sortBy, sortOrder, keyword || null),
+        fetchPortfolioTop(page, pageSize, sortBy, sortOrder, keyword || null, universe),
         view === 'stocks' && industryData ? Promise.resolve(industryData) : fetchPortfolioIndustry(0).catch(() => null),
       ]);
       setData(topResp);
@@ -5282,7 +5424,7 @@ const PublicFundPage: React.FC = () => {
     }
     // industryData 仅用于判断是否已加载，避免翻页时重复请求
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [page, pageSize, sortBy, sortOrder, keyword]);
+  }, [page, pageSize, sortBy, sortOrder, keyword, universe]);
 
   useEffect(() => {
     void load();
@@ -6183,33 +6325,47 @@ const PublicFundPage: React.FC = () => {
           />
         ) : (
           <>
-            <div className="text-xs text-secondary-text">
-              {data.keyword ? (
-                <>关键词「<span className="font-medium text-foreground">{data.keyword}</span>」匹配{' '}
-                <span className="font-medium text-foreground">{data.total_symbols.toLocaleString('zh-CN')}</span> 只个股 ·
-                （全报告期 {data.total_rows.toLocaleString('zh-CN')} 条持仓记录）</>
-              ) : (
-                <>共 {data.total_symbols.toLocaleString('zh-CN')} 只个股 · {data.total_rows.toLocaleString('zh-CN')} 条持仓记录 ·
-                按持仓市值降序</>
-              )}
-              {data.prev_report_date ? (
-                <> · 环比对比报告期 <span className="font-mono">{data.prev_report_date}</span></>
-              ) : (
-                <> · 暂无上期数据，环比不可用</>
-              )}
-              {data.margin_date ? (
-                <> · 融资余额数据日 <span className="font-mono">{data.margin_date}</span>，
-                <span className="text-red-400">红</span> = 较上一交易日上涨，
-                <span className="text-green-400">绿</span> = 下降</>
-              ) : null}
-              · 数据来源：Tushare fund_portfolio / margin_detail
-              <span className="ml-1 text-tertiary-text">
-                （季报仅披露前十大重仓，与中/年报全量持仓的环比数值偏保守，仅供参考）
-              </span>
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="text-xs text-secondary-text">
+                {data.keyword ? (
+                  <>关键词「<span className="font-medium text-foreground">{data.keyword}</span>」匹配{' '}
+                  <span className="font-medium text-foreground">{data.total_symbols.toLocaleString('zh-CN')}</span> 只个股 ·
+                  （全报告期 {data.total_rows.toLocaleString('zh-CN')} 条持仓记录）</>
+                ) : (
+                  <>共 {data.total_symbols.toLocaleString('zh-CN')} 只个股 · {data.total_rows.toLocaleString('zh-CN')} 条持仓记录 ·
+                  按持仓市值降序</>
+                )}
+                {data.prev_report_date ? (
+                  <> · 环比对比报告期 <span className="font-mono">{data.prev_report_date}</span></>
+                ) : (
+                  <> · 暂无上期数据，环比不可用</>
+                )}
+                {data.margin_date ? (
+                  <> · 融资余额数据日 <span className="font-mono">{data.margin_date}</span>，
+                  <span className="text-red-400">红</span> = 较上一交易日上涨，
+                  <span className="text-green-400">绿</span> = 下降</>
+                ) : null}
+                · 数据来源：Tushare fund_portfolio / margin_detail
+                <span className="ml-1 text-tertiary-text">
+                  （季报仅披露前十大重仓，与中/年报全量持仓的环比数值偏保守，仅供参考）
+                </span>
+              </div>
+              <Segmented<'holdings' | 'all'>
+                value={universe}
+                onChange={(v) => {
+                  setUniverse(v);
+                  setPage(1);
+                }}
+                options={[
+                  { label: '持仓视角', value: 'holdings' },
+                  { label: '全市场', value: 'all' },
+                ]}
+                size="small"
+              />
             </div>
             <Table<PublicFundPortfolioTopItem>
               rowKey="symbol"
-              columns={stockColumns(data.margin_date)}
+              columns={stockColumns(data.margin_date, (row) => setRiskModalReq({ code: row.symbol.split('.')[0], name: row.name }))}
               dataSource={data.items}
               size="small"
               loading={isLoading}
@@ -6256,6 +6412,7 @@ const PublicFundPage: React.FC = () => {
           </>
         )}
       </div>
+      <RiskAnnouncementModal req={riskModalReq} onClose={() => setRiskModalReq(null)} />
     </AppPage>
   );
 };
