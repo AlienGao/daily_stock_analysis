@@ -6,6 +6,19 @@ from typing import Dict, List, Optional, Union
 from pydantic import BaseModel, Field
 
 
+class StockIndicatorSignal(BaseModel):
+    key: str
+    label: str
+    condition: str
+    passed: Optional[bool] = None  # True=满足 / False=不满足 / None=数据不足
+    detail: Optional[str] = None
+
+
+class StockIndicatorSignals(BaseModel):
+    date: Optional[str] = None  # 指标对应交易日
+    items: List[StockIndicatorSignal] = []
+
+
 class NewHighDateItem(BaseModel):
     date: str = Field(..., description="创新高日期 YYYYMMDD")
     hfq_close: float = Field(..., description="后复权收盘价")
@@ -226,6 +239,7 @@ class HkStockListItem(BaseModel):
     latest_consecutive_gain_days: Optional[int] = None
     latest_consecutive_gain_start_date: Optional[str] = None
     latest_consecutive_gain_end_date: Optional[str] = None
+    indicator_signals: Optional[StockIndicatorSignals] = None
 
 
 class HkStockListResponse(BaseModel):
@@ -733,19 +747,6 @@ class KdjBreadthResponse(BaseModel):
     score: int  # 综合评分 0-100
     note: str  # 口径说明
     points: List[KdjBreadthPoint]
-
-
-class StockIndicatorSignal(BaseModel):
-    key: str
-    label: str
-    condition: str
-    passed: Optional[bool] = None  # True=满足 / False=不满足 / None=数据不足
-    detail: Optional[str] = None
-
-
-class StockIndicatorSignals(BaseModel):
-    date: Optional[str] = None  # 指标对应交易日
-    items: List[StockIndicatorSignal] = []
 
 
 class IndustryKdjPoint(BaseModel):

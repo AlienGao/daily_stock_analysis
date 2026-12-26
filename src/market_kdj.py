@@ -5,23 +5,51 @@
   K=(2K'+RSV)/3, D=(2D'+K)/3，等价于 ewm(alpha=1/3, adjust=False)
 - 超买 = K>75 且 D>75；超卖 = K<15 且 D<15
 - 占比分母 = 当日 K/D/RSV 均有效的个股数（≥9 个交易日数据）
-- 排除港股（HK 前缀与 .HK 后缀两种格式）
+- 全市场口径仅统计沪深 A 股：6 位裸代码，排除北交所（4/8/92 开头）、港股、
+  指数（000001.SH）与 .SH/.SZ 后缀重复行；指定 codes 时（行业/板块）沿用原过滤
+- 跳过停牌/脏数据（OHLC 非正或为空），避免 0 价污染 9 日高低窗口与 KDJ 递推
+- 落库前校验原始行情覆盖度（当日股票数相对上一交易日），避免 stock_daily 分批
+  写入时把残缺日持久化；已落库残缺日由 API 增量逻辑按同一校验自动重算
 """
+from datetime import date, timedelta
+
 import pandas as pd
 from sqlalchemy import text
 
 _KDJ_FILTER = "code NOT LIKE 'HK%' AND code NOT LIKE '%.HK'"
+MARKET_KDJ_MIN_COVERAGE_RATIO = 0.95
+
+
+def valid_ohlc_filter(alias: str = "") -> str:
+    """有效行情过滤：排除停牌/脏数据（OHLC 为 NULL 或 <= 0 的行）。"""
+    prefix = f"{alias}." if alias else ""
+    return " AND ".join(f"{prefix}{col} > 0" for col in ("open", "high", "low", "close"))
+
+
+def hs_a_share_filter(alias: str = "") -> str:
+    """沪深 A 股（不含北交所）个股代码 SQL 过滤条件。
+
+    仅保留 6 位裸代码，排除港股、.SH/.SZ/.BJ 后缀重复行与指数，并剔除北交所
+    4/8/920 开头代码。alias 为表别名（如 "s"）。
+    """
+    col = f"{alias}.code" if alias else "code"
+    return (
+        f"{col} GLOB '[0-9][0-9][0-9][0-9][0-9][0-9]' "
+        f"AND {col} NOT LIKE '4%' AND {col} NOT LIKE '8%' AND {col} NOT LIKE '92%'"
+    )
 
 
 def compute_kdj_breadth(connection, win_start: str, end_date: str, codes: set[str] | None = None) -> pd.DataFrame:
     """计算 [win_start, end_date] 内每日超买/超卖占比，返回按日期索引的 DataFrame。
 
     win_start 应比目标统计起点前推 ≥130 自然日（KDJ ewm 收敛预热）。
-    codes 非空时仅统计给定个股（行业级 KDJ 评分用，如 ths_industry_map 的 6 位代码）。
+    codes 非空时仅统计给定个股（行业级 KDJ 评分用，如 ths_industry_map 的 6 位代码）；
+    codes 为空时按沪深 A 股全市场口径（不含北交所）统计。
     """
+    code_filter = _KDJ_FILTER if codes else hs_a_share_filter()
     sql = f"""
         SELECT code, date, close, high, low FROM stock_daily
-        WHERE {_KDJ_FILTER} AND date >= :ws AND date <= :we
+        WHERE {code_filter} AND {valid_ohlc_filter()} AND date >= :ws AND date <= :we
     """
     params: dict = {"ws": win_start, "we": end_date}
     if codes:
@@ -58,19 +86,103 @@ def compute_kdj_breadth(connection, win_start: str, end_date: str, codes: set[st
     return agg
 
 
-def write_kdj_rows(connection, agg: pd.DataFrame, only_dates: set[str] | None = None) -> int:
-    """写入 market_kdj_daily（INSERT OR REPLACE），可仅写 only_dates 内的日期。"""
+def load_market_stock_counts(
+    connection, start_date: str, end_date: str | None = None, alias: str = ""
+) -> dict[str, int]:
+    """按日统计沪深 A 股（不含北交所）stock_daily 原始股票数，返回 {date: count}。"""
+    code_filter = hs_a_share_filter(alias)
+    sql = f"""
+        SELECT date, COUNT(DISTINCT code) AS stock_n FROM stock_daily
+        WHERE {code_filter} AND date >= :ws
+    """
+    params: dict = {"ws": start_date}
+    if end_date is not None:
+        sql += " AND date <= :we"
+        params["we"] = end_date
+    sql += " GROUP BY date ORDER BY date"
+    return {
+        str(d): int(n or 0)
+        for d, n in connection.execute(text(sql), params).fetchall()
+    }
+
+
+def complete_market_kdj_dates(
+    dates, raw_counts: dict[str, int], min_ratio: float = MARKET_KDJ_MIN_COVERAGE_RATIO
+) -> set[str]:
+    """从候选日期中筛出原始行情覆盖充分的日期。
+
+    判定：当日 stock_daily 股票数 ≥ 上一有数据交易日 × min_ratio。
+    只看原始条数而不是 KDJ 有效样本数，避免把 2023-01 初的 9 日预热期误判为残缺。
+    """
+    target = {str(d) for d in dates if d is not None}
+    if not target:
+        return set()
+    out: set[str] = set()
+    prev_n = 0
+    for d in sorted(raw_counts):
+        n = int(raw_counts[d] or 0)
+        if n <= 0:
+            continue
+        if d in target and (prev_n == 0 or n >= prev_n * min_ratio):
+            out.add(d)
+        prev_n = n
+    return out
+
+
+def find_incomplete_kdj_dates(
+    rows, raw_counts: dict[str, int], min_ratio: float = MARKET_KDJ_MIN_COVERAGE_RATIO
+) -> set[str]:
+    """找出已落库 stock_n 相对上一行骤降、且当前原始行情已补齐的日期。
+
+    rows 为按日期升序的 (date, stock_n) 序列；用于自动修复历史残缺行
+    （如盘中分批落库时写入的 stock_n=233，后续补齐却不再重算）。
+    """
+    out: set[str] = set()
+    prev_date: str | None = None
+    prev_n = 0
+    for raw_date, raw_n in rows:
+        d = str(raw_date)
+        n = int(raw_n or 0)
+        if prev_date is not None and prev_n > 0:
+            raw_cur = int(raw_counts.get(d, 0) or 0)
+            raw_prev = int(raw_counts.get(prev_date, 0) or 0)
+            if (
+                n < prev_n * min_ratio
+                and raw_prev > 0
+                and raw_cur >= raw_prev * min_ratio
+            ):
+                out.add(d)
+        prev_date, prev_n = d, n
+    return out
+
+
+def write_kdj_rows(
+    connection, agg: pd.DataFrame, only_dates: set[str] | None = None, validate_complete: bool = True
+) -> int:
+    """写入 market_kdj_daily（INSERT OR REPLACE），可仅写 only_dates 内的日期。
+
+    validate_complete=True 时跳过原始行情覆盖不足的日期，防止残缺日落库后不再重算。
+    """
     connection.execute(text("""
         CREATE TABLE IF NOT EXISTS market_kdj_daily(
             date TEXT PRIMARY KEY, over_pct REAL, under_pct REAL,
             over_n INTEGER, under_n INTEGER, stock_n INTEGER
         )
     """))
-    ins = 0
+    entries: list[tuple[str, pd.Series]] = []
     for date_idx, row in agg.iterrows():
         d = date_idx.strftime("%Y-%m-%d") if hasattr(date_idx, "strftime") else str(date_idx)
         if only_dates is not None and d not in only_dates:
             continue
+        entries.append((d, row))
+    if validate_complete and entries:
+        target_dates = [d for d, _ in entries]
+        start = (date.fromisoformat(min(target_dates)) - timedelta(days=30)).isoformat()
+        raw_counts = load_market_stock_counts(connection, start, max(target_dates))
+        complete = complete_market_kdj_dates(target_dates, raw_counts)
+        entries = [(d, row) for d, row in entries if d in complete]
+    ins = 0
+    for d, row in entries:
         connection.execute(text(
             "INSERT OR REPLACE INTO market_kdj_daily VALUES(:d,:o,:u,:on,:un,:n)"),
             {"d": d,
@@ -102,11 +214,12 @@ def compute_industry_kdj_daily(connection, win_start: str, end_date: str) -> pd.
     一次全市场 KDJ 计算（JOIN ths_industry_map），供行业评分批量端点使用。
     """
     df = pd.read_sql(
-        text("""
+        text(f"""
             SELECT m.industry_name AS industry, d.code, d.date, d.close, d.high, d.low
             FROM stock_daily d
             INNER JOIN ths_industry_map m ON d.code = m.stock_code
-            WHERE d.code NOT LIKE 'HK%' AND d.code NOT LIKE '%.HK' AND d.date >= :ws AND d.date <= :we
+            WHERE d.code NOT LIKE 'HK%' AND d.code NOT LIKE '%.HK'
+              AND {valid_ohlc_filter('d')} AND d.date >= :ws AND d.date <= :we
             ORDER BY d.code, d.date
         """),
         connection,

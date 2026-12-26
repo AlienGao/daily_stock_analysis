@@ -2659,350 +2659,350 @@ const BrokerRecommendPage: React.FC = () => {
               </div>
             ),
           },
-          {
-            key: 'strategy',
-            label: '策略回测',
-            children: (
-              <div className="space-y-4 pt-2">
-        <Card className="p-4">
-          <div className="flex flex-wrap items-center gap-3">
-            <div className="flex items-center gap-2">
-              <label className="text-sm text-secondary-text">回测区间</label>
-              <RangePicker
-                picker="month"
-                locale={zhCN.DatePicker}
-                value={[strategyStartMonth, strategyEndMonth]}
-                onChange={(vals) => {
-                  if (!vals?.[0] || !vals[1]) return;
-                  const [start, end] = vals;
-                  const nextEnd = end.isBefore(start, 'month') ? start : end;
-                  strategyLoadedKeyRef.current = null;
-                  setStrategyData(null);
-                  setStrategyStartMonth(start);
-                  setStrategyEndMonth(nextEnd);
-                  setStrategyFetchTrigger((t) => t + 1);
-                }}
-                allowClear={false}
-                disabledDate={(d) => (
-                  d.isAfter(dayjs(), 'month') || d.isBefore(dayjs('2020-03-01'), 'month')
-                )}
-                className="h-9"
-              />
-            </div>
-            <Button
-              variant="outline"
-              size="sm"
-              onClick={reloadStrategyData}
-              disabled={strategyLoading}
-            >
-              {strategyLoading ? (
-                <Loader2 className="h-4 w-4 animate-spin mr-1" />
-              ) : (
-                <RefreshCw className="h-4 w-4 mr-1" />
-              )}
-              重新计算
-            </Button>
-            {strategyPeriodLabel ? (
-              <span className="text-xs text-tertiary-text">当前：{strategyPeriodLabel}</span>
-            ) : null}
-          </div>
-        </Card>
+        //   {
+        //     key: 'strategy',
+        //     label: '策略回测',
+        //     children: (
+        //       <div className="space-y-4 pt-2">
+        // <Card className="p-4">
+        //   <div className="flex flex-wrap items-center gap-3">
+        //     <div className="flex items-center gap-2">
+        //       <label className="text-sm text-secondary-text">回测区间</label>
+        //       <RangePicker
+        //         picker="month"
+        //         locale={zhCN.DatePicker}
+        //         value={[strategyStartMonth, strategyEndMonth]}
+        //         onChange={(vals) => {
+        //           if (!vals?.[0] || !vals[1]) return;
+        //           const [start, end] = vals;
+        //           const nextEnd = end.isBefore(start, 'month') ? start : end;
+        //           strategyLoadedKeyRef.current = null;
+        //           setStrategyData(null);
+        //           setStrategyStartMonth(start);
+        //           setStrategyEndMonth(nextEnd);
+        //           setStrategyFetchTrigger((t) => t + 1);
+        //         }}
+        //         allowClear={false}
+        //         disabledDate={(d) => (
+        //           d.isAfter(dayjs(), 'month') || d.isBefore(dayjs('2020-03-01'), 'month')
+        //         )}
+        //         className="h-9"
+        //       />
+        //     </div>
+        //     <Button
+        //       variant="outline"
+        //       size="sm"
+        //       onClick={reloadStrategyData}
+        //       disabled={strategyLoading}
+        //     >
+        //       {strategyLoading ? (
+        //         <Loader2 className="h-4 w-4 animate-spin mr-1" />
+        //       ) : (
+        //         <RefreshCw className="h-4 w-4 mr-1" />
+        //       )}
+        //       重新计算
+        //     </Button>
+        //     {strategyPeriodLabel ? (
+        //       <span className="text-xs text-tertiary-text">当前：{strategyPeriodLabel}</span>
+        //     ) : null}
+        //   </div>
+        // </Card>
 
-        {/* Strategy Loading */}
-        {strategyLoading && (
-          <Card className="p-4 text-center text-sm text-tertiary-text">
-            <Loader2 className="h-4 w-4 animate-spin inline mr-2" />
-            策略计算中...
-          </Card>
-        )}
+        // {/* Strategy Loading */}
+        // {strategyLoading && (
+        //   <Card className="p-4 text-center text-sm text-tertiary-text">
+        //     <Loader2 className="h-4 w-4 animate-spin inline mr-2" />
+        //     策略计算中...
+        //   </Card>
+        // )}
 
-        {/* Strategy Overview */}
-        {strategyData && !strategyLoading && (
-          <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
-            <Card className="p-3 text-center">
-              <div className={`text-lg font-bold ${(strategyData.cumulative_return ?? 0) >= 0 ? 'text-red-400' : 'text-emerald-400'}`}>
-                {fmtPct(strategyData.cumulative_return)}
-              </div>
-              <div className="text-xs text-secondary-text">策略累计收益</div>
-            </Card>
-            <Card className="p-3 text-center">
-              <div className="text-lg font-bold">{strategyData.total_months}</div>
-              <div className="text-xs text-secondary-text">活跃月份数</div>
-            </Card>
-            <Card className="p-3 text-center">
-              <div className={`text-lg font-bold ${(strategyAvgMonthlyReturn ?? 0) >= 0 ? 'text-red-400' : 'text-emerald-400'}`}>
-                {strategyAvgMonthlyReturn != null ? `${strategyAvgMonthlyReturn >= 0 ? '+' : ''}${(strategyAvgMonthlyReturn * 100).toFixed(2)}%` : '--'}
-              </div>
-              <div className="text-xs text-secondary-text">月均收益</div>
-            </Card>
-            <Card className="p-3 text-center">
-              <div className={`text-lg font-bold ${(strategyMonthlyWinRate ?? 0) >= 0.5 ? 'text-red-400' : 'text-emerald-400'}`}>
-                {strategyMonthlyWinRate != null ? `${(strategyMonthlyWinRate * 100).toFixed(0)}%` : '--'}
-              </div>
-              <div className="text-xs text-secondary-text">月度胜率</div>
-            </Card>
-          </div>
-        )}
+        // {/* Strategy Overview */}
+        // {strategyData && !strategyLoading && (
+        //   <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
+        //     <Card className="p-3 text-center">
+        //       <div className={`text-lg font-bold ${(strategyData.cumulative_return ?? 0) >= 0 ? 'text-red-400' : 'text-emerald-400'}`}>
+        //         {fmtPct(strategyData.cumulative_return)}
+        //       </div>
+        //       <div className="text-xs text-secondary-text">策略累计收益</div>
+        //     </Card>
+        //     <Card className="p-3 text-center">
+        //       <div className="text-lg font-bold">{strategyData.total_months}</div>
+        //       <div className="text-xs text-secondary-text">活跃月份数</div>
+        //     </Card>
+        //     <Card className="p-3 text-center">
+        //       <div className={`text-lg font-bold ${(strategyAvgMonthlyReturn ?? 0) >= 0 ? 'text-red-400' : 'text-emerald-400'}`}>
+        //         {strategyAvgMonthlyReturn != null ? `${strategyAvgMonthlyReturn >= 0 ? '+' : ''}${(strategyAvgMonthlyReturn * 100).toFixed(2)}%` : '--'}
+        //       </div>
+        //       <div className="text-xs text-secondary-text">月均收益</div>
+        //     </Card>
+        //     <Card className="p-3 text-center">
+        //       <div className={`text-lg font-bold ${(strategyMonthlyWinRate ?? 0) >= 0.5 ? 'text-red-400' : 'text-emerald-400'}`}>
+        //         {strategyMonthlyWinRate != null ? `${(strategyMonthlyWinRate * 100).toFixed(0)}%` : '--'}
+        //       </div>
+        //       <div className="text-xs text-secondary-text">月度胜率</div>
+        //     </Card>
+        //   </div>
+        // )}
 
-        {/* Strategy Chart */}
-        {strategyData && strategyChartData.length > 0 && !strategyLoading && (
-          <Card className="p-4">
-            <div className="text-sm font-medium mb-2">
-              九转选股等权策略累计收益
-              {strategyPeriodLabel ? (
-                <span className="text-tertiary-text font-normal ml-2">{strategyPeriodLabel}</span>
-              ) : null}
-            </div>
-            <div className="text-xs text-tertiary-text mb-1">
-              总资金固定：当日收盘升 1..8 转降 N 股 T+1 开盘均摊买入（均须落在当月）；T+1 买入后 T+2 开盘亏损则 T+2 开盘卖、盈利则自 T+3 起每日收盘评估：T+3 收盘超买入日收盘价则继续持有，直至某日收盘低于买入开盘价再收盘卖出；月末最后交易日收盘强制清仓（无行情则顺延开盘清仓，可跨月）；升 9+ 转降忽略；末交易日升转降忽略；当日无有效升转降则 T+1 开盘清仓后暂停；总收益按结算资产相对固定总资金计算
-            </div>
-            <ResponsiveContainer width="100%" height={280}>
-              <LineChart data={strategyChartData} margin={{ top: 4, right: 0, bottom: 6, left: -20 }}>
-                <XAxis dataKey="date" tick={{ fontSize: 10, fill: '#9ca3af' }} stroke="#6b7280" />
-                <YAxis
-                  tick={{ fontSize: 10, fill: '#9ca3af' }}
-                  stroke="#6b7280"
-                  tickFormatter={v => `${(v * 100).toFixed(0)}%`}
-                />
-                <Tooltip content={<CustomTooltip />} />
-                <ReferenceLine y={0} stroke="#4b5563" strokeWidth={1} strokeDasharray="4 4" />
-                <Line
-                  type="monotone"
-                  dataKey="cumulative"
-                  stroke="#f59e0b"
-                  strokeWidth={2}
-                  dot={false}
-                  connectNulls
-                />
-              </LineChart>
-            </ResponsiveContainer>
-          </Card>
-        )}
+        // {/* Strategy Chart */}
+        // {strategyData && strategyChartData.length > 0 && !strategyLoading && (
+        //   <Card className="p-4">
+        //     <div className="text-sm font-medium mb-2">
+        //       九转选股等权策略累计收益
+        //       {strategyPeriodLabel ? (
+        //         <span className="text-tertiary-text font-normal ml-2">{strategyPeriodLabel}</span>
+        //       ) : null}
+        //     </div>
+        //     <div className="text-xs text-tertiary-text mb-1">
+        //       总资金固定：当日收盘升 1..8 转降 N 股 T+1 开盘均摊买入（均须落在当月）；T+1 买入后 T+2 开盘亏损则 T+2 开盘卖、盈利则自 T+3 起每日收盘评估：T+3 收盘超买入日收盘价则继续持有，直至某日收盘低于买入开盘价再收盘卖出；月末最后交易日收盘强制清仓（无行情则顺延开盘清仓，可跨月）；升 9+ 转降忽略；末交易日升转降忽略；当日无有效升转降则 T+1 开盘清仓后暂停；总收益按结算资产相对固定总资金计算
+        //     </div>
+        //     <ResponsiveContainer width="100%" height={280}>
+        //       <LineChart data={strategyChartData} margin={{ top: 4, right: 0, bottom: 6, left: -20 }}>
+        //         <XAxis dataKey="date" tick={{ fontSize: 10, fill: '#9ca3af' }} stroke="#6b7280" />
+        //         <YAxis
+        //           tick={{ fontSize: 10, fill: '#9ca3af' }}
+        //           stroke="#6b7280"
+        //           tickFormatter={v => `${(v * 100).toFixed(0)}%`}
+        //         />
+        //         <Tooltip content={<CustomTooltip />} />
+        //         <ReferenceLine y={0} stroke="#4b5563" strokeWidth={1} strokeDasharray="4 4" />
+        //         <Line
+        //           type="monotone"
+        //           dataKey="cumulative"
+        //           stroke="#f59e0b"
+        //           strokeWidth={2}
+        //           dot={false}
+        //           connectNulls
+        //         />
+        //       </LineChart>
+        //     </ResponsiveContainer>
+        //   </Card>
+        // )}
 
-        {/* Multi-Curve Comparison: rank2 vs rank24 */}
-        {strategyData && multiCurveData.length > 0 && !strategyLoading && (
-          <Card className="p-4">
-            <div className="text-sm font-medium mb-2">第2顺位单独 / 第2+4顺位等权 收益对比</div>
-            <div className="text-xs text-tertiary-text mb-1">
-              同一评分体系下，每月单独买入第2顺位 vs 等权买入第2+4顺位，按月复合
-            </div>
-            <div className="flex flex-wrap gap-x-3 gap-y-1 mb-1">
-              {Object.keys(multiCurveColors).map(k => (
-                <span key={k} className="inline-flex items-center gap-1 text-xs text-secondary-text">
-                  <span className="w-2 h-2 rounded-full shrink-0" style={{ backgroundColor: multiCurveColors[k] }} />
-                  {multiCurveLabels[k] || k}
-                </span>
-              ))}
-            </div>
-            <ResponsiveContainer width="100%" height={280}>
-              <LineChart data={multiCurveData} margin={{ top: 4, right: 0, bottom: 6, left: -20 }}>
-                <XAxis dataKey="date" tick={{ fontSize: 10, fill: '#9ca3af' }} stroke="#6b7280" />
-                <YAxis
-                  tick={{ fontSize: 10, fill: '#9ca3af' }}
-                  stroke="#6b7280"
-                  tickFormatter={v => `${(v * 100).toFixed(0)}%`}
-                />
-                <Tooltip content={<CustomTooltip />} />
-                <ReferenceLine y={0} stroke="#4b5563" strokeWidth={1} strokeDasharray="4 4" />
-                {Object.keys(multiCurveColors).map(k => (
-                  <Line
-                    key={k}
-                    type="monotone"
-                    dataKey={k}
-                    stroke={multiCurveColors[k]}
-                    strokeWidth={1.5}
-                    dot={false}
-                    connectNulls
-                  />
-                ))}
-              </LineChart>
-            </ResponsiveContainer>
-          </Card>
-        )}
+        // {/* Multi-Curve Comparison: rank2 vs rank24 */}
+        // {strategyData && multiCurveData.length > 0 && !strategyLoading && (
+        //   <Card className="p-4">
+        //     <div className="text-sm font-medium mb-2">第2顺位单独 / 第2+4顺位等权 收益对比</div>
+        //     <div className="text-xs text-tertiary-text mb-1">
+        //       同一评分体系下，每月单独买入第2顺位 vs 等权买入第2+4顺位，按月复合
+        //     </div>
+        //     <div className="flex flex-wrap gap-x-3 gap-y-1 mb-1">
+        //       {Object.keys(multiCurveColors).map(k => (
+        //         <span key={k} className="inline-flex items-center gap-1 text-xs text-secondary-text">
+        //           <span className="w-2 h-2 rounded-full shrink-0" style={{ backgroundColor: multiCurveColors[k] }} />
+        //           {multiCurveLabels[k] || k}
+        //         </span>
+        //       ))}
+        //     </div>
+        //     <ResponsiveContainer width="100%" height={280}>
+        //       <LineChart data={multiCurveData} margin={{ top: 4, right: 0, bottom: 6, left: -20 }}>
+        //         <XAxis dataKey="date" tick={{ fontSize: 10, fill: '#9ca3af' }} stroke="#6b7280" />
+        //         <YAxis
+        //           tick={{ fontSize: 10, fill: '#9ca3af' }}
+        //           stroke="#6b7280"
+        //           tickFormatter={v => `${(v * 100).toFixed(0)}%`}
+        //         />
+        //         <Tooltip content={<CustomTooltip />} />
+        //         <ReferenceLine y={0} stroke="#4b5563" strokeWidth={1} strokeDasharray="4 4" />
+        //         {Object.keys(multiCurveColors).map(k => (
+        //           <Line
+        //             key={k}
+        //             type="monotone"
+        //             dataKey={k}
+        //             stroke={multiCurveColors[k]}
+        //             strokeWidth={1.5}
+        //             dot={false}
+        //             connectNulls
+        //           />
+        //         ))}
+        //       </LineChart>
+        //     </ResponsiveContainer>
+        //   </Card>
+        // )}
 
-        {/* Up-to-down trade stats by prev up_count */}
-        {strategyData && (strategyData.up_to_down_stats?.length ?? 0) > 0 && !strategyLoading && (
-          <Card className="p-4">
-            <div className="text-sm font-medium mb-3">升转降分档统计</div>
-            <div className="text-xs text-tertiary-text mb-2">
-              按信号日前日上升计数（升 1..8 转降）汇总每笔 T+1 买 / T+2 卖交易的平均收益与胜率
-            </div>
-            <Table
-              dataSource={(strategyData.up_to_down_stats ?? []).map((r) => ({
-                key: r.up_count,
-                up_count: r.up_count,
-                trade_count: r.trade_count,
-                avg_return: r.avg_return,
-                win_rate: r.win_rate,
-              }))}
-              columns={[
-                { title: '信号', dataIndex: 'up_count', key: 'up_count', width: 90, render: (v: number) => (
-                  <span className="text-xs font-medium">升{v}转降</span>
-                )},
-                { title: '交易次数', dataIndex: 'trade_count', key: 'trade_count', render: (v: number) => (
-                  <span className="text-xs text-tertiary-text">{v}</span>
-                )},
-                { title: '平均收益', dataIndex: 'avg_return', key: 'avg_return', render: (v: number, row: { trade_count: number }) => (
-                  <span className={`text-xs font-medium ${row.trade_count === 0 ? 'text-tertiary-text' : v >= 0 ? 'text-red-400' : 'text-emerald-400'}`}>
-                    {row.trade_count === 0 ? '--' : fmtPct(v)}
-                  </span>
-                )},
-                { title: '胜率', dataIndex: 'win_rate', key: 'win_rate', render: (v: number, row: { trade_count: number }) => (
-                  <span className={`text-xs font-medium ${row.trade_count === 0 ? 'text-tertiary-text' : (v ?? 0) >= 0.5 ? 'text-red-400' : 'text-emerald-400'}`}>
-                    {row.trade_count === 0 ? '--' : `${(v * 100).toFixed(0)}%`}
-                  </span>
-                )},
-              ]}
-              size="small"
-              pagination={false}
-            />
-          </Card>
-        )}
+        // {/* Up-to-down trade stats by prev up_count */}
+        // {strategyData && (strategyData.up_to_down_stats?.length ?? 0) > 0 && !strategyLoading && (
+        //   <Card className="p-4">
+        //     <div className="text-sm font-medium mb-3">升转降分档统计</div>
+        //     <div className="text-xs text-tertiary-text mb-2">
+        //       按信号日前日上升计数（升 1..8 转降）汇总每笔 T+1 买 / T+2 卖交易的平均收益与胜率
+        //     </div>
+        //     <Table
+        //       dataSource={(strategyData.up_to_down_stats ?? []).map((r) => ({
+        //         key: r.up_count,
+        //         up_count: r.up_count,
+        //         trade_count: r.trade_count,
+        //         avg_return: r.avg_return,
+        //         win_rate: r.win_rate,
+        //       }))}
+        //       columns={[
+        //         { title: '信号', dataIndex: 'up_count', key: 'up_count', width: 90, render: (v: number) => (
+        //           <span className="text-xs font-medium">升{v}转降</span>
+        //         )},
+        //         { title: '交易次数', dataIndex: 'trade_count', key: 'trade_count', render: (v: number) => (
+        //           <span className="text-xs text-tertiary-text">{v}</span>
+        //         )},
+        //         { title: '平均收益', dataIndex: 'avg_return', key: 'avg_return', render: (v: number, row: { trade_count: number }) => (
+        //           <span className={`text-xs font-medium ${row.trade_count === 0 ? 'text-tertiary-text' : v >= 0 ? 'text-red-400' : 'text-emerald-400'}`}>
+        //             {row.trade_count === 0 ? '--' : fmtPct(v)}
+        //           </span>
+        //         )},
+        //         { title: '胜率', dataIndex: 'win_rate', key: 'win_rate', render: (v: number, row: { trade_count: number }) => (
+        //           <span className={`text-xs font-medium ${row.trade_count === 0 ? 'text-tertiary-text' : (v ?? 0) >= 0.5 ? 'text-red-400' : 'text-emerald-400'}`}>
+        //             {row.trade_count === 0 ? '--' : `${(v * 100).toFixed(0)}%`}
+        //           </span>
+        //         )},
+        //       ]}
+        //       size="small"
+        //       pagination={false}
+        //     />
+        //   </Card>
+        // )}
 
-        {/* Strategy Rank Stats */}
-        {strategyData && (strategyData.rank_stats?.length ?? 0) > 0 && !strategyLoading && (
-          <Card className="p-4">
-            <div className="text-sm font-medium mb-3">各顺位历史收益贡献</div>
-            <div className="text-xs text-tertiary-text mb-2">
-              每月按评分选股 Top {strategyData.top_n ?? 4}，统计每个顺位在所有月份的平均收益与活跃月份数
-            </div>
-            <Table
-              dataSource={(strategyData.rank_stats ?? []).map(r => ({
-                key: r.rank,
-                rank: r.rank,
-                avg_return: r.avg_return,
-                month_count: r.month_count,
-                win_rate: r.win_rate,
-              }))}
-              columns={[
-                { title: '顺位', dataIndex: 'rank', key: 'rank', width: 60, render: (v: number) => <span className="text-xs font-medium">#{v}</span> },
-                { title: '平均收益', dataIndex: 'avg_return', key: 'avg_return', render: (v: number) => (
-                  <span className={`text-xs font-medium ${v >= 0 ? 'text-red-400' : 'text-emerald-400'}`}>{fmtPct(v)}</span>
-                )},
-                { title: '胜率', dataIndex: 'win_rate', key: 'win_rate', render: (v: number) => (
-                  <span className={`text-xs font-medium ${(v ?? 0) >= 0.5 ? 'text-red-400' : 'text-emerald-400'}`}>{v != null ? `${(v * 100).toFixed(0)}%` : '--'}</span>
-                )},
-                { title: '活跃月份数', dataIndex: 'month_count', key: 'month_count', render: (v: number) => <span className="text-xs text-tertiary-text">{v}</span> },
-              ]}
-              size="small"
-              pagination={false}
-            />
-          </Card>
-        )}
+        // {/* Strategy Rank Stats */}
+        // {strategyData && (strategyData.rank_stats?.length ?? 0) > 0 && !strategyLoading && (
+        //   <Card className="p-4">
+        //     <div className="text-sm font-medium mb-3">各顺位历史收益贡献</div>
+        //     <div className="text-xs text-tertiary-text mb-2">
+        //       每月按评分选股 Top {strategyData.top_n ?? 4}，统计每个顺位在所有月份的平均收益与活跃月份数
+        //     </div>
+        //     <Table
+        //       dataSource={(strategyData.rank_stats ?? []).map(r => ({
+        //         key: r.rank,
+        //         rank: r.rank,
+        //         avg_return: r.avg_return,
+        //         month_count: r.month_count,
+        //         win_rate: r.win_rate,
+        //       }))}
+        //       columns={[
+        //         { title: '顺位', dataIndex: 'rank', key: 'rank', width: 60, render: (v: number) => <span className="text-xs font-medium">#{v}</span> },
+        //         { title: '平均收益', dataIndex: 'avg_return', key: 'avg_return', render: (v: number) => (
+        //           <span className={`text-xs font-medium ${v >= 0 ? 'text-red-400' : 'text-emerald-400'}`}>{fmtPct(v)}</span>
+        //         )},
+        //         { title: '胜率', dataIndex: 'win_rate', key: 'win_rate', render: (v: number) => (
+        //           <span className={`text-xs font-medium ${(v ?? 0) >= 0.5 ? 'text-red-400' : 'text-emerald-400'}`}>{v != null ? `${(v * 100).toFixed(0)}%` : '--'}</span>
+        //         )},
+        //         { title: '活跃月份数', dataIndex: 'month_count', key: 'month_count', render: (v: number) => <span className="text-xs text-tertiary-text">{v}</span> },
+        //       ]}
+        //       size="small"
+        //       pagination={false}
+        //     />
+        //   </Card>
+        // )}
 
-        {/* Strategy Monthly Table */}
-        {strategyData && !strategyLoading && (
-          <Card className="p-4">
-            <div className="text-sm font-medium mb-3">策略月度表现</div>
-            <Table
-              dataSource={[...(strategyData.monthly_returns ?? [])]
-                .reverse()
-                .map((m, i) => ({
-                  key: m.month,
-                  rank: i + 1,
-                  month: m.month,
-                  month_return: m.month_return,
-                  cumulative_return: m.cumulative_return,
-                  stock_count: m.stock_count,
-                  best_up_to_down: bestUpToDownSignal(m.stocks),
-                  stocks: m.stocks,
-                }))}
-              columns={[
-                { title: '#', dataIndex: 'rank', key: 'rank', width: 40, render: (v: number) => <span className="text-xs text-tertiary-text">{v}</span> },
-                { title: '月份', dataIndex: 'month', key: 'month', render: (v: string) => <span className="text-xs">{fmtDate(v).slice(0, 7)}</span> },
-                { title: '月收益', dataIndex: 'month_return', key: 'month_return', render: (v: number) => (
-                  <span className={`text-xs font-medium ${v >= 0 ? 'text-red-400' : 'text-emerald-400'}`}>{fmtPct(v)}</span>
-                )},
-                { title: '月最佳信号', dataIndex: 'best_up_to_down', key: 'best_up_to_down', render: (v: BestUpToDownSignal | null) => (
-                  v ? (
-                    <div className="flex flex-col gap-0.5">
-                      <span className="text-xs font-medium text-secondary-text">{v.label}</span>
-                      <span className={`text-xs font-medium ${v.returnPct >= 0 ? 'text-red-400' : 'text-emerald-400'}`}>
-                        {fmtPct(v.returnPct)}
-                      </span>
-                    </div>
-                  ) : (
-                    <span className="text-xs text-tertiary-text">--</span>
-                  )
-                )},
-                { title: '累计收益', dataIndex: 'cumulative_return', key: 'cumulative_return', render: (v: number) => (
-                  <span className={`text-xs font-medium ${v >= 0 ? 'text-red-400' : 'text-emerald-400'}`}>{fmtPct(v)}</span>
-                )},
-                { title: '选股数', dataIndex: 'stock_count', key: 'stock_count', render: (v: number) => <span className="text-xs text-tertiary-text">{v}</span> },
-              ]}
-              size="small"
-              pagination={false}
-              expandable={{
-                rowExpandable: (r: any) => (r.stocks?.length ?? 0) > 0,
-                expandedRowRender: (record: any) => {
-                  const stocks = [...(record.stocks || [])].sort(
-                    (a, b) => String(a.buy_date ?? '').localeCompare(String(b.buy_date ?? '')),
-                  );
-                  if (!stocks.length) return null;
-                  return (
-                    <Table
-                      dataSource={stocks.map((s: any) => ({
-                        key: `${s.ts_code}-${s.buy_date ?? ''}`,
-                        ts_code: s.ts_code,
-                        name: s.name,
-                        month_return: s.month_return,
-                        buy_date: s.buy_date,
-                        sell_date: s.sell_date,
-                        buy_price: s.buy_price,
-                        buy_amount: s.buy_amount,
-                        sell_price: s.sell_price,
-                        sell_amount: s.sell_amount,
-                        buy_reason: s.buy_reason,
-                        sell_reason: s.sell_reason,
-                      }))}
-                      columns={[
-                        { title: '代码', dataIndex: 'ts_code', key: 'ts_code', width: 100, render: (v: string) => <span className="text-xs font-mono text-secondary-text">{v}</span> },
-                        { title: '名称', dataIndex: 'name', key: 'name', render: (v: string) => <span className="text-xs">{v}</span> },
-                        { title: '买入日', dataIndex: 'buy_date', key: 'buy_date', render: (v: string | null, row: any) => (
-                          v
-                            ? <StrategyTradeReasonTooltip label={fmtDate(v)} reason={row.buy_reason} />
-                            : <span className="text-xs text-tertiary-text">--</span>
-                        )},
-                        { title: '买入价', dataIndex: 'buy_price', key: 'buy_price', render: (v: number | null) => (
-                          <span className="text-xs font-mono text-secondary-text">{v != null ? v.toFixed(2) : '--'}</span>
-                        )},
-                        { title: '买入额', dataIndex: 'buy_amount', key: 'buy_amount', render: (v: number | null) => (
-                          <span className="text-xs font-mono text-secondary-text">{v != null ? v.toFixed(2) : '--'}</span>
-                        )},
-                        { title: '卖出日', dataIndex: 'sell_date', key: 'sell_date', render: (v: string | null, row: any) => (
-                          v
-                            ? <StrategyTradeReasonTooltip label={fmtDate(v)} reason={row.sell_reason} />
-                            : <span className="text-xs text-tertiary-text">--</span>
-                        )},
-                        { title: '卖出价', dataIndex: 'sell_price', key: 'sell_price', render: (v: number | null) => (
-                          <span className="text-xs font-mono text-secondary-text">{v != null ? v.toFixed(2) : '--'}</span>
-                        )},
-                        { title: '卖出额', dataIndex: 'sell_amount', key: 'sell_amount', render: (v: number | null) => (
-                          <span className="text-xs font-mono text-secondary-text">{v != null ? v.toFixed(2) : '--'}</span>
-                        )},
-                        { title: '持仓收益', dataIndex: 'month_return', key: 'month_return', render: (v: number | null) => (
-                          <span className={`text-xs font-medium ${(v ?? 0) >= 0 ? 'text-red-400' : 'text-emerald-400'}`}>{v != null ? fmtPct(v) : '--'}</span>
-                        )},
-                      ]}
-                      size="small"
-                      pagination={false}
-                    />
-                  );
-                },
-              }}
-            />
-          </Card>
-        )}
+        // {/* Strategy Monthly Table */}
+        // {strategyData && !strategyLoading && (
+        //   <Card className="p-4">
+        //     <div className="text-sm font-medium mb-3">策略月度表现</div>
+        //     <Table
+        //       dataSource={[...(strategyData.monthly_returns ?? [])]
+        //         .reverse()
+        //         .map((m, i) => ({
+        //           key: m.month,
+        //           rank: i + 1,
+        //           month: m.month,
+        //           month_return: m.month_return,
+        //           cumulative_return: m.cumulative_return,
+        //           stock_count: m.stock_count,
+        //           best_up_to_down: bestUpToDownSignal(m.stocks),
+        //           stocks: m.stocks,
+        //         }))}
+        //       columns={[
+        //         { title: '#', dataIndex: 'rank', key: 'rank', width: 40, render: (v: number) => <span className="text-xs text-tertiary-text">{v}</span> },
+        //         { title: '月份', dataIndex: 'month', key: 'month', render: (v: string) => <span className="text-xs">{fmtDate(v).slice(0, 7)}</span> },
+        //         { title: '月收益', dataIndex: 'month_return', key: 'month_return', render: (v: number) => (
+        //           <span className={`text-xs font-medium ${v >= 0 ? 'text-red-400' : 'text-emerald-400'}`}>{fmtPct(v)}</span>
+        //         )},
+        //         { title: '月最佳信号', dataIndex: 'best_up_to_down', key: 'best_up_to_down', render: (v: BestUpToDownSignal | null) => (
+        //           v ? (
+        //             <div className="flex flex-col gap-0.5">
+        //               <span className="text-xs font-medium text-secondary-text">{v.label}</span>
+        //               <span className={`text-xs font-medium ${v.returnPct >= 0 ? 'text-red-400' : 'text-emerald-400'}`}>
+        //                 {fmtPct(v.returnPct)}
+        //               </span>
+        //             </div>
+        //           ) : (
+        //             <span className="text-xs text-tertiary-text">--</span>
+        //           )
+        //         )},
+        //         { title: '累计收益', dataIndex: 'cumulative_return', key: 'cumulative_return', render: (v: number) => (
+        //           <span className={`text-xs font-medium ${v >= 0 ? 'text-red-400' : 'text-emerald-400'}`}>{fmtPct(v)}</span>
+        //         )},
+        //         { title: '选股数', dataIndex: 'stock_count', key: 'stock_count', render: (v: number) => <span className="text-xs text-tertiary-text">{v}</span> },
+        //       ]}
+        //       size="small"
+        //       pagination={false}
+        //       expandable={{
+        //         rowExpandable: (r: any) => (r.stocks?.length ?? 0) > 0,
+        //         expandedRowRender: (record: any) => {
+        //           const stocks = [...(record.stocks || [])].sort(
+        //             (a, b) => String(a.buy_date ?? '').localeCompare(String(b.buy_date ?? '')),
+        //           );
+        //           if (!stocks.length) return null;
+        //           return (
+        //             <Table
+        //               dataSource={stocks.map((s: any) => ({
+        //                 key: `${s.ts_code}-${s.buy_date ?? ''}`,
+        //                 ts_code: s.ts_code,
+        //                 name: s.name,
+        //                 month_return: s.month_return,
+        //                 buy_date: s.buy_date,
+        //                 sell_date: s.sell_date,
+        //                 buy_price: s.buy_price,
+        //                 buy_amount: s.buy_amount,
+        //                 sell_price: s.sell_price,
+        //                 sell_amount: s.sell_amount,
+        //                 buy_reason: s.buy_reason,
+        //                 sell_reason: s.sell_reason,
+        //               }))}
+        //               columns={[
+        //                 { title: '代码', dataIndex: 'ts_code', key: 'ts_code', width: 100, render: (v: string) => <span className="text-xs font-mono text-secondary-text">{v}</span> },
+        //                 { title: '名称', dataIndex: 'name', key: 'name', render: (v: string) => <span className="text-xs">{v}</span> },
+        //                 { title: '买入日', dataIndex: 'buy_date', key: 'buy_date', render: (v: string | null, row: any) => (
+        //                   v
+        //                     ? <StrategyTradeReasonTooltip label={fmtDate(v)} reason={row.buy_reason} />
+        //                     : <span className="text-xs text-tertiary-text">--</span>
+        //                 )},
+        //                 { title: '买入价', dataIndex: 'buy_price', key: 'buy_price', render: (v: number | null) => (
+        //                   <span className="text-xs font-mono text-secondary-text">{v != null ? v.toFixed(2) : '--'}</span>
+        //                 )},
+        //                 { title: '买入额', dataIndex: 'buy_amount', key: 'buy_amount', render: (v: number | null) => (
+        //                   <span className="text-xs font-mono text-secondary-text">{v != null ? v.toFixed(2) : '--'}</span>
+        //                 )},
+        //                 { title: '卖出日', dataIndex: 'sell_date', key: 'sell_date', render: (v: string | null, row: any) => (
+        //                   v
+        //                     ? <StrategyTradeReasonTooltip label={fmtDate(v)} reason={row.sell_reason} />
+        //                     : <span className="text-xs text-tertiary-text">--</span>
+        //                 )},
+        //                 { title: '卖出价', dataIndex: 'sell_price', key: 'sell_price', render: (v: number | null) => (
+        //                   <span className="text-xs font-mono text-secondary-text">{v != null ? v.toFixed(2) : '--'}</span>
+        //                 )},
+        //                 { title: '卖出额', dataIndex: 'sell_amount', key: 'sell_amount', render: (v: number | null) => (
+        //                   <span className="text-xs font-mono text-secondary-text">{v != null ? v.toFixed(2) : '--'}</span>
+        //                 )},
+        //                 { title: '持仓收益', dataIndex: 'month_return', key: 'month_return', render: (v: number | null) => (
+        //                   <span className={`text-xs font-medium ${(v ?? 0) >= 0 ? 'text-red-400' : 'text-emerald-400'}`}>{v != null ? fmtPct(v) : '--'}</span>
+        //                 )},
+        //               ]}
+        //               size="small"
+        //               pagination={false}
+        //             />
+        //           );
+        //         },
+        //       }}
+        //     />
+        //   </Card>
+        // )}
 
-        {/* Strategy Empty */}
-        {!strategyData && !strategyLoading && (
-          <Card className="p-4 text-center text-sm text-tertiary-text">
-            暂无策略回测数据
-          </Card>
-        )}
-              </div>
-            ),
-          },
+        // {/* Strategy Empty */}
+        // {!strategyData && !strategyLoading && (
+        //   <Card className="p-4 text-center text-sm text-tertiary-text">
+        //     暂无策略回测数据
+        //   </Card>
+        // )}
+        //       </div>
+        //     ),
+        //   },
         ]}
       />
       {showScrollTop && (

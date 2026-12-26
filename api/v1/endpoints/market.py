@@ -1574,22 +1574,23 @@ def get_risk_breadth() -> RiskBreadthResponse:
 _KDJ_CACHE: dict = {}  # key: 最新表日期 → (时间戳, KdjBreadthResponse)
 _KDJ_CACHE_TTL = 1800  # 秒
 _KDJ_WINDOW_DAYS = 130  # 增量窗口缓冲（KDJ ewm 收敛预热）
-_KDJ_NOTE = "KDJ(9,3,3)；风险值=K>75且D>75超买占比，机会值=K<15且D<15超卖占比；分母为当日有效样本；3%-5%为常态波动区间"
+_KDJ_NOTE = "KDJ(9,3,3)；统计范围为沪深 A 股（不含北交所）；风险值=K>75且D>75超买占比，机会值=K<15且D<15超卖占比；分母为当日有效样本（停牌/无效行情不计入）；3%-5%为常态波动区间"
 
 
 @router.get(
     "/kdj-breadth",
     response_model=KdjBreadthResponse,
     responses={500: {"model": ErrorResponse}},
-    summary="机会与风险分析：KDJ 超买/超卖占比 + 板块指数（all=全市场 cyb=创业板 star=科创板）",
+    summary="机会与风险分析：KDJ 超买/超卖占比 + 板块指数（all=沪深A股(不含北交所) cyb=创业板 star=科创板）",
 )
 def get_kdj_breadth(
-    board: str = Query("all", pattern="^(all|cyb|star)$", description="统计范围：all=全市场 cyb=创业板 star=科创板"),
+    board: str = Query("all", pattern="^(all|cyb|star)$", description="统计范围：all=沪深A股(不含北交所) cyb=创业板 star=科创板"),
 ) -> KdjBreadthResponse:
     """KDJ 超买/超卖占比（全市场结果持久化 market_kdj_daily，scripts/backfill_kdj_breadth.py 全量回填）。
 
     board=cyb/star 为板块成分股实时计算（结果缓存 30 分钟）；
-    端点只对缺失日期做增量计算（窗口含 ewm 收敛预热），随后读表返回。
+    端点对缺失日期及已落库但原始行情覆盖不足的残缺日期做增量补算（窗口含 ewm 收敛预热），
+    写入前校验原始股票覆盖度，随后读表返回。
     附近一年分位、日环比、市场状态/评级/综合评分。
     """
     if board != "all":
@@ -1600,7 +1601,13 @@ def get_kdj_breadth(
     from datetime import timedelta as _timedelta
 
     from data_provider.tushare_fetcher import TushareFetcher
-    from src.market_kdj import compute_kdj_breadth, write_kdj_rows
+    from src.market_kdj import (
+        complete_market_kdj_dates,
+        compute_kdj_breadth,
+        find_incomplete_kdj_dates,
+        load_market_stock_counts,
+        write_kdj_rows,
+    )
     from src.storage import DatabaseManager
 
     db = DatabaseManager()
@@ -1639,26 +1646,30 @@ def get_kdj_breadth(
                           fields="trade_date,close")
     cyb_close = {str(r.trade_date): float(r.close) for r in cyb.itertuples() if r.close is not None}
 
-    # 增量补算缺失日期（指数日历内、2023 起与已回填范围一致）
-    have = {r.date for r in rows}
-    all_dates = set()
+    # 增量补算缺失日期 + 修复已落库的残缺日期（指数日历内、2023 起与已回填范围一致）。
+    # 只写入原始行情覆盖充分的日期，避免 stock_daily 分批落库时把盘中残缺快照固化。
     with db.get_session() as session:
         conn = session.connection()
-        all_dates = {str(r.date) for r in conn.execute(text(
-            "SELECT DISTINCT date FROM stock_daily WHERE code NOT LIKE 'HK%' AND code NOT LIKE '%.HK' "
-            "AND date >= '2023-01-01'")).fetchall()}
-    missing = sorted(d for d in all_dates if d in sh_days and d not in have)
-    if missing:
+        raw_counts = load_market_stock_counts(conn, "2022-12-01")
+        session.commit()
+    have = {r.date for r in rows}
+    all_dates = {d for d in raw_counts if d >= "2023-01-01" and d in sh_days}
+    missing = all_dates - have
+    incomplete = find_incomplete_kdj_dates([(r.date, r.stock_n) for r in rows], raw_counts)
+    candidates = (missing | incomplete) & sh_days
+    to_recalc = sorted(complete_market_kdj_dates(candidates, raw_counts))
+    if to_recalc:
         with db.get_session() as session:
             conn = session.connection()
-            win_start = (date.fromisoformat(missing[0]) - _timedelta(days=_KDJ_WINDOW_DAYS)).isoformat()
-            agg = compute_kdj_breadth(conn, win_start, missing[-1])
-            write_kdj_rows(conn, agg, only_dates=set(missing))
+            win_start = (date.fromisoformat(to_recalc[0]) - _timedelta(days=_KDJ_WINDOW_DAYS)).isoformat()
+            agg = compute_kdj_breadth(conn, win_start, to_recalc[-1])
+            write_kdj_rows(conn, agg, only_dates=set(to_recalc))
             session.commit()
         with db.get_session() as session:
             conn = session.connection()
             rows = conn.execute(text("SELECT * FROM market_kdj_daily ORDER BY date")).fetchall()
             session.commit()
+    latest_str = rows[-1].date
 
     # 近一年（250 交易日）滚动分位
     over_seq = [r.over_pct for r in rows if r.over_pct is not None]
@@ -1732,7 +1743,7 @@ def get_kdj_breadth(
 _INDUSTRY_KDJ_CACHE: dict = {}  # key: (industry, days, 最新交易日) → (时间戳, IndustryKdjResponse)
 _INDUSTRY_KDJ_CACHE_TTL = 1800
 _INDUSTRY_KDJ_WINDOW_DAYS = 130  # KDJ ewm 收敛预热
-_INDUSTRY_KDJ_NOTE = "行业成分股 KDJ(9,3,3)；风险值=K>75且D>75超买占比，机会值=K<15且D<15超卖占比；评分=50+(超卖分位−超买分位)/2"
+_INDUSTRY_KDJ_NOTE = "行业成分股 KDJ(9,3,3)；风险值=K>75且D>75超买占比，机会值=K<15且D<15超卖占比（停牌/无效行情不计入）；评分=50+(超卖分位−超买分位)/2"
 
 
 # ---------- 板块级机会风险（创业板/科创板实时计算） ----------
@@ -2863,15 +2874,15 @@ _IRC_MACD_KS: dict = {}  # 红线成分缓存：key = stock_daily 最新日期 �
 _IRC_MACD_START = "2023-06-01"  # MACD 聚合计算起点（ewm 收敛预热，覆盖 3 年展示窗口）
 _IRC_OUT_WIN = 20      # 黄线：跑赢指数的收益窗口（交易日）
 _IRC_INDEX_START = "20190101"  # 指数历史加载起点（百分位窗口预热 → 2020 年中起红线完整）
-_IRC_STOCK_START = "2023-01-01"  # 个股数据加载起点（stock_daily 2023 起才有全市场 ≥5000 只，更早样本 <1000 无效）
+_IRC_STOCK_START = "2023-01-01"  # 个股数据加载起点（2023 起全市场完整覆盖；2022-12 仅作 KDJ 预热，更早样本 <1000 无效）
 _IRC_RISK_NOTE = (
     "风控值（市场级，0-100）= A股全市场 MACD 金叉占比原始值：当日 DIF>DEA（金叉状态）个股数 / A股个股数 × 100"
-    "（沪深京，不含港股；MACD 标准参数 12,26,9）。衡量短期情绪宽度：>80 亢奋区（普涨金叉、风险积累），"
+    "（沪深 A 股，不含北交所、港股；MACD 标准参数 12,26,9）。衡量短期情绪宽度：>80 亢奋区（普涨金叉、风险积累），"
     "<20 冰点区（集体死叉、常为底部区域）。经参考看板全曲线像素提取与 5 个 tooltip 锚点验证（corr 0.965、锚点差 ≤3.2）"
 )
 _IRC_OUT_NOTE = (
     f"跑赢市场家数占比（%）：过去{_IRC_OUT_WIN}个交易日累计收益跑赢上证指数的个股占A股全市场比例"
-    "（沪深京，不含港股；有效样本≥1000 只）。越高=普涨行情赚钱效应好；越低=只有少数权重股拉指数"
+    "（沪深 A 股，不含北交所、港股；有效样本≥1000 只）。越高=普涨行情赚钱效应好；越低=只有少数权重股拉指数"
 )
 
 
@@ -2939,11 +2950,13 @@ def get_index_risk_curve() -> IndexRiskCurveResponse:
 
     import pandas as _pd
 
+    from src.market_kdj import complete_market_kdj_dates, hs_a_share_filter
     from src.storage import DatabaseManager
 
     ts_code = "000001.SH"
     db = DatabaseManager()
     _ensure_irc_index_history(db)
+    stock_filter = hs_a_share_filter()
 
     with db.get_session() as session:
         conn = session.connection()
@@ -2962,32 +2975,34 @@ def get_index_risk_curve() -> IndexRiskCurveResponse:
     # 指数交易日历：用于剔除 stock_daily 中非交易日的回填残留（节假日仅个位数/几百只个股的假行），
     # 避免污染 MACD ewm 与 20 日收益递推；不改数据库
     cal = set(idx["date"])
-    # 缓存 key 同时含指数最新日与个股最新日：个股行情比指数晚同步时（outperform 缺最新日），
-    # 个股补上后 key 变化立即重建，避免最长 10 分钟返回缺最新跑赢占比的旧响应
+    # 缓存 key 同时含指数最新日、个股最新日及最新日已落库股票数：个股晚同步或同日分批
+    # 补齐时 key 变化立即重建，避免返回缺最新日/盘中残缺快照的旧响应
     with db.get_session() as session:
         conn = session.connection()
-        smax_key = str(conn.execute(text("SELECT MAX(date) FROM stock_daily")).scalar() or "")
+        smax_row = conn.execute(text(
+            f"SELECT date, COUNT(*) FROM stock_daily WHERE {stock_filter} "
+            f"AND date = (SELECT MAX(date) FROM stock_daily WHERE {stock_filter})"
+        )).fetchone()
         session.commit()
-    cached = _IRC_CACHE.get(f"{latest_str}:{smax_key}")
+    smax_str = str(smax_row[0]) if smax_row and smax_row[0] else ""
+    smax_key = f"{smax_str}:{int(smax_row[1] or 0) if smax_row else 0}"
+    cache_key = f"{latest_str}:{smax_key}"
+    cached = _IRC_CACHE.get(cache_key)
     if cached is not None and _time.time() - cached[0] < _IRC_CACHE_TTL:
         return cached[1]
 
     close = idx["close"].astype(float)
 
-    # ── 黄线与红线共用：个股数据中间结果（stock_daily 最新日期为缓存 key） ──
-    with db.get_session() as session:
-        conn = session.connection()
-        smax_str = str(conn.execute(text("SELECT MAX(date) FROM stock_daily")).scalar() or "")
-        session.commit()
+    # ── 黄线与红线共用：个股数据中间结果（stock_daily 最新日期 + 当日股票数为缓存 key） ──
     stock_n_latest = 0
     outperform_by_date: dict[str, float] = {}
-    m = _IRC_STOCK_M.get(smax_str)
+    m = _IRC_STOCK_M.get(smax_key)
     if m is None:
         with db.get_session() as session:
             conn = session.connection()
             sdf = _pd.read_sql(
-                text("SELECT code, date, close FROM stock_daily "
-                     "WHERE code NOT LIKE 'HK%' AND code NOT LIKE '%.HK' AND date >= :d "
+                text(f"SELECT code, date, close FROM stock_daily "
+                     f"WHERE {stock_filter} AND date >= :d "
                      "ORDER BY code, date"),
                 conn,
                 params={"d": _IRC_STOCK_START},
@@ -3012,11 +3027,14 @@ def get_index_risk_curve() -> IndexRiskCurveResponse:
                 sdf["adj_factor"] = None
             sdf["adj_factor"] = sdf["adj_factor"].fillna(1.0)
             sdf["close"] = sdf["close"].astype(float) * sdf["adj_factor"].astype(float)
+            raw_counts = sdf["date"].value_counts().to_dict()
+            complete_dates = complete_market_kdj_dates(raw_counts.keys(), raw_counts)
             g = sdf.groupby("code", sort=False)
             stock_r = g["close"].transform(lambda s: s.pct_change(_IRC_OUT_WIN)) * 100
             m = _pd.DataFrame({"date": sdf["date"], "stock_r": stock_r}).dropna(subset=["stock_r"])
+            m = m[m["date"].isin(complete_dates)]
             _IRC_STOCK_M.clear()
-            _IRC_STOCK_M[smax_str] = m
+            _IRC_STOCK_M[smax_key] = m
     if m is not None and not m.empty:
         idx_close_s = _pd.Series(close.values, index=idx["date"].values)
         idx_win = (idx_close_s / idx_close_s.shift(_IRC_OUT_WIN) - 1) * 100
@@ -3034,13 +3052,13 @@ def get_index_risk_curve() -> IndexRiskCurveResponse:
 
     # ── 红线 v6：全市场 MACD 金叉占比原始值（DIF>DEA 个股占比，标准参数 12,26,9） ──
     # 成分：全市场 MACD 金叉占比 / DIF>0 占比（后者保留供后续研究，红线不再使用）
-    mks = _IRC_MACD_KS.get(smax_str)
+    mks = _IRC_MACD_KS.get(smax_key)
     if mks is None:
         with db.get_session() as session:
             mcc = session.connection()
             mdf = _pd.read_sql(
-                text("SELECT code, date, close FROM stock_daily "
-                     "WHERE code NOT LIKE 'HK%' AND code NOT LIKE '%.HK' AND date >= :d "
+                text(f"SELECT code, date, close FROM stock_daily "
+                     f"WHERE {stock_filter} AND date >= :d "
                      "ORDER BY code, date"),
                 mcc, params={"d": _IRC_MACD_START}, parse_dates=["date"],
             )
@@ -3057,12 +3075,15 @@ def get_index_risk_curve() -> IndexRiskCurveResponse:
             mdf["dpos"] = (dif > 0).astype("int8")
             mdf["date"] = mdf["date"].dt.strftime("%Y-%m-%d")
             mdf = mdf[mdf["date"].isin(cal)]  # 剔除非交易日回填残留
+            raw_counts = mdf["date"].value_counts().to_dict()
+            complete_dates = complete_market_kdj_dates(raw_counts.keys(), raw_counts)
+            mdf = mdf[mdf["date"].isin(complete_dates)]  # 剔除盘中分批落库的残缺日
             mks = _pd.DataFrame({
                 "gold_pct": mdf.groupby("date")["gold"].mean() * 100,
                 "difpos_pct": mdf.groupby("date")["dpos"].mean() * 100,
             }).reindex(idx["date"].values).ffill().reset_index(drop=True)
         _IRC_MACD_KS.clear()
-        _IRC_MACD_KS[smax_str] = mks
+        _IRC_MACD_KS[smax_key] = mks
 
     # 红线 = 金叉占比原始值（0-100）：情绪宽度温度计，不做百分位/分段变换（变换会抹平极值）
     if len(mks):
@@ -3091,13 +3112,10 @@ def get_index_risk_curve() -> IndexRiskCurveResponse:
         out_note=_IRC_OUT_NOTE,
         points=points,
     )
-    # 清理过期日期缓存（保留最新交易日条目）
-    for k in [k for k in _IRC_CACHE if k != latest_str]:
-        _IRC_CACHE.pop(k, None)
-    _IRC_CACHE[f"{latest_str}:{smax_key}"] = (_time.time(), resp)
     # 清理旧 key，避免长期运行后字典膨胀
-    for k in [k for k in _IRC_CACHE if k != f"{latest_str}:{smax_key}"]:
+    for k in [k for k in _IRC_CACHE if k != cache_key]:
         _IRC_CACHE.pop(k, None)
+    _IRC_CACHE[cache_key] = (_time.time(), resp)
     return resp
 
 
@@ -4876,6 +4894,7 @@ def get_top_movers(
     import bisect as _bisect
 
     # 分段用 KDJ 曲线：all 读落库表；cyb/star 复用板块 breadth（30 分钟缓存）
+    from src.market_kdj import hs_a_share_filter
     from src.storage import DatabaseManager
     db = DatabaseManager()
     if board != "all":
@@ -4956,7 +4975,7 @@ def get_top_movers(
             " FROM stock_daily s"
             " LEFT JOIN stock_adj_factor a ON a.code = s.code AND a.trade_date = s.date"
             " WHERE s.date >= :a AND s.date <= :b AND s.close IS NOT NULL"
-            " AND s.code GLOB '[0-9][0-9][0-9][0-9][0-9][0-9]'"),
+            f" AND {hs_a_share_filter('s')}"),
             {"a": start, "b": end}).fetchall()
 
         # 港股通：最新快照成份集 + 港股日线窗口数据（trade_date 为 YYYYMMDD，无复权因子）

@@ -631,7 +631,7 @@ export type KdjBreadthResponse = {
   points: KdjBreadthPoint[];
 };
 
-/** 机会与风险分析（KDJ 超买/超卖占比；board=all 全市场 / cyb 创业板 / star 科创板） */
+/** 机会与风险分析（KDJ 超买/超卖占比；board=all 沪深 A 股（不含北交所）/ cyb 创业板 / star 科创板） */
 export type KdjBoard = 'all' | 'cyb' | 'star';
 
 export async function fetchKdjBreadth(board: KdjBoard = 'all'): Promise<KdjBreadthResponse> {

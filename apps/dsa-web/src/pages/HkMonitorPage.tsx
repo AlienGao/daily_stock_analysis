@@ -4,7 +4,7 @@ import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } fr
 import { Table, Tabs } from 'antd';
 import type { ColumnsType, SorterResult, SortOrder } from 'antd/es/table/interface';
 import { Loader2, RefreshCw, Search } from 'lucide-react';
-import { AppPage, Button, EmptyState } from '../components/common';
+import { AppPage, Button, EmptyState, IndicatorSignalIcons, INDICATOR_COLUMN_TITLE } from '../components/common';
 import { CandlestickMiniChart } from '../components/charts/CandlestickMiniChart';
 import {
   hkStockApi,
@@ -785,7 +785,7 @@ const HkMonitorPage: React.FC = () => {
       ),
       key: 'top_a_index',
       align: 'center',
-      width: 80,
+      width: 75,
       render: (_v, record) => {
         if (!record.top_a_index) return <span className="text-xs text-tertiary-text">--</span>;
         return (
@@ -813,35 +813,42 @@ const HkMonitorPage: React.FC = () => {
       ),
     },
     {
+      title: INDICATOR_COLUMN_TITLE,
+      key: 'indicator_signals',
+      align: 'center',
+      width: 98,
+      render: (_v, record) => <IndicatorSignalIcons signals={record.indicator_signals} />,
+    },
+    {
       title: <span className="whitespace-nowrap">距上轨</span>,
       dataIndex: 'boll_upper_dist_pct',
       key: 'boll_upper_dist_pct',
       align: 'right',
-      width: 80,
+      width: 70,
       sorter: (a, b) => (a.boll_upper_dist_pct ?? Number.POSITIVE_INFINITY) - (b.boll_upper_dist_pct ?? Number.POSITIVE_INFINITY),
       sortOrder: tableSort.columnKey === 'boll_upper_dist_pct' ? tableSort.order : null,
       render: (_v: number | null, record) => (
         <BollDistanceCell distance={record.boll_upper_dist_pct} bandPrice={record.boll_upper} />
       ),
     },
-    {
-      title: <span className="whitespace-nowrap">距中轨</span>,
-      dataIndex: 'boll_mid_dist_pct',
-      key: 'boll_mid_dist_pct',
-      align: 'right',
-      width: 80,
-      sorter: (a, b) => (a.boll_mid_dist_pct ?? Number.POSITIVE_INFINITY) - (b.boll_mid_dist_pct ?? Number.POSITIVE_INFINITY),
-      sortOrder: tableSort.columnKey === 'boll_mid_dist_pct' ? tableSort.order : null,
-      render: (_v: number | null, record) => (
-        <BollDistanceCell distance={record.boll_mid_dist_pct} bandPrice={record.boll_mid} />
-      ),
-    },
+    // {
+    //   title: <span className="whitespace-nowrap">距中轨</span>,
+    //   dataIndex: 'boll_mid_dist_pct',
+    //   key: 'boll_mid_dist_pct',
+    //   align: 'right',
+    //   width: 70,
+    //   sorter: (a, b) => (a.boll_mid_dist_pct ?? Number.POSITIVE_INFINITY) - (b.boll_mid_dist_pct ?? Number.POSITIVE_INFINITY),
+    //   sortOrder: tableSort.columnKey === 'boll_mid_dist_pct' ? tableSort.order : null,
+    //   render: (_v: number | null, record) => (
+    //     <BollDistanceCell distance={record.boll_mid_dist_pct} bandPrice={record.boll_mid} />
+    //   ),
+    // },
     {
       title: <span className="whitespace-nowrap">距下轨</span>,
       dataIndex: 'boll_lower_dist_pct',
       key: 'boll_lower_dist_pct',
       align: 'right',
-      width: 80,
+      width: 70,
       sorter: (a, b) => (a.boll_lower_dist_pct ?? Number.POSITIVE_INFINITY) - (b.boll_lower_dist_pct ?? Number.POSITIVE_INFINITY),
       sortOrder: tableSort.columnKey === 'boll_lower_dist_pct' ? tableSort.order : null,
       render: (_v: number | null, record) => (
@@ -852,7 +859,7 @@ const HkMonitorPage: React.FC = () => {
       title: <span className="whitespace-nowrap">轨道宽度</span>,
       key: 'boll_band_width_pct',
       align: 'right',
-      width: 85,
+      width: 75,
       sorter: compareBollBandWidth,
       sortOrder: tableSort.columnKey === 'boll_band_width_pct' ? tableSort.order : null,
       render: (_v, record) => {
@@ -923,7 +930,7 @@ const HkMonitorPage: React.FC = () => {
       dataIndex: 'pct_change',
       key: 'pct_change',
       align: 'right',
-      width: 80,
+      width: 70,
       sorter: (a, b) => (a.pct_change ?? Number.NEGATIVE_INFINITY) - (b.pct_change ?? Number.NEGATIVE_INFINITY),
       sortOrder: tableSort.columnKey === 'pct_change' ? tableSort.order : null,
       render: (v: number | null) => (
@@ -970,7 +977,7 @@ const HkMonitorPage: React.FC = () => {
             <div className="flex items-center gap-2">
               <h1 className="text-lg font-semibold">港股通监控</h1>
             </div>
-            <p className="mt-1 text-xs text-tertiary-text">成份快照 + 展开日 K 线（BOLL 叠加）· BOLL 推荐三列</p>
+            <p className="mt-1 text-xs text-tertiary-text">成份快照 + 技术指标信号 + 展开日 K 线（BOLL 叠加）· BOLL 推荐三列</p>
           </div>
           <div className="flex items-center gap-2">
             <div className="relative">

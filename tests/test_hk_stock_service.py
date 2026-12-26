@@ -25,13 +25,16 @@ def _bar(
     pct_chg: float | None = None,
     high: float | None = None,
     open_: float | None = None,
+    volume: float | None = None,
 ):
     return SimpleNamespace(
         hk_code="",
         trade_date=trade_date,
         open=open_,
         high=close if high is None else high,
+        low=close,
         close=close,
+        volume=volume,
         pct_chg=pct_chg,
     )
 
@@ -125,6 +128,36 @@ def test_list_components_includes_latest_boll_distances():
     assert item["boll_mid_dist_pct"] == 8.6
     assert item["boll_upper_dist_pct"] == -1.67
     assert item["boll_lower_dist_pct"] == 21.25
+
+
+def test_list_components_includes_latest_indicator_signals():
+    db = MagicMock()
+    db.get_latest_hk_ggt_trade_date.return_value = "20260630"
+    db.list_hk_ggt_components.return_value = [
+        _component("00700", "腾讯控股"),
+        _component("09988", "阿里巴巴"),
+    ]
+    db.batch_get_latest_hk_stock_daily_trade_date.return_value = {
+        "00700": "20260630",
+        "09988": "20260629",
+    }
+    rising_bars = [
+        _bar(f"202606{day:02d}", 100.0 + day, volume=1000.0 + day * 10)
+        for day in range(1, 31)
+    ]
+    db.list_hk_stock_daily_bars_batch.return_value = {
+        "00700": rising_bars,
+        "09988": rising_bars[:-1],
+    }
+
+    result = HkStockService(db=db).list_components()
+
+    by_code = {item["hk_code"]: item for item in result["items"]}
+    signals = by_code["00700"]["indicator_signals"]
+    assert signals["date"] == "2026-06-30"
+    assert [s["key"] for s in signals["items"]] == ["macd", "obv", "kdj", "rsi", "ma"]
+    assert all(s["passed"] is True for s in signals["items"])
+    assert by_code["09988"]["indicator_signals"] is None
 
 
 def test_list_components_includes_latest_drawdown_from_database_all_time_high():

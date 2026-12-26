@@ -1,8 +1,12 @@
-"""一次性回填 market_kdj_daily：KDJ 全市场超买/超卖占比（复刻参考工具口径）。
+"""一次性回填 market_kdj_daily：KDJ 沪深 A 股超买/超卖占比（复刻参考工具口径）。
 
-用法：.venv/bin/python scripts/backfill_kdj_breadth.py [--years 7]
+用法：.venv/bin/python scripts/backfill_kdj_breadth.py [--years 7] [--recompute] [--min-stocks 1000]
 - KDJ(9,3,3)；超买=K>75且D>75，超卖=K<15且D<15；占比=满足条件个股数/有效样本
+- 全市场口径仅沪深 A 股（6 位裸代码，不含北交所/港股/后缀重复行）
 - 每年一个分块窗口（起点前推130自然日做 ewm 收敛预热），写目标年日期
+- --recompute：按当前口径重算已有日期（用于口径变更或修复历史残缺行）
+- --min-stocks：单日最少股票数（默认 1000），原始行情或有效 KDJ 样本低于该值的日期跳过
+  （如 2019-2022 年仅有数百只股票的不完整覆盖，避免写入失真的 KDJ 行）
 """
 import argparse
 import os
@@ -14,13 +18,16 @@ from datetime import date, timedelta
 
 from sqlalchemy import text
 
-from src.market_kdj import compute_kdj_breadth, write_kdj_rows
+from src.market_kdj import compute_kdj_breadth, load_market_stock_counts, write_kdj_rows
 from src.storage import DatabaseManager
 
 
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument('--years', type=int, default=7)
+    ap.add_argument('--recompute', action='store_true', help='重算已有日期（按当前口径覆盖）')
+    ap.add_argument('--min-stocks', type=int, default=1000,
+                    help='单日原始行情最少股票数，低于该值跳过（默认 1000）')
     args = ap.parse_args()
 
     # 以指数交易日历为准（排除假日脏数据日：孤立A股/纯港股记录）
@@ -47,20 +54,19 @@ def main():
             have = {r.date for r in conn.execute(text(
                 "SELECT date FROM market_kdj_daily WHERE date >= :a AND date <= :b"),
                 {"a": f"{y}-01-01", "b": f"{y}-12-31"}).fetchall()}
-            all_dates = {str(r.date) for r in conn.execute(text(
-                "SELECT DISTINCT date FROM stock_daily WHERE code NOT LIKE 'HK%' AND code NOT LIKE '%.HK' "
-                "AND date >= :a AND date <= :b"),
-                {"a": f"{y}-01-01", "b": f"{y}-12-31"}).fetchall()}
-            all_dates = {d for d in all_dates if d in sh_days}
-            missing = all_dates - have
-            if not missing:
+            counts = load_market_stock_counts(conn, f"{y}-01-01", f"{y}-12-31")
+            all_dates = {d for d, n in counts.items() if d in sh_days and n >= args.min_stocks}
+            target_dates = all_dates if args.recompute else (all_dates - have)
+            if not target_dates:
                 print(f'{y}: 已有 {len(have)} 天，跳过')
                 continue
             agg = compute_kdj_breadth(conn, win_start, f"{y}-12-31")
-            ins = write_kdj_rows(conn, agg, only_dates=missing)
+            if not agg.empty:
+                agg = agg[agg["stock_n"] >= args.min_stocks]
+            ins = write_kdj_rows(conn, agg, only_dates=target_dates)
             s.commit()
             total += ins
-            print(f'{y}: 新增 {ins} 天')
+            print(f'{y}: {"重算" if args.recompute else "新增"} {ins} 天')
     print(f'回填完成，共 {total} 天')
 
 

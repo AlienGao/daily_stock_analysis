@@ -361,8 +361,8 @@ const OpportunityRiskPanel: React.FC = () => {
   const [legendSelected, setLegendSelected] = useState<Record<string, boolean>>({});
   // 段统计/背景展示模式：上升 / 下降（控制统计卡口径与背景框）
   const [segMode, setSegMode] = useState<'rise' | 'fall'>('rise');
-  // 手动拖动 dataZoom 后的实际显示窗口（null=跟随预设 range）；统计卡同步该窗口
-  const [zoomIdx, setZoomIdx] = useState<{ a: number; b: number } | null>(null);
+  // 手动拖动 dataZoom 后的实际显示窗口（按日期保存，切换板块时保持同一时间范围；null=跟随预设 range）
+  const [zoomRange, setZoomRange] = useState<{ start: string; end: string } | null>(null);
   // 各板块数据缓存（后端另有 30 分钟缓存，切换秒回）
   const boardCacheRef = useRef(new Map<KdjBoard, KdjBreadthResponse>());
   // 叠加标的：支持 A 股 / 港股代码或名称，按当前展示窗口起点归一化显示期间涨跌幅
@@ -411,7 +411,7 @@ const OpportunityRiskPanel: React.FC = () => {
     if (b === board) return;
     setBoard(b);
     setLegendSelected({}); // 板块切换重置图例（指数系列名不同）
-    setZoomIdx(null); // 板块切换重置显示窗口（统计卡回预设区间）
+    // 保留手动选定的时间范围（按日期映射到新板块），不随板块切换重置
     void load(b);
   };
 
@@ -440,9 +440,19 @@ const OpportunityRiskPanel: React.FC = () => {
     return si < 0 ? 0 : si;
   }, [pts, range]);
 
-  // 统计看板实际窗口：手动拖动 dataZoom 后跟随显示窗口，否则跟随预设 range
-  const effStart = zoomIdx ? Math.max(0, Math.min(zoomIdx.a, pts.length - 1)) : rangeStartIdx;
-  const effEnd = zoomIdx ? Math.min(zoomIdx.b, pts.length - 1) : pts.length - 1;
+  // 统计看板实际窗口：手动拖动 dataZoom 后按日期映射到当前板块序列，否则跟随预设 range
+  let effStart = rangeStartIdx;
+  let effEnd = pts.length - 1;
+  if (zoomRange && pts.length) {
+    const si = pts.findIndex((p) => p.date >= zoomRange.start);
+    effStart = si < 0 ? pts.length - 1 : si;
+    let ei = -1;
+    for (let i = 0; i < pts.length; i += 1) {
+      if (pts[i].date <= zoomRange.end) ei = i;
+      else break;
+    }
+    effEnd = Math.max(effStart, ei < 0 ? 0 : ei);
+  }
 
   const searchSymbols = async (q: string) => {
     const seq = ++symbolSearchSeq.current;
@@ -969,7 +979,7 @@ const OpportunityRiskPanel: React.FC = () => {
           nameTextStyle: { color: STOCK_COLOR },
         },
       ],
-      // dataZoom 用当前生效窗口（手动拖动后 = zoomIdx，否则 = 预设 range）。
+      // dataZoom 用当前生效窗口（手动拖动后按日期映射，否则 = 预设 range）。
       // 不能写死 rangeStartIdx：setOption notMerge 重建会把用户刚拖动的滚动条弹回原位
       dataZoom: [
         { type: 'inside', startValue: effStart, endValue: effEnd },
@@ -1033,11 +1043,16 @@ const OpportunityRiskPanel: React.FC = () => {
     }
     // 跟踪图例开关状态（tooltip 跟随图例显隐）
     chart.on('legendselectchanged', (p) => setLegendSelected(p.selected as Record<string, boolean>));
-    // 跟踪手动拖动 dataZoom 后的显示窗口（统计卡同步）
+    // 跟踪手动拖动 dataZoom 后的显示窗口（统计卡同步）；存起止日期，切板块后仍能对齐同一时间范围
     chart.on('datazoom', () => {
-      const dz = (chart.getOption().dataZoom?.[0] ?? {}) as { startValue?: number; endValue?: number };
-      if (typeof dz.startValue === 'number' && typeof dz.endValue === 'number') {
-        setZoomIdx({ a: Math.max(0, Math.round(dz.startValue)), b: Math.round(dz.endValue) });
+      const opt = chart.getOption();
+      const dz = (opt.dataZoom?.[0] ?? {}) as { startValue?: number; endValue?: number };
+      const xAxis = opt.xAxis as unknown as Array<{ data?: string[] }> | undefined;
+      const dates = xAxis?.[0]?.data ?? [];
+      if (typeof dz.startValue === 'number' && typeof dz.endValue === 'number' && dates.length) {
+        const a = Math.max(0, Math.min(dates.length - 1, Math.round(dz.startValue)));
+        const b = Math.max(a, Math.min(dates.length - 1, Math.round(dz.endValue)));
+        setZoomRange({ start: dates[a], end: dates[b] });
       }
     });
     const observer = new ResizeObserver(() => chart.resize());
@@ -1192,7 +1207,7 @@ const OpportunityRiskPanel: React.FC = () => {
                     type="button"
                     onClick={() => switchBoard(k)}
                     className={`rounded px-2 py-0.5 ${board === k ? 'bg-white/15 font-medium text-foreground' : 'text-secondary-text hover:text-foreground'}`}
-                    title={k === 'all' ? '全部 A 股' : k === 'cyb' ? '创业板成分股（300/301/302 开头）' : '科创板成分股（688/689 开头）'}
+                    title={k === 'all' ? '沪深 A 股（不含北交所）' : k === 'cyb' ? '创业板成分股（300/301/302 开头）' : '科创板成分股（688/689 开头）'}
                   >
                     {BOARD_META[k].label}
                   </button>
@@ -1311,7 +1326,7 @@ const OpportunityRiskPanel: React.FC = () => {
                   <button
                     key={k}
                     type="button"
-                    onClick={() => { setRange(k); setZoomIdx(null); }}
+                    onClick={() => { setRange(k); setZoomRange(null); }}
                     className={`rounded px-2 py-0.5 ${range === k ? 'bg-white/15 font-medium text-foreground' : 'text-secondary-text hover:text-foreground'}`}
                   >
                     {k === '1m' ? '1月' : k === '3m' ? '3月' : k === '1y' ? '1年' : '3年'}
@@ -1392,7 +1407,7 @@ const OpportunityRiskPanel: React.FC = () => {
             期间范围与主图展示区间同步：{pts[effStart]?.date ?? '--'} ~ {pts[effEnd]?.date ?? '--'}，拖动底部滚动条或切换时间范围自动重算。
             <span style={{ color: GOLD }}>★</span> 标记该个股{segMode === 'fall' ? '下降' : '上升'}段收益最高的板块模式。
             亏损时段 = 各板块当前分段模式（{segMode === 'fall' ? '下降' : '上升'}段）中个股段收益为负的时段数，与主图卡片口径一致；默认亏损时段少者优先，同数按三板块{segMode === 'fall' ? '下降' : '上升'}段收益均值降序。
-            下方榜单 = A 股前 7 名 + 港股通前 3 名（已收藏的剔除，剩几只展示几只），入选按{BOARD_META[board].label}风险曲线上升段累计涨幅（段内首末收盘复利，段覆盖 ≥80%），默认排序与收藏列表一致（亏损时段少者优先）；港股用原始收盘价（无复权）。
+            下方榜单 = 沪深 A 股（不含北交所）前 7 名 + 港股通前 3 名（已收藏的剔除，剩几只展示几只），入选按{BOARD_META[board].label}风险曲线上升段累计涨幅（段内首末收盘复利，段覆盖 ≥80%），默认排序与收藏列表一致（亏损时段少者优先）；港股用原始收盘价（无复权）。
           </div>
           <Table<FavRow>
             size="small"
@@ -1428,7 +1443,7 @@ const OpportunityRiskPanel: React.FC = () => {
           />
           {/* 区间涨幅 Top 榜（A 股 · 排除已收藏），列结构与收藏列表一致 */}
           <div className="mt-3 flex items-center gap-2 text-[11px] font-medium text-secondary-text">
-            上升段累计涨幅榜（{BOARD_META[board].label}口径 · A 股前 7 + 港股通前 3 · 已收藏剔除，剩几只展示几只）
+            上升段累计涨幅榜（{BOARD_META[board].label}口径 · 沪深 A 股前 7 + 港股通前 3 · 已收藏剔除，剩几只展示几只）
             {topLoading && <Loader2 className="h-3 w-3 animate-spin text-tertiary-text" />}
           </div>
           <Table<FavRow>

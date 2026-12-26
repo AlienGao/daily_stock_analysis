@@ -48,6 +48,16 @@ def test_list_hk_stocks_passes_refresh_flag():
             "latest_consecutive_drawdown_days": 3,
             "latest_consecutive_drawdown_start_date": "20260701",
             "latest_consecutive_drawdown_end_date": "20260706",
+            "indicator_signals": {
+                "date": "2026-07-09",
+                "items": [{
+                    "key": "macd",
+                    "label": "MACD",
+                    "condition": "DIF、DEA > 0",
+                    "passed": True,
+                    "detail": "DIF 1.20 · DEA 0.80",
+                }],
+            },
         }],
     }
     with patch("api.v1.endpoints.market.HkStockService") as mock_cls:
@@ -64,6 +74,8 @@ def test_list_hk_stocks_passes_refresh_flag():
     assert resp.json()["items"][0]["latest_consecutive_drawdown_days"] == 3
     assert resp.json()["items"][0]["latest_consecutive_drawdown_start_date"] == "20260701"
     assert resp.json()["items"][0]["latest_consecutive_drawdown_end_date"] == "20260706"
+    assert resp.json()["items"][0]["indicator_signals"]["date"] == "2026-07-09"
+    assert resp.json()["items"][0]["indicator_signals"]["items"][0]["key"] == "macd"
 
 
 def test_get_hk_ggt_minutes():

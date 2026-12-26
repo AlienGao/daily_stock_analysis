@@ -1,4 +1,5 @@
 import apiClient from './index';
+import type { StockIndicatorSignals } from './publicFund';
 
 export type HkGgtComponentItem = {
   trade_date: string;
@@ -55,6 +56,7 @@ export type HkStockListItem = {
   pinyin_abbr?: string | null;
   latest_price?: number | null;
   pct_change?: number | null;
+  indicator_signals?: StockIndicatorSignals | null;
   top_a_index?: string | null;
   top_a_index_code?: string | null;
   top_a_index_corr?: number | null;

@@ -274,30 +274,34 @@ class HkStockService:
         import pandas as pd
         from sqlalchemy import text as sa_text
 
-        with self._db.get_session() as s:
-            c = s.connection()
-            latest_idx = c.execute(sa_text("SELECT MAX(trade_date) FROM index_daily")).scalar()
-            if not latest_idx:
-                return {}
-            cache_key = f"{latest_hk_date}:{latest_idx}"
-            now = _time.time()
-            if cache_key == self._a_corr_cache_key and now - self._a_corr_cache_ts < A_CORR_CACHE_TTL_SEC:
-                return self._a_corr_cache
+        try:
+            with self._db.get_session() as s:
+                c = s.connection()
+                latest_idx = c.execute(sa_text("SELECT MAX(trade_date) FROM index_daily")).scalar()
+                if not latest_idx:
+                    return {}
+                cache_key = f"{latest_hk_date}:{latest_idx}"
+                now = _time.time()
+                if cache_key == self._a_corr_cache_key and now - self._a_corr_cache_ts < A_CORR_CACHE_TTL_SEC:
+                    return self._a_corr_cache
 
-            d1 = str(latest_hk_date).replace("-", "")[:8]
-            d0 = (_parse_yyyymmdd(d1) - timedelta(days=DEFAULT_LOOKBACK_DAYS)).strftime("%Y%m%d")
-            hk_df = pd.read_sql(
-                sa_text("SELECT hk_code, trade_date, close FROM hk_stock_daily "
-                        "WHERE trade_date >= :d0 AND trade_date <= :d1 AND close > 0"),
-                c, params={"d0": d0, "d1": d1},
-            )
-            in_list = ",".join(f"'{ts}'" for ts, _ in A_INDEX_POOL)
-            idx_df = pd.read_sql(
-                sa_text(f"SELECT ts_code, trade_date, close FROM index_daily "
-                        f"WHERE ts_code IN ({in_list}) AND trade_date >= :d0 AND trade_date <= :d1 AND close > 0"),
-                c, params={"d0": d0, "d1": d1},
-            )
-            s.commit()
+                d1 = str(latest_hk_date).replace("-", "")[:8]
+                d0 = (_parse_yyyymmdd(d1) - timedelta(days=DEFAULT_LOOKBACK_DAYS)).strftime("%Y%m%d")
+                hk_df = pd.read_sql(
+                    sa_text("SELECT hk_code, trade_date, close FROM hk_stock_daily "
+                            "WHERE trade_date >= :d0 AND trade_date <= :d1 AND close > 0"),
+                    c, params={"d0": d0, "d1": d1},
+                )
+                in_list = ",".join(f"'{ts}'" for ts, _ in A_INDEX_POOL)
+                idx_df = pd.read_sql(
+                    sa_text(f"SELECT ts_code, trade_date, close FROM index_daily "
+                            f"WHERE ts_code IN ({in_list}) AND trade_date >= :d0 AND trade_date <= :d1 AND close > 0"),
+                    c, params={"d0": d0, "d1": d1},
+                )
+                s.commit()
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("[HkStock] A-share index correlation query failed: %s", exc)
+            return {}
 
         try:
             hk_df["date"] = pd.to_datetime(hk_df["trade_date"].astype(str), format="%Y%m%d").dt.strftime("%Y-%m-%d")
@@ -473,6 +477,33 @@ class HkStockService:
                             "boll_upper_dist_pct": _band_distance_pct(close, upper),
                             "boll_lower_dist_pct": _band_distance_pct(close, lower),
                         })
+                    try:
+                        import pandas as _pd
+                        from src.etf_flow_indicators import (
+                            build_indicator_signal_items,
+                            compute_etf_flow_indicator_signals,
+                        )
+
+                        signal_rows = [
+                            {
+                                "date": str(getattr(bar, "trade_date", "")),
+                                "open": _safe_float(getattr(bar, "open", None)),
+                                "high": _safe_float(getattr(bar, "high", None)),
+                                "low": _safe_float(getattr(bar, "low", None)),
+                                "close": _safe_float(getattr(bar, "close", None)),
+                                "volume": _safe_float(getattr(bar, "volume", None)),
+                            }
+                            for bar in bar_list
+                            if _safe_float(getattr(bar, "close", None)) is not None
+                        ]
+                        if signal_rows:
+                            signals = compute_etf_flow_indicator_signals(_pd.DataFrame(signal_rows))
+                            entry["indicator_signals"] = {
+                                "date": _parse_yyyymmdd(latest_bar.trade_date).isoformat(),
+                                "items": build_indicator_signal_items(signals),
+                            }
+                    except Exception as exc:  # noqa: BLE001
+                        logger.debug("[HkStock] indicator signals %s failed: %s", code, exc)
                     latest_bars_by_code[code] = entry
 
         corr_map = self._a_index_correlation_map(latest_trade_date or trade_date)
@@ -509,6 +540,7 @@ class HkStockService:
                         "latest_consecutive_gain_days",
                         "latest_consecutive_gain_start_date",
                         "latest_consecutive_gain_end_date",
+                        "indicator_signals",
                     ):
                         d[key] = bar_entry.get(key)
             elif latest_trade_date:
@@ -532,6 +564,7 @@ class HkStockService:
             d.setdefault("latest_consecutive_gain_days", None)
             d.setdefault("latest_consecutive_gain_start_date", None)
             d.setdefault("latest_consecutive_gain_end_date", None)
+            d.setdefault("indicator_signals", None)
             items.append(d)
 
         self._list_cache = {
