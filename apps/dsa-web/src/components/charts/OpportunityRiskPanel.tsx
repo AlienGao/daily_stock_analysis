@@ -29,7 +29,10 @@ import {
   type StockPeriodSeriesResponse,
 } from '../../api/publicFund';
 import { compareLossRatio, favRowDefaultCmp } from '../../utils/opportunityRiskSort';
-import { collectOpriskTopAppearances } from '../../utils/opportunityRiskAppearances';
+import {
+  collectOpriskTopAppearances,
+  collectOpriskTopProfitRatios,
+} from '../../utils/opportunityRiskAppearances';
 
 echarts.use([CanvasRenderer, LineChart, GridComponent, DataZoomComponent, TooltipComponent, LegendComponent, MarkAreaComponent, MarkPointComponent]);
 
@@ -361,7 +364,8 @@ const OpriskRankTooltip: React.FC<{
   item: OpriskRankItem;
   windowLabel: string;
   appearance?: { rank: number; count: number };
-}> = ({ item, windowLabel, appearance }) => {
+  profitTop?: { rank: number; count: number; avgProfitPct: number };
+}> = ({ item, windowLabel, appearance, profitTop }) => {
   const segTotal = item.segments.length;
   const profitSegs = item.segments.filter((s) => s.pct >= 0).length;
   const profitPct = segTotal ? (profitSegs / segTotal) * 100 : null;
@@ -390,6 +394,13 @@ const OpriskRankTooltip: React.FC<{
           时段内盈利时段占比{' '}
           <span className="font-mono" style={{ color: UP }}>{profitPct.toFixed(1)}%</span>
           <span className="ml-1">（盈利 {profitSegs}/{segTotal} 段）</span>
+        </div>
+      )}
+      {profitTop && (
+        <div className="mb-1 text-white/65">
+          全榜平均盈利时段占比{' '}
+          <span className="font-mono" style={{ color: UP }}>{profitTop.avgProfitPct.toFixed(1)}%</span>
+          <span className="ml-1 text-white/45">· 第 {profitTop.rank} 名（{profitTop.count} 次上榜）</span>
         </div>
       )}
       {item.segments.length ? (
@@ -433,6 +444,11 @@ const OpriskRiseRankingsSection: React.FC<{
     () => new Map(topAppearances.map((a) => [a.key, a])),
     [topAppearances],
   );
+  const topProfitRatios = useMemo(() => collectOpriskTopProfitRatios(data), [data]);
+  const topProfitByKey = useMemo(
+    () => new Map(topProfitRatios.map((a) => [a.key, a])),
+    [topProfitRatios],
+  );
   return (
     <div className="mt-3 rounded-lg border border-white/10 bg-black/20 p-3">
     <div className="mb-2 flex flex-wrap items-baseline justify-between gap-2">
@@ -450,17 +466,42 @@ const OpriskRiseRankingsSection: React.FC<{
       <div className="mb-2 flex flex-wrap items-center gap-1.5 text-[10px] text-tertiary-text">
         <span>全榜出现次数 TOP5：</span>
         {topAppearances.map((a) => (
-          <span
+          <Tooltip
             key={a.key}
-            className="inline-flex items-center gap-1 rounded border px-1.5 py-0.5 text-foreground"
-            style={OPRISK_TOP_APPEARANCE_STYLES[a.rank - 1]}
+            title={`${a.name ?? a.code} · 全榜出现 ${a.count} 次 · 出现次数第 ${a.rank} 名`}
           >
-            <span className="font-mono">{a.rank}</span>
-            <span>{a.name ?? a.code}</span>
-            <span className="font-mono">×{a.count}</span>
-          </span>
+            <span
+              className="inline-flex items-center gap-1 rounded border px-1.5 py-0.5 text-foreground"
+              style={OPRISK_TOP_APPEARANCE_STYLES[a.rank - 1]}
+            >
+              <span className="font-mono">{a.rank}</span>
+              <span>{a.name ?? a.code}</span>
+              <span className="font-mono">×{a.count}</span>
+            </span>
+          </Tooltip>
         ))}
         <span>（3 板块 × 6 时段全榜统计 · 同次数按最高单窗收益排序）</span>
+      </div>
+    )}
+    {data && topProfitRatios.length > 0 && (
+      <div className="mb-2 flex flex-wrap items-center gap-1.5 text-[10px] text-tertiary-text">
+        <span>全榜平均盈利时段占比 TOP5：</span>
+        {topProfitRatios.map((a) => (
+          <Tooltip
+            key={a.key}
+            title={`${a.name ?? a.code} · 全榜平均盈利时段占比 ${a.avgProfitPct.toFixed(1)}% · 第 ${a.rank} 名（${a.count} 次上榜）`}
+          >
+            <span
+              className="inline-flex items-center gap-1 rounded border border-red-400/40 bg-red-500/10 px-1.5 py-0.5 text-foreground"
+            >
+              <span className="font-mono">{a.rank}</span>
+              <span>{a.name ?? a.code}</span>
+              <span className="font-mono" style={{ color: UP }}>{a.avgProfitPct.toFixed(1)}%</span>
+              <span className="font-mono text-white/45">×{a.count}</span>
+            </span>
+          </Tooltip>
+        ))}
+        <span>（3 板块 × 6 时段全榜统计 · 已剔除 1月/3月 维度 · 平均盈利时段占比，同均值按上榜次数排序）</span>
       </div>
     )}
     {loading ? (
@@ -493,19 +534,24 @@ const OpriskRiseRankingsSection: React.FC<{
                         {w.items.length ? (
                           <div className="flex w-max items-center gap-1">
                             {w.items.map((it, i) => {
-                              const appearance = topAppearanceByKey.get(`${it.market}:${it.code}`);
+                              const itemKey = `${it.market}:${it.code}`;
+                              const appearance = topAppearanceByKey.get(itemKey);
+                              const profitTop = topProfitByKey.get(itemKey);
                               return (
                               <Tooltip
                                 key={`${w.key}-${it.market}-${it.code}`}
                                 placement="top"
-                                title={<OpriskRankTooltip item={it} windowLabel={w.label} appearance={appearance} />}
+                                title={<OpriskRankTooltip item={it} windowLabel={w.label} appearance={appearance} profitTop={profitTop} />}
                                 overlayInnerStyle={{ maxHeight: 360, overflowY: 'auto' }}
                               >
                                 <button
                                   type="button"
                                   onClick={() => onPick(it)}
                                   className="flex shrink-0 cursor-pointer items-center gap-1 rounded border border-white/10 bg-black/30 px-1.5 py-0.5 text-left"
-                                  style={appearance ? OPRISK_TOP_APPEARANCE_STYLES[appearance.rank - 1] : undefined}
+                                  style={{
+                                    ...(appearance ? OPRISK_TOP_APPEARANCE_STYLES[appearance.rank - 1] : {}),
+                                    ...(profitTop ? { boxShadow: 'inset 0 0 0 1px rgba(248, 113, 113, 0.8)' } : {}),
+                                  }}
                                 >
                                   <span className="font-mono text-[9px] text-tertiary-text">{i + 1}</span>
                                   <span className="max-w-[104px] truncate text-foreground">{it.name ?? it.code}</span>
@@ -1633,7 +1679,10 @@ const OpportunityRiskPanel: React.FC = () => {
         data={opriskRankings}
         loading={opriskRankingsLoading}
         error={opriskRankingsError}
-        onPick={(item) => void loadStock(item.code, item.market)}
+        onPick={(item) => {
+          void loadStock(item.code, item.market);
+          containerRef.current?.scrollIntoView?.({ behavior: 'smooth', block: 'center' });
+        }}
       />
       {/* 收藏抽屉：由右侧固定悬浮图标打开 */}
       <Drawer

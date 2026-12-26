@@ -40,7 +40,10 @@ vi.mock('echarts/components', () => ({
 vi.mock('echarts/renderers', () => ({ CanvasRenderer: {} }));
 
 import OpportunityRiskPanel from '../OpportunityRiskPanel';
-import { collectOpriskTopAppearances } from '../../../utils/opportunityRiskAppearances';
+import {
+  collectOpriskTopAppearances,
+  collectOpriskTopProfitRatios,
+} from '../../../utils/opportunityRiskAppearances';
 
 const DATES = ['2026-12-20', '2026-12-21', '2026-12-22', '2026-12-23', '2026-12-24', '2026-12-25'];
 const OVER_PCT = [1, 1, 1, 4, 4, 4];
@@ -96,6 +99,7 @@ beforeAll(() => {
     disconnect() {}
   }
   vi.stubGlobal('ResizeObserver', ResizeObserverMock);
+  Element.prototype.scrollIntoView = vi.fn();
 });
 
 beforeEach(() => {
@@ -209,6 +213,7 @@ describe('上升段累计收益排行点击叠加', () => {
       fireEvent.click(maotaiButton);
     });
     expect(apiMocks.fetchStockPeriodSeries).toHaveBeenLastCalledWith('600519', DATES[0], DATES[DATES.length - 1], 'A');
+    expect(Element.prototype.scrollIntoView).toHaveBeenCalledWith({ behavior: 'smooth', block: 'center' });
     expect(await screen.findByDisplayValue('贵州茅台')).toBeInTheDocument();
 
     const pinganButton = await screen.findByRole('button', { name: /平安银行/ });
@@ -217,5 +222,31 @@ describe('上升段累计收益排行点击叠加', () => {
     });
     expect(apiMocks.fetchStockPeriodSeries).toHaveBeenLastCalledWith('000001', DATES[0], DATES[DATES.length - 1], 'A');
     expect(await screen.findByDisplayValue('平安银行')).toBeInTheDocument();
+  });
+});
+
+describe('上升段累计收益排行平均盈利时段占比统计', () => {
+  it('按每次上榜的盈利时段占比取算术平均，剔除 1月/3月 维度并排除无有效上升段的记录', () => {
+    const seg = (pct: number) => ({ start: '2026-01-01', end: '2026-01-02', pct });
+    const item = (code: string, name: string, pcts: number[]) => ({
+      code, name, market: 'A', pct: 0, days: pcts.length, segs_total: pcts.length,
+      segments: pcts.map(seg),
+    });
+    const data = {
+      boards: [{
+        windows: [
+          { key: '1m', items: [item('000004', '丁', [1])] },
+          { key: '3m', items: [item('000005', '戊', [1])] },
+          { key: '1y', items: [item('000001', '甲', [1, -1]), item('000002', '乙', [1]), item('000003', '丙', [])] },
+          { key: '3y', items: [item('000001', '甲', [1, 1, 1]), item('000002', '乙', [1])] },
+        ],
+      }],
+    } as unknown as Parameters<typeof collectOpriskTopAppearances>[0];
+
+    const top = collectOpriskTopProfitRatios(data);
+    expect(top.map((x) => [x.code, x.rank, x.count, x.avgProfitPct])).toEqual([
+      ['000002', 1, 2, 100],
+      ['000001', 2, 2, 75],
+    ]);
   });
 });
