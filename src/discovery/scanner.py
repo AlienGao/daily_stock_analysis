@@ -2153,6 +2153,30 @@ def refresh_hk_ggt_components_postmarket(akshare_fetcher=None) -> int:
         logger.warning("[Scanner] 盘后 hk_ggt components 刷新失败: %s", e)
         return 0
 
+
+def cleanup_factor_score_snapshots(
+    today: Optional[str] = None, retention_years: int = 5
+) -> int:
+    """清理超过保留年限的 factor_score_snapshots 历史快照。"""
+    try:
+        from src.storage import DatabaseManager
+
+        anchor = str(today or date.today().strftime("%Y%m%d"))[:8]
+        if len(anchor) != 8 or not anchor.isdigit():
+            raise ValueError(f"invalid trade date: {anchor!r}")
+        cutoff = f"{int(anchor[:4]) - retention_years}{anchor[4:]}"
+        deleted = DatabaseManager().delete_factor_score_snapshots_before(cutoff)
+        if deleted > 0:
+            logger.info(
+                "[Scanner] factor_score_snapshots cleanup: deleted %d rows older than %s (%d-year retention)",
+                deleted, cutoff, retention_years,
+            )
+        return deleted
+    except Exception as e:
+        logger.warning("[Scanner] factor_score_snapshots cleanup failed: %s", e)
+        return 0
+
+
 def refresh_postmarket_data(
     tushare_fetcher, akshare_fetcher=None, today: Optional[str] = None
 ) -> List[str]:
@@ -2217,6 +2241,9 @@ def refresh_postmarket_data(
         except Exception:
             logger.warning("[Scanner] %s 刷新失败，继续", name, exc_info=True)
             refresher_counts[name] = -1
+
+    # 清理超过 5 年的因子得分快照
+    cleanup_factor_score_snapshots(today)
 
     # 数据入口完整性：零行检测
     for name, count in refresher_counts.items():

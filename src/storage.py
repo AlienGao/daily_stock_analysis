@@ -11174,6 +11174,34 @@ class DatabaseManager(metaclass=_DatabaseManagerMeta):
             logger.error("[ScanResultPostmarket] 保存失败: %s", e)
             raise
 
+    def delete_factor_score_snapshots_before(self, cutoff_date: str) -> int:
+        """删除指定交易日之前的因子得分快照。
+
+        Args:
+            cutoff_date: 截止交易日 (YYYYMMDD)，早于此日期的数据会被删除。
+
+        Returns:
+            删除行数
+        """
+        try:
+            with self._SessionLocal() as session:
+                result = session.execute(
+                    delete(FactorScoreSnapshot).where(
+                        FactorScoreSnapshot.trade_date < cutoff_date
+                    )
+                )
+                session.commit()
+                deleted = result.rowcount
+                if deleted > 0:
+                    logger.info(
+                        "[DB] factor_score_snapshots cleanup: deleted %d rows older than %s",
+                        deleted, cutoff_date,
+                    )
+                return deleted
+        except Exception as e:
+            logger.error("[DB] factor_score_snapshots cleanup failed: %s", e)
+            return 0
+
     def save_factor_score_snapshots(
         self, raw_scores: Dict[str, object], trade_date: str, mode: str
     ) -> int:

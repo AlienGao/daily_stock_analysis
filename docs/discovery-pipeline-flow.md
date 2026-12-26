@@ -87,7 +87,7 @@
 
 ### 时序
 
-每日盘后运行一次：先执行全量盘后数据同步，再做 `engine.discover(mode="postmarket")`，并落库 `factor_score_snapshots` 与 `scan_result_postmarket`（快测页面依赖 postmarket 因子快照）。
+每日盘后运行一次：先执行全量盘后数据同步（同步后清理超过 5 年的 `factor_score_snapshots` 历史快照），再做 `engine.discover(mode="postmarket")`，并落库 `factor_score_snapshots` 与 `scan_result_postmarket`（快测页面依赖 postmarket 因子快照）。
 
 ### 完整流程 (scanner.py)
 
