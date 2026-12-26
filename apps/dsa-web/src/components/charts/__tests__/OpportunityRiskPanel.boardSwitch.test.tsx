@@ -4,6 +4,7 @@ import type { KdjBreadthPoint, KdjBreadthResponse } from '../../../api/publicFun
 
 const apiMocks = vi.hoisted(() => ({
   fetchKdjBreadth: vi.fn(),
+  fetchOpriskRiseRankings: vi.fn(),
   fetchStockPeriodSeries: vi.fn(),
   fetchTopMovers: vi.fn(),
   searchOverlaySymbols: vi.fn(),
@@ -39,6 +40,7 @@ vi.mock('echarts/components', () => ({
 vi.mock('echarts/renderers', () => ({ CanvasRenderer: {} }));
 
 import OpportunityRiskPanel from '../OpportunityRiskPanel';
+import { collectOpriskTopAppearances } from '../../../utils/opportunityRiskAppearances';
 
 const DATES = ['2026-12-20', '2026-12-21', '2026-12-22', '2026-12-23', '2026-12-24', '2026-12-25'];
 const OVER_PCT = [1, 1, 1, 4, 4, 4];
@@ -101,6 +103,12 @@ beforeEach(() => {
   localStorage.clear();
   echartsMocks.getInstanceByDom.mockReturnValue(null);
   echartsMocks.init.mockReturnValue(echartsMocks.chart);
+  apiMocks.fetchOpriskRiseRankings.mockResolvedValue({
+    latest_date: '2026-12-25',
+    limit_a: 10,
+    limit_hk: 5,
+    boards: [],
+  });
 });
 
 describe('机会风险面板板块切换', () => {
@@ -132,5 +140,32 @@ describe('机会风险面板板块切换', () => {
     expect(screen.getByText('+25.00%')).toBeInTheDocument();
     expect(screen.queryByText('+10.00%')).not.toBeInTheDocument();
     view.unmount();
+  });
+});
+
+describe('上升段累计收益排行出现次数统计', () => {
+  it('全榜统计取前五，同次数按最高单窗收益排序，A 股/港股代码互不合并', () => {
+    const item = (code: string, name: string, pct: number, market: 'A' | 'HK' = 'A') => ({
+      code, name, market, pct, days: 1, segs_total: 1, segments: [],
+    });
+    const data = {
+      boards: [{
+        windows: [
+          { items: [item('000001', '甲', 10), item('000002', '乙', 20), item('000003', '丙', 30), item('000005', '戊', 1)] },
+          { items: [item('000001', '甲', 5), item('000002', '乙', 50), item('000004', '丁', 60)] },
+          { items: [item('000001', '甲', 1), item('000003', '丙', 90), item('000001', '甲港', 99, 'HK')] },
+        ],
+      }],
+    } as unknown as Parameters<typeof collectOpriskTopAppearances>[0];
+
+    const top = collectOpriskTopAppearances(data);
+    expect(top.map((x) => [x.code, x.count, x.rank, x.market])).toEqual([
+      ['000001', 3, 1, 'A'],
+      ['000003', 2, 2, 'A'],
+      ['000002', 2, 3, 'A'],
+      ['000001', 1, 4, 'HK'],
+      ['000004', 1, 5, 'A'],
+    ]);
+
   });
 });

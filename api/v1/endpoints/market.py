@@ -68,6 +68,11 @@ from api.v1.schemas.market import (
     StockPeriodSeriesResponse,
     TopMoverItem,
     TopMoversResponse,
+    OpriskRankBoard,
+    OpriskRankItem,
+    OpriskRankSegment,
+    OpriskRankWindow,
+    OpriskRiseRankingsResponse,
     OverlaySymbolItem,
     OverlaySymbolSearchResponse,
     StockKdjRecommendItem,
@@ -1631,6 +1636,18 @@ def get_kdj_breadth(
     if cached is not None and _time.time() - cached[0] < _KDJ_CACHE_TTL:
         return cached[1]
 
+    # 板块曲线快照命中（且 stock_daily 没有更新的交易日待补算）：直接返回，跳过全历史覆盖检查
+    with db.get_session() as session:
+        latest_stock = session.connection().execute(text(
+            "SELECT MAX(date) FROM stock_daily WHERE code NOT LIKE 'HK%' AND code NOT LIKE '%.%'"
+        )).scalar()
+        session.commit()
+    if not latest_stock or str(latest_stock) <= latest_str:
+        snapshot = _load_oprisk_board_snapshot("all", latest_str)
+        if snapshot is not None:
+            _KDJ_CACHE[latest_str] = (_time.time(), snapshot)
+            return snapshot
+
     # 上证日行情（叠画 + 涨跌）
     api = TushareFetcher.get_instance()._api
     if api is None:
@@ -1737,6 +1754,10 @@ def get_kdj_breadth(
         note=_KDJ_NOTE,
         points=points,
     )
+    try:
+        _save_oprisk_board_snapshot("all", resp)
+    except Exception:  # noqa: BLE001 - snapshot save is best-effort
+        logger.warning("oprisk board snapshot save failed for all", exc_info=True)
     _KDJ_CACHE.clear()
     _KDJ_CACHE[latest_str] = (_time.time(), resp)
     return resp
@@ -1791,19 +1812,28 @@ def _board_kdj_breadth_uncached(board: str) -> KdjBreadthResponse:
         latest_str = conn.execute(text(
             "SELECT MAX(date) FROM stock_daily WHERE code NOT LIKE 'HK%' AND code NOT LIKE '%.%'"
         )).scalar()
+        session.commit()
+    if not latest_str:
+        raise HTTPException(status_code=500, detail={"error": "internal_error", "message": "stock_daily 无数据"})
+
+    cached = _BOARD_KDJ_CACHE.get((board, latest_str))
+    if cached is not None and _time.time() - cached[0] < _KDJ_CACHE_TTL:
+        return cached[1]
+
+    snapshot = _load_oprisk_board_snapshot(board, latest_str)
+    if snapshot is not None:
+        _BOARD_KDJ_CACHE[(board, latest_str)] = (_time.time(), snapshot)
+        return snapshot
+
+    with db.get_session() as session:
+        conn = session.connection()
         like_clause = " OR ".join(f"code LIKE '{p}'" for p in meta["like"])
         codes = {r[0] for r in conn.execute(text(
             f"SELECT DISTINCT code FROM stock_daily WHERE ({like_clause}) AND code NOT LIKE 'HK%' AND code NOT LIKE '%.%'"
         )).fetchall()}
         session.commit()
-    if not latest_str:
-        raise HTTPException(status_code=500, detail={"error": "internal_error", "message": "stock_daily 无数据"})
     if not codes:
         raise HTTPException(status_code=404, detail={"error": "not_found", "message": f"{meta['label']}无成分股行情"})
-
-    cached = _BOARD_KDJ_CACHE.get((board, latest_str))
-    if cached is not None and _time.time() - cached[0] < _KDJ_CACHE_TTL:
-        return cached[1]
 
     # 板块指数日行情（叠画 + 当日涨跌）
     api = TushareFetcher.get_instance()._api
@@ -1883,6 +1913,10 @@ def _board_kdj_breadth_uncached(board: str) -> KdjBreadthResponse:
         note=_KDJ_BOARD_NOTE.format(label=meta["label"], index_name=meta["index_name"]),
         points=points,
     )
+    try:
+        _save_oprisk_board_snapshot(board, resp)
+    except Exception:  # noqa: BLE001 - snapshot save is best-effort
+        logger.warning("oprisk board snapshot save failed for %s", board, exc_info=True)
     _BOARD_KDJ_CACHE[(board, latest_str)] = (_time.time(), resp)
     return resp
 
@@ -4895,6 +4929,38 @@ def get_top_movers(
     if start > end:
         raise HTTPException(status_code=400, detail="开始日期不能晚于结束日期")
 
+    # 标准窗口（1月/3月/1年/3年/5年/全量）直接复用每日盘后落库的排行榜快照，避免抽屉每次重新计算
+    if (
+        market == "A"
+        and abs(min_seg_ratio - _OPRISK_RANK_MIN_SEG_RATIO) < 1e-9
+        and limit <= _OPRISK_RANK_LIMIT_A
+        and hk_limit <= _OPRISK_RANK_LIMIT_HK
+    ):
+        snapshot = _load_latest_oprisk_rise_rank_snapshot()
+        if snapshot is not None:
+            board_snapshot = next((b for b in snapshot.boards if b.board == board), None)
+            window = next(
+                (w for w in (board_snapshot.windows if board_snapshot else [])
+                 if w.start == start and w.end == end),
+                None,
+            )
+            if window is not None:
+                items = [
+                    TopMoverItem(
+                        code=it.code, name=it.name, pct=it.pct,
+                        days=it.days, segs_total=it.segs_total,
+                    )
+                    for it in window.items if it.market == "A"
+                ][:limit]
+                hk_items = [
+                    TopMoverItem(
+                        code=it.code, name=it.name, pct=it.pct,
+                        days=it.days, segs_total=it.segs_total,
+                    )
+                    for it in window.items if it.market == "HK"
+                ][:hk_limit]
+                return TopMoversResponse(start=start, end=end, items=items, hk_items=hk_items)
+
     import bisect as _bisect
 
     # 分段用 KDJ 曲线：all 读落库表；cyb/star 复用板块 breadth（30 分钟缓存）
@@ -5082,3 +5148,452 @@ def get_top_movers(
                         segs_total=total_segs,
                     ))
     return TopMoversResponse(start=start, end=end, items=items, hk_items=hk_items)
+
+
+# ---------- 机会风险·上升段累计收益排行（全市场/创业板/科创板 × 1月~全量） ----------
+
+_OPRISK_RANK_BOARDS: tuple[tuple[str, str], ...] = (
+    ("all", "全市场"),
+    ("cyb", "创业板"),
+    ("star", "科创板"),
+)
+_OPRISK_RANK_WINDOWS: tuple[tuple[str, str, Optional[int]], ...] = (
+    ("1m", "1月", 31),
+    ("3m", "3月", 92),
+    ("1y", "1年", 366),
+    ("3y", "3年", 1096),
+    ("5y", "5年", 1826),
+    ("all", "全量", None),
+)
+_OPRISK_RANK_LIMIT_A = 10
+_OPRISK_RANK_LIMIT_HK = 5
+_OPRISK_RANK_MIN_SEG_RATIO = 0.8
+_OPRISK_RANK_CACHE: dict = {}
+_OPRISK_RANK_CACHE_TTL = 1800
+_OPRISK_RANK_LOCK = threading.Lock()
+_OPRISK_RANK_SNAPSHOT_TABLE = "market_oprisk_rise_rank"
+_OPRISK_BOARD_SNAPSHOT_TABLE = "market_oprisk_board_snapshot"
+
+
+def _oprisk_rank_rise_segments(vals: list[float]) -> list[tuple[int, int]]:
+    """3 日居中平滑 + 之字转折分段（≥2pct）→ 上升段索引（与 top-movers 同口径）。"""
+    sm: list[float] = []
+    for i, v in enumerate(vals):
+        if i >= len(vals) - 2:
+            sm.append(v)
+            continue
+        win = [x for x in (vals[i - 1] if i > 0 else None, v, vals[i + 1]) if x is not None]
+        sm.append(sum(win) / len(win) if win else v)
+
+    zig: list[tuple[int, str]] = []
+    trend = 0
+    ext, min_idx = 0, 0
+    for i in range(1, len(sm)):
+        v = sm[i]
+        ev = sm[ext]
+        if trend == 0:
+            if v < sm[min_idx]:
+                min_idx = i
+            if v - sm[min_idx] >= 2:
+                zig.append((min_idx, "L"))
+                trend, ext = 1, i
+        elif trend == 1:
+            if v >= ev:
+                ext = i
+            elif ev - v >= 2:
+                zig.append((ext, "H"))
+                trend, ext = -1, i
+        else:
+            if v <= ev:
+                ext = i
+            elif v - ev >= 2:
+                zig.append((ext, "L"))
+                trend, ext = 1, i
+
+    rise: list[tuple[int, int]] = []
+    for k in range(len(zig) - 1):
+        if zig[k][1] == "L" and zig[k + 1][1] == "H":
+            rise.append((zig[k][0], zig[k + 1][0]))
+    if trend == 1 and zig and zig[-1][1] == "L":
+        rise.append((zig[-1][0], ext))
+    return rise
+
+
+def _oprisk_rank_window_segments(
+    dates: list[str], rise: list[tuple[int, int]], i_start: int
+) -> list[tuple[str, str]]:
+    i_end = len(dates) - 1
+    segs: list[tuple[str, str]] = []
+    for a, b in rise:
+        ca, cb = max(a, i_start), min(b, i_end)
+        if cb >= ca:
+            segs.append((dates[ca], dates[cb]))
+    return segs
+
+
+def _oprisk_rank_top(
+    matrix, segs: list[tuple[str, str]], limit: int
+) -> list[tuple[str, float, int]]:
+    """按段内首末收盘复利，返回 (code, pct, valid_segments) 降序前 limit 名。"""
+    import math as _math
+    import pandas as _pd
+
+    if not segs or limit <= 0 or matrix.empty:
+        return []
+    prod = _pd.Series(1.0, index=matrix.columns)
+    valid = _pd.Series(0, index=matrix.columns, dtype="int64")
+    for a, b in segs:
+        sub = matrix.loc[a:b]
+        if sub.empty:
+            continue
+        first = sub.bfill().iloc[0]
+        last = sub.ffill().iloc[-1]
+        ok = first.notna() & last.notna() & (first > 0) & (last > 0)
+        ratio = (last / first).where(ok, 1.0)
+        prod = prod.mul(ratio)
+        valid = valid.add(ok.astype(int), fill_value=0)
+
+    min_valid = max(1, _math.ceil(_OPRISK_RANK_MIN_SEG_RATIO * len(segs)))
+    eligible = valid[valid >= min_valid].index
+    if len(eligible) == 0:
+        return []
+    pct = ((prod - 1.0) * 100.0).round(2)
+    top = pct.loc[eligible].sort_values(ascending=False).head(limit)
+    return [(str(code), float(top.loc[code]), int(valid.loc[code])) for code in top.index]
+
+
+def _oprisk_rank_segments_detail(matrix, segs: list[tuple[str, str]], code: str):
+    out: list[OpriskRankSegment] = []
+    for a, b in segs:
+        col = matrix.loc[a:b, code].dropna()
+        if col.empty:
+            continue
+        out.append(OpriskRankSegment(
+            start=a,
+            end=b,
+            pct=round(float((col.iloc[-1] / col.iloc[0] - 1) * 100), 2),
+        ))
+    return out
+
+
+def _build_oprisk_rise_rankings(latest: str) -> OpriskRiseRankingsResponse:
+    import pandas as _pd
+    from datetime import timedelta as _timedelta
+
+    from src.market_kdj import hs_a_share_filter
+    from src.storage import DatabaseManager
+
+    db = DatabaseManager()
+    with db.get_session() as session:
+        conn = session.connection()
+        kdj_rows = conn.execute(text(
+            "SELECT date, over_pct FROM market_kdj_daily WHERE over_pct IS NOT NULL ORDER BY date"
+        )).fetchall()
+        session.commit()
+
+    board_points: dict[str, list[tuple[str, float]]] = {
+        "all": [(str(r[0]), float(r[1])) for r in kdj_rows]
+    }
+    for b in ("cyb", "star"):
+        board_resp = _board_kdj_breadth(b)
+        board_points[b] = [(p.date, float(p.over_pct)) for p in board_resp.points if p.over_pct is not None]
+    start_date = min(pts[0][0] for pts in board_points.values() if pts)
+    end_date = latest
+
+    with db.get_session() as session:
+        conn = session.connection()
+        # A 股（不含北交所）：后复权收盘价矩阵（date × code），整段只取一次
+        arows = conn.execute(text(
+            "SELECT s.date AS date, s.code AS code, s.close * COALESCE(a.adj_factor, 1.0) AS ac"
+            " FROM stock_daily s"
+            " LEFT JOIN stock_adj_factor a ON a.code = s.code AND a.trade_date = s.date"
+            " WHERE s.date >= :start AND s.date <= :end AND s.close IS NOT NULL"
+            f" AND {hs_a_share_filter('s')}"
+        ), {"start": start_date, "end": end_date}).fetchall()
+        comp_date = conn.execute(text("SELECT MAX(trade_date) FROM hk_ggt_component")).scalar()
+        comp_rows = conn.execute(text(
+            "SELECT hk_code, name FROM hk_ggt_component WHERE trade_date = :d"
+        ), {"d": comp_date}).fetchall() if comp_date else []
+        hk_names = {str(r[0]).zfill(5): (str(r[1]) if r[1] else None) for r in comp_rows}
+        hrows = conn.execute(text(
+            "SELECT trade_date, hk_code, close FROM hk_stock_daily"
+            " WHERE trade_date >= :start AND trade_date <= :end AND close IS NOT NULL"
+        ), {"start": start_date.replace("-", ""), "end": end_date.replace("-", "")}).fetchall()
+        name_rows = conn.execute(text(
+            "SELECT code, name FROM realtime_spot WHERE name IS NOT NULL AND name != ''"
+        )).fetchall()
+        a_names = {str(r[0]): str(r[1]) for r in name_rows}
+        session.commit()
+
+    adf = _pd.DataFrame([tuple(r) for r in arows], columns=["date", "code", "ac"])
+    amat = adf.pivot(index="date", columns="code", values="ac").sort_index()
+    del adf, arows
+
+    hk_df = _pd.DataFrame([tuple(r) for r in hrows], columns=["trade_date", "hk_code", "close"])
+    if not hk_df.empty:
+        hk_df["date"] = (
+            hk_df["trade_date"].astype(str).str[:4] + "-"
+            + hk_df["trade_date"].astype(str).str[4:6] + "-"
+            + hk_df["trade_date"].astype(str).str[6:8]
+        )
+        hk_df = hk_df[hk_df["hk_code"].isin(set(hk_names))]
+        hmat = hk_df.pivot(index="date", columns="hk_code", values="close").sort_index()
+    else:
+        hmat = _pd.DataFrame()
+    del hk_df, hrows
+
+    boards_out: list[OpriskRankBoard] = []
+    for board, board_label in _OPRISK_RANK_BOARDS:
+        pts = board_points[board]
+        dates = [p[0] for p in pts]
+        rise = _oprisk_rank_rise_segments([p[1] for p in pts])
+        last_dt = date.fromisoformat(dates[-1])
+        windows_out: list[OpriskRankWindow] = []
+        for wkey, wlabel, wdays in _OPRISK_RANK_WINDOWS:
+            if wdays is None:
+                i_start = 0
+            else:
+                start_iso = (last_dt - _timedelta(days=wdays)).isoformat()
+                i_start = next((i for i, d in enumerate(dates) if d >= start_iso), 0)
+            segs = _oprisk_rank_window_segments(dates, rise, i_start)
+            items: list[OpriskRankItem] = []
+            for market, matrix, limit, name_map in (
+                ("A", amat, _OPRISK_RANK_LIMIT_A, a_names),
+                ("HK", hmat, _OPRISK_RANK_LIMIT_HK, hk_names),
+            ):
+                for code, pct, valid_count in _oprisk_rank_top(matrix, segs, limit):
+                    items.append(OpriskRankItem(
+                        code=code,
+                        name=name_map.get(code),
+                        market=market,
+                        pct=pct,
+                        days=valid_count,
+                        segs_total=len(segs),
+                        segments=_oprisk_rank_segments_detail(matrix, segs, code),
+                    ))
+            items.sort(key=lambda it: it.pct, reverse=True)
+            windows_out.append(OpriskRankWindow(
+                key=wkey,
+                label=wlabel,
+                start=dates[i_start],
+                end=dates[-1],
+                items=items,
+            ))
+        boards_out.append(OpriskRankBoard(board=board, label=board_label, windows=windows_out))
+
+    return OpriskRiseRankingsResponse(
+        latest_date=latest,
+        limit_a=_OPRISK_RANK_LIMIT_A,
+        limit_hk=_OPRISK_RANK_LIMIT_HK,
+        boards=boards_out,
+    )
+
+
+def _ensure_oprisk_rank_snapshot_table(conn) -> None:
+    conn.execute(text(
+        f"CREATE TABLE IF NOT EXISTS {_OPRISK_RANK_SNAPSHOT_TABLE}("
+        "latest_date TEXT PRIMARY KEY, payload_json TEXT NOT NULL, updated_at TEXT NOT NULL)"
+    ))
+
+
+def _load_oprisk_rise_rank_snapshot(latest_date: str) -> Optional[OpriskRiseRankingsResponse]:
+    """读取每日盘后落库的排行榜快照（按 latest_date 精确匹配，O(1)）。"""
+    from src.storage import DatabaseManager
+
+    db = DatabaseManager()
+    with db.get_session() as session:
+        conn = session.connection()
+        _ensure_oprisk_rank_snapshot_table(conn)
+        row = conn.execute(text(
+            f"SELECT payload_json FROM {_OPRISK_RANK_SNAPSHOT_TABLE} WHERE latest_date = :d"
+        ), {"d": latest_date}).fetchone()
+        session.commit()
+    if not row:
+        return None
+    try:
+        return OpriskRiseRankingsResponse.model_validate_json(str(row[0]))
+    except Exception as exc:  # noqa: BLE001 - corrupt snapshot falls back to on-demand compute
+        logger.warning("oprisk-rise-rankings snapshot invalid for %s: %s", latest_date, exc)
+        return None
+
+
+def _load_latest_oprisk_rise_rank_snapshot() -> Optional[OpriskRiseRankingsResponse]:
+    """读取与当前 market_kdj_daily 最新日期一致的最新排行榜快照（标准窗口 top-movers 复用）。"""
+    from src.storage import DatabaseManager
+
+    db = DatabaseManager()
+    with db.get_session() as session:
+        conn = session.connection()
+        _ensure_oprisk_rank_snapshot_table(conn)
+        latest = conn.execute(text(
+            "SELECT MAX(date) FROM market_kdj_daily WHERE over_pct IS NOT NULL"
+        )).scalar()
+        session.commit()
+    if not latest:
+        return None
+    return _load_oprisk_rise_rank_snapshot(str(latest))
+
+
+def _save_oprisk_rise_rank_snapshot(resp: OpriskRiseRankingsResponse) -> None:
+    """保存最新排行榜快照（只保留最新一条，避免每日 400KB+ JSON 无限堆积）。"""
+    from datetime import datetime as _datetime
+
+    from src.storage import DatabaseManager
+
+    now = _datetime.now().isoformat(timespec="seconds")
+    db = DatabaseManager()
+    with db.get_session() as session:
+        conn = session.connection()
+        _ensure_oprisk_rank_snapshot_table(conn)
+        conn.execute(text(
+            f"INSERT OR REPLACE INTO {_OPRISK_RANK_SNAPSHOT_TABLE}"
+            "(latest_date, payload_json, updated_at) VALUES (:d, :p, :u)"
+        ), {"d": resp.latest_date, "p": resp.model_dump_json(), "u": now})
+        conn.execute(text(
+            f"DELETE FROM {_OPRISK_RANK_SNAPSHOT_TABLE} WHERE latest_date <> :d"
+        ), {"d": resp.latest_date})
+        session.commit()
+
+
+def _ensure_oprisk_board_snapshot_table(conn) -> None:
+    conn.execute(text(
+        f"CREATE TABLE IF NOT EXISTS {_OPRISK_BOARD_SNAPSHOT_TABLE}("
+        "board TEXT PRIMARY KEY, latest_date TEXT NOT NULL,"
+        " payload_json TEXT NOT NULL, updated_at TEXT NOT NULL)"
+    ))
+
+
+def _load_oprisk_board_snapshot(board: str, latest_date: str) -> Optional[KdjBreadthResponse]:
+    """读取板块机会风险曲线快照（board + latest_date 精确匹配）。"""
+    from src.storage import DatabaseManager
+
+    db = DatabaseManager()
+    with db.get_session() as session:
+        conn = session.connection()
+        _ensure_oprisk_board_snapshot_table(conn)
+        row = conn.execute(text(
+            f"SELECT payload_json FROM {_OPRISK_BOARD_SNAPSHOT_TABLE}"
+            " WHERE board = :b AND latest_date = :d"
+        ), {"b": board, "d": latest_date}).fetchone()
+        session.commit()
+    if not row:
+        return None
+    try:
+        return KdjBreadthResponse.model_validate_json(str(row[0]))
+    except Exception as exc:  # noqa: BLE001 - corrupt snapshot falls back to on-demand compute
+        logger.warning("oprisk board snapshot invalid for %s %s: %s", board, latest_date, exc)
+        return None
+
+
+def _save_oprisk_board_snapshot(board: str, resp: KdjBreadthResponse) -> None:
+    """保存板块机会风险曲线快照（每板块只保留最新一条）。"""
+    from datetime import datetime as _datetime
+
+    from src.storage import DatabaseManager
+
+    now = _datetime.now().isoformat(timespec="seconds")
+    db = DatabaseManager()
+    with db.get_session() as session:
+        conn = session.connection()
+        _ensure_oprisk_board_snapshot_table(conn)
+        conn.execute(text(
+            f"INSERT OR REPLACE INTO {_OPRISK_BOARD_SNAPSHOT_TABLE}"
+            "(board, latest_date, payload_json, updated_at) VALUES (:b, :d, :p, :u)"
+        ), {"b": board, "d": resp.latest_date, "p": resp.model_dump_json(), "u": now})
+        session.commit()
+
+
+def _delete_oprisk_board_snapshots() -> None:
+    """清除板快照（盘后强制重算前调用）。"""
+    from src.storage import DatabaseManager
+
+    db = DatabaseManager()
+    with db.get_session() as session:
+        conn = session.connection()
+        _ensure_oprisk_board_snapshot_table(conn)
+        conn.execute(text(f"DELETE FROM {_OPRISK_BOARD_SNAPSHOT_TABLE}"))
+        session.commit()
+
+
+def refresh_oprisk_rise_rank_snapshot() -> bool:
+    """盘后数据更新完成后调用：补齐最新交易日 KDJ breadth 并重建排行榜快照入库。"""
+    from src.storage import DatabaseManager
+
+    _delete_oprisk_board_snapshots()
+    _KDJ_CACHE.clear()
+    _BOARD_KDJ_CACHE.clear()
+    get_kdj_breadth(board="all")
+
+    db = DatabaseManager()
+    with db.get_session() as session:
+        latest = session.connection().execute(text(
+            "SELECT MAX(date) FROM market_kdj_daily WHERE over_pct IS NOT NULL"
+        )).scalar()
+        session.commit()
+    latest = str(latest or "")
+    if not latest:
+        return False
+    resp = _build_oprisk_rise_rankings(latest)
+    _save_oprisk_rise_rank_snapshot(resp)
+    _OPRISK_RANK_CACHE.clear()
+    return True
+
+
+@router.get(
+    "/oprisk-rise-rankings",
+    response_model=OpriskRiseRankingsResponse,
+    responses={500: {"model": ErrorResponse}},
+    summary="机会风险·上升段累计收益排行（全市场/创业板/科创板 × 1月~全量，A股前10 + 港股通前5）",
+)
+def get_oprisk_rise_rankings() -> OpriskRiseRankingsResponse:
+    """按板块风险曲线的上升段，统计各时间窗口内 A 股前 10 / 港股通前 5 的段内首末收盘复利排行。"""
+    import time as _time
+
+    from src.storage import DatabaseManager
+
+    db = DatabaseManager()
+    with db.get_session() as session:
+        latest = session.connection().execute(text(
+            "SELECT MAX(date) FROM market_kdj_daily WHERE over_pct IS NOT NULL"
+        )).scalar()
+        session.commit()
+    latest = str(latest or "")
+    if not latest:
+        raise HTTPException(status_code=404, detail={
+            "error": "not_found",
+            "message": "market_kdj_daily 无数据，请先运行 scripts/backfill_kdj_breadth.py",
+        })
+
+    # 每日盘后已落库的快照优先（O(1) 直接返回）
+    snapshot = _load_oprisk_rise_rank_snapshot(latest)
+    if snapshot is not None:
+        return snapshot
+
+    now = _time.time()
+    cached = _OPRISK_RANK_CACHE.get(latest)
+    if cached is not None and now - cached[0] < _OPRISK_RANK_CACHE_TTL:
+        return cached[1]
+
+    with _OPRISK_RANK_LOCK:
+        snapshot = _load_oprisk_rise_rank_snapshot(latest)
+        if snapshot is not None:
+            return snapshot
+        cached = _OPRISK_RANK_CACHE.get(latest)
+        if cached is not None and now - cached[0] < _OPRISK_RANK_CACHE_TTL:
+            return cached[1]
+        try:
+            resp = _build_oprisk_rise_rankings(latest)
+        except HTTPException:
+            raise
+        except Exception as exc:  # noqa: BLE001
+            logger.error("oprisk-rise-rankings failed: %s", exc, exc_info=True)
+            raise HTTPException(status_code=500, detail={
+                "error": "internal_error", "message": str(exc),
+            }) from exc
+        try:
+            _save_oprisk_rise_rank_snapshot(resp)
+        except Exception:  # noqa: BLE001 - snapshot save is best-effort
+            logger.warning("oprisk-rise-rankings snapshot save failed", exc_info=True)
+        _OPRISK_RANK_CACHE.clear()
+        _OPRISK_RANK_CACHE[latest] = (_time.time(), resp)
+        return resp

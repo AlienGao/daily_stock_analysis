@@ -1042,3 +1042,42 @@ class TopMoversResponse(BaseModel):
     end: str
     items: List[TopMoverItem] = []
     hk_items: List[TopMoverItem] = Field(default=[], description="港股通成份上升段累计涨幅排名（hk_stock_daily 收盘，无复权）")
+
+
+class OpriskRankSegment(BaseModel):
+    """个股在单个上升段内的收益（收益阶段详情）。"""
+    start: str
+    end: str
+    pct: float
+
+
+class OpriskRankItem(BaseModel):
+    """机会风险·上升段累计收益排行标的。"""
+    code: str
+    name: Optional[str] = None
+    market: str = Field(..., description="A / HK")
+    pct: float = Field(..., description="窗口内各上升段段内首末收盘复利 %")
+    days: int = Field(0, description="有效覆盖的上升段数")
+    segs_total: int = Field(0, description="窗口内上升段总数")
+    segments: List[OpriskRankSegment] = Field(default=[], description="各上升段收益明细")
+
+
+class OpriskRankWindow(BaseModel):
+    key: str = Field(..., description="1m / 3m / 1y / 3y / 5y / all")
+    label: str
+    start: str
+    end: str
+    items: List[OpriskRankItem] = []
+
+
+class OpriskRankBoard(BaseModel):
+    board: str = Field(..., description="all / cyb / star")
+    label: str
+    windows: List[OpriskRankWindow] = []
+
+
+class OpriskRiseRankingsResponse(BaseModel):
+    latest_date: str
+    limit_a: int = 10
+    limit_hk: int = 5
+    boards: List[OpriskRankBoard] = []

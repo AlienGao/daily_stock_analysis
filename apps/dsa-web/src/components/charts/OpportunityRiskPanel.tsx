@@ -17,15 +17,19 @@ import {
 import { CanvasRenderer } from 'echarts/renderers';
 import {
   fetchKdjBreadth,
+  fetchOpriskRiseRankings,
   fetchStockPeriodSeries,
   fetchTopMovers,
   searchOverlaySymbols,
   type KdjBoard,
   type KdjBreadthPoint,
   type KdjBreadthResponse,
+  type OpriskRankItem,
+  type OpriskRiseRankingsResponse,
   type StockPeriodSeriesResponse,
 } from '../../api/publicFund';
 import { compareLossRatio, favRowDefaultCmp } from '../../utils/opportunityRiskSort';
+import { collectOpriskTopAppearances } from '../../utils/opportunityRiskAppearances';
 
 echarts.use([CanvasRenderer, LineChart, GridComponent, DataZoomComponent, TooltipComponent, LegendComponent, MarkAreaComponent, MarkPointComponent]);
 
@@ -37,10 +41,10 @@ const SH_COLOR = '#6366f1'; // 上证蓝
 const STOCK_COLOR = '#f59e0b'; // 叠加个股期间涨跌幅（橙）
 const GOLD = '#eab308';
 
-type RangeKey = '1m' | '3m' | '1y' | '3y' | 'all';
-const RANGE_KEYS: RangeKey[] = ['1m', '3m', '1y', '3y', 'all'];
-const RANGE_DAYS: Record<Exclude<RangeKey, 'all'>, number> = { '1m': 31, '3m': 92, '1y': 366, '3y': 1096 };
-const RANGE_LABEL: Record<RangeKey, string> = { '1m': '1月', '3m': '3月', '1y': '1年', '3y': '3年', all: '全量' };
+type RangeKey = '1m' | '3m' | '1y' | '3y' | '5y' | 'all';
+const RANGE_KEYS: RangeKey[] = ['1m', '3m', '1y', '3y', '5y', 'all'];
+const RANGE_DAYS: Record<Exclude<RangeKey, 'all'>, number> = { '1m': 31, '3m': 92, '1y': 366, '3y': 1096, '5y': 1826 };
+const RANGE_LABEL: Record<RangeKey, string> = { '1m': '1月', '3m': '3月', '1y': '1年', '3y': '3年', '5y': '5年', all: '全量' };
 
 // 之字转折段识别：基于传入序列（平滑后），幅度 ≥2 个百分点才确认一段（过滤小幅抖动）。
 // 返回上升段（低→高）与下降段（高→低）列表；末尾仍在延伸的趋势段框到最后一点
@@ -352,6 +356,184 @@ const ScoreRing: React.FC<{ score: number }> = ({ score }) => (
   </div>
 );
 
+// 上升段累计收益排行：个股悬停时展示各上升段（复利前分项）的收益阶段详情。
+const OpriskRankTooltip: React.FC<{
+  item: OpriskRankItem;
+  windowLabel: string;
+  appearance?: { rank: number; count: number };
+}> = ({ item, windowLabel, appearance }) => {
+  const segTotal = item.segments.length;
+  const profitSegs = item.segments.filter((s) => s.pct >= 0).length;
+  const profitPct = segTotal ? (profitSegs / segTotal) * 100 : null;
+  return (
+    <div className="text-[11px] leading-5">
+      <div className="mb-1 font-medium text-white/85">
+        {item.name ?? item.code}
+        <span className="ml-1 font-mono text-white/50">{item.code}</span>
+        <span className="ml-1 text-white/50">· {windowLabel}</span>
+      </div>
+      <div className="mb-1 text-white/65">
+        上升段累计收益{' '}
+        <span className="font-mono" style={{ color: item.pct >= 0 ? UP : DOWN }}>
+          {item.pct >= 0 ? '+' : ''}{item.pct.toFixed(2)}%
+        </span>
+        {' '}· 有效覆盖 {item.days}/{item.segs_total} 个上升段
+      </div>
+      {appearance && (
+        <div className="mb-1 text-white/65">
+          全榜出现 <span className="font-mono">{appearance.count}</span> 次
+          <span className="ml-1 text-white/45">· 出现次数第 {appearance.rank} 名</span>
+        </div>
+      )}
+      {profitPct != null && (
+        <div className="mb-1" style={{ color: UP }}>
+          时段内盈利时段占比{' '}
+          <span className="font-mono">{profitPct.toFixed(1)}%</span>
+          <span className="ml-1">（盈利 {profitSegs}/{segTotal} 段）</span>
+        </div>
+      )}
+      {item.segments.length ? (
+        <>
+          <div className="mb-1 font-medium text-white/85">收益阶段详情（各上升段收益，复利前分项）</div>
+          <div className="max-h-64 overflow-y-auto">
+            {item.segments.map((s, i) => (
+              <div key={`${s.start}-${s.end}-${i}`} className="flex items-center justify-between gap-5">
+                <span className="font-mono text-white/55">{s.start} ~ {s.end}</span>
+                <span className="font-mono" style={{ color: s.pct >= 0 ? UP : DOWN }}>
+                  {s.pct >= 0 ? '+' : ''}{s.pct.toFixed(2)}%
+                </span>
+              </div>
+            ))}
+          </div>
+        </>
+      ) : (
+        <div className="text-white/55">当前窗口内无有效上升段</div>
+      )}
+    </div>
+  );
+};
+
+// 出现次数前五名：同一色系不同深浅，第 1 名最深
+const OPRISK_TOP_APPEARANCE_STYLES: React.CSSProperties[] = [
+  { backgroundColor: 'rgba(234, 179, 8, 0.30)', borderColor: 'rgba(234, 179, 8, 0.70)' },
+  { backgroundColor: 'rgba(234, 179, 8, 0.235)', borderColor: 'rgba(234, 179, 8, 0.57)' },
+  { backgroundColor: 'rgba(234, 179, 8, 0.17)', borderColor: 'rgba(234, 179, 8, 0.45)' },
+  { backgroundColor: 'rgba(234, 179, 8, 0.105)', borderColor: 'rgba(234, 179, 8, 0.33)' },
+  { backgroundColor: 'rgba(234, 179, 8, 0.05)', borderColor: 'rgba(234, 179, 8, 0.23)' },
+];
+
+const OpriskRiseRankingsSection: React.FC<{
+  data: OpriskRiseRankingsResponse | null;
+  loading: boolean;
+  error: string | null;
+}> = ({ data, loading, error }) => {
+  const topAppearances = useMemo(() => collectOpriskTopAppearances(data), [data]);
+  const topAppearanceByKey = useMemo(
+    () => new Map(topAppearances.map((a) => [a.key, a])),
+    [topAppearances],
+  );
+  return (
+    <div className="mt-3 rounded-lg border border-white/10 bg-black/20 p-3">
+    <div className="mb-2 flex flex-wrap items-baseline justify-between gap-2">
+      <div className="flex items-center gap-2">
+        <div className="text-sm font-medium text-foreground">上升段累计收益排行</div>
+        {data && (
+          <span className="text-[10px] text-tertiary-text">
+            数据截至 {data.latest_date} · A 股前 {data.limit_a}（不含北交所）+ 港股通前 {data.limit_hk} · 段覆盖 ≥80%
+          </span>
+        )}
+      </div>
+      <span className="text-[10px] text-tertiary-text">按上升段累计收益从高到低 · 鼠标移入个股查看收益阶段详情</span>
+    </div>
+    {data && topAppearances.length > 0 && (
+      <div className="mb-2 flex flex-wrap items-center gap-1.5 text-[10px] text-tertiary-text">
+        <span>全榜出现次数 TOP5：</span>
+        {topAppearances.map((a) => (
+          <span
+            key={a.key}
+            className="inline-flex items-center gap-1 rounded border px-1.5 py-0.5 text-foreground"
+            style={OPRISK_TOP_APPEARANCE_STYLES[a.rank - 1]}
+          >
+            <span className="font-mono">{a.rank}</span>
+            <span>{a.name ?? a.code}</span>
+            <span className="font-mono">×{a.count}</span>
+          </span>
+        ))}
+        <span>（3 板块 × 6 时段全榜统计 · 同次数按最高单窗收益排序）</span>
+      </div>
+    )}
+    {loading ? (
+      <div className="flex items-center justify-center gap-2 py-6 text-xs text-secondary-text">
+        <Spin size="small" />计算排行中（首次约 1 分钟）…
+      </div>
+    ) : error ? (
+      <div className="py-3 text-xs" style={{ color: UP }}>{error}</div>
+    ) : data ? (
+      <div className="flex flex-col gap-3">
+        {data.boards.map((b) => (
+          <div key={b.board}>
+            <div className="mb-1 text-xs font-medium text-foreground">{b.label}</div>
+            <div className="overflow-x-auto">
+              <table className="w-full border-collapse text-[10px]">
+                <thead>
+                  <tr className="text-tertiary-text">
+                    <th className="w-[86px] whitespace-nowrap px-1 pb-1 text-left font-normal">时段</th>
+                    <th className="px-1 pb-1 text-left font-normal">上升段累计收益排行（高 → 低）</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {b.windows.map((w) => (
+                    <tr key={w.key} className="border-t border-white/5">
+                      <td className="whitespace-nowrap px-1 py-1 align-top text-tertiary-text">
+                        <div className="text-[11px] font-medium text-secondary-text">{w.label}</div>
+                        <div className="text-[9px]">{w.start} ~ {w.end}</div>
+                      </td>
+                      <td className="px-1 py-1 align-top">
+                        {w.items.length ? (
+                          <div className="flex w-max items-center gap-1">
+                            {w.items.map((it, i) => {
+                              const appearance = topAppearanceByKey.get(`${it.market}:${it.code}`);
+                              return (
+                              <Tooltip
+                                key={`${w.key}-${it.market}-${it.code}`}
+                                placement="top"
+                                title={<OpriskRankTooltip item={it} windowLabel={w.label} appearance={appearance} />}
+                                overlayInnerStyle={{ maxHeight: 360, overflowY: 'auto' }}
+                              >
+                                <div
+                                  className="flex shrink-0 cursor-default items-center gap-1 rounded border border-white/10 bg-black/30 px-1.5 py-0.5"
+                                  style={appearance ? OPRISK_TOP_APPEARANCE_STYLES[appearance.rank - 1] : undefined}
+                                >
+                                  <span className="font-mono text-[9px] text-tertiary-text">{i + 1}</span>
+                                  <span className="max-w-[104px] truncate text-foreground">{it.name ?? it.code}</span>
+                                  <span className="font-mono text-[10px]" style={{ color: it.pct >= 0 ? UP : DOWN }}>
+                                    {it.pct >= 0 ? '+' : ''}{it.pct.toFixed(2)}%
+                                  </span>
+                                  <span className={`rounded px-0.5 text-[9px] ${it.market === 'HK' ? 'bg-purple-500/20 text-purple-300' : 'bg-sky-500/20 text-sky-300'}`}>
+                                    {it.market === 'HK' ? '港' : 'A'}
+                                  </span>
+                                </div>
+                              </Tooltip>
+                              );
+                            })}
+                          </div>
+                        ) : (
+                          <span className="text-tertiary-text">当前窗口无上升段数据</span>
+                        )}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          </div>
+        ))}
+      </div>
+    ) : null}
+    </div>
+  );
+};
+
 const OpportunityRiskPanel: React.FC = () => {
   const containerRef = useRef<HTMLDivElement>(null);
   const chartRef = useRef<echarts.ECharts | null>(null);
@@ -383,6 +565,10 @@ const OpportunityRiskPanel: React.FC = () => {
   const [symbolOptions, setSymbolOptions] = useState<SymbolOption[]>([]);
   const symbolSearchSeq = useRef(0);
   const stockLoadSeq = useRef(0);
+  // 上升段累计收益排行（3 板块 × 6 时段，独立于主图当前板块/时间范围）
+  const [opriskRankings, setOpriskRankings] = useState<OpriskRiseRankingsResponse | null>(null);
+  const [opriskRankingsLoading, setOpriskRankingsLoading] = useState(true);
+  const [opriskRankingsError, setOpriskRankingsError] = useState<string | null>(null);
   // 板块 breadth 请求序号：切换板块时旧请求可能后返回，不能把旧板块数据写回 data
   const boardLoadSeq = useRef(0);
 
@@ -413,6 +599,23 @@ const OpportunityRiskPanel: React.FC = () => {
   useEffect(() => {
     void load('all');
     // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  useEffect(() => {
+    let cancelled = false;
+    fetchOpriskRiseRankings()
+      .then((resp) => {
+        if (cancelled) return;
+        setOpriskRankings(resp);
+        setOpriskRankingsError(null);
+      })
+      .catch((err) => {
+        if (!cancelled) setOpriskRankingsError(err instanceof Error ? err.message : '排行加载失败');
+      })
+      .finally(() => {
+        if (!cancelled) setOpriskRankingsLoading(false);
+      });
+    return () => { cancelled = true; };
   }, []);
 
   const switchBoard = (b: KdjBoard) => {
@@ -1438,6 +1641,11 @@ const OpportunityRiskPanel: React.FC = () => {
           </div>
         </>
       )}
+      <OpriskRiseRankingsSection
+        data={opriskRankings}
+        loading={opriskRankingsLoading}
+        error={opriskRankingsError}
+      />
       {/* 收藏抽屉：由右侧固定悬浮图标打开 */}
       <Drawer
         title={`收藏标的（${favorites.length}）`}

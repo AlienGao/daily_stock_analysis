@@ -124,6 +124,11 @@ ensure_postmarket_scan(tushare_fetcher, akshare_fetcher)
 │
 ├─ Step 4: 游资质量更新 (hm_detail 有新数据才重算)
 │
+├─ Step 4b: 机会风险曲线/排行快照
+│   ├─ 补齐 market_kdj_daily 最新交易日（KDJ breadth 增量回填）
+│   ├─ 重建三板块曲线快照 market_oprisk_board_snapshot（/api/v1/market/kdj-breadth 优先读取）
+│   └─ 重建 market_oprisk_rise_rank 最新快照（/api/v1/market/oprisk-rise-rankings 优先读取）
+│
 ├─ Step 5: engine.discover(mode="postmarket")
 │   └─ 详见第四节「核心发现引擎」
 │

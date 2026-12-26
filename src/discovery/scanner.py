@@ -2282,6 +2282,16 @@ def refresh_postmarket_data(
     except Exception:
         logger.warning("[Scanner] hm_quality 更新失败，继续", exc_info=True)
 
+    # 机会风险·上升段累计收益排行：数据同步完成后补齐当日 KDJ breadth 并重算快照
+    try:
+        from api.v1.endpoints.market import refresh_oprisk_rise_rank_snapshot
+        if refresh_oprisk_rise_rank_snapshot():
+            logger.info("[Scanner] 机会风险排行快照已更新")
+        else:
+            logger.warning("[Scanner] 机会风险排行快照未生成（market_kdj_daily 无数据）")
+    except Exception:
+        logger.warning("[Scanner] 机会风险排行快照更新失败", exc_info=True)
+
     logger.info("[Scanner] 盘后数据同步完成")
     return integrity_warnings
 

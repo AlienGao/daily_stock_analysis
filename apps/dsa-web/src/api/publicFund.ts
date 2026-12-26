@@ -696,6 +696,52 @@ export async function fetchTopMovers(start: string, end: string, limit = 7, hkLi
   return { items: resp.data.items ?? [], hkItems: resp.data.hk_items ?? [] };
 }
 
+// ── 机会风险·上升段累计收益排行（3 板块 × 6 时段） ──
+export type OpriskRankSegment = {
+  start: string;
+  end: string;
+  pct: number;
+};
+
+export type OpriskRankItem = {
+  code: string;
+  name?: string | null;
+  market: 'A' | 'HK';
+  pct: number;
+  days: number;
+  segs_total: number;
+  segments: OpriskRankSegment[];
+};
+
+export type OpriskRankWindow = {
+  key: '1m' | '3m' | '1y' | '3y' | '5y' | 'all';
+  label: string;
+  start: string;
+  end: string;
+  items: OpriskRankItem[];
+};
+
+export type OpriskRankBoard = {
+  board: 'all' | 'cyb' | 'star';
+  label: string;
+  windows: OpriskRankWindow[];
+};
+
+export type OpriskRiseRankingsResponse = {
+  latest_date: string;
+  limit_a: number;
+  limit_hk: number;
+  boards: OpriskRankBoard[];
+};
+
+/** 机会风险·上升段累计收益排行：全市场/创业板/科创板 × 1月~全量，A 股前 10 + 港股通前 5 */
+export async function fetchOpriskRiseRankings(): Promise<OpriskRiseRankingsResponse> {
+  const resp = await apiClient.get<OpriskRiseRankingsResponse>('/api/v1/market/oprisk-rise-rankings', {
+    timeout: 300_000, // 首次计算需要一次性载入全量行情，给足超时
+  });
+  return resp.data;
+}
+
 // ── 行业 KDJ 评分（行业仓位 tab 展开行） ──
 export type IndustryKdjPoint = {
   date: string;

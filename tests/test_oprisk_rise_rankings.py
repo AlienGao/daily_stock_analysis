@@ -1,0 +1,194 @@
+# -*- coding: utf-8 -*-
+"""机会风险·上升段累计收益排行（3 板块 × 6 时段）计算回归。"""
+
+import pandas as pd
+
+import api.v1.endpoints.market as market_endpoint
+
+
+def _matrix() -> pd.DataFrame:
+    return pd.DataFrame(
+        {
+            "000001": [10.0, 11.0, 12.0, 13.0],
+            "600000": [20.0, 22.0, None, 25.0],
+            "300001": [5.0, 5.0, 5.0, 5.0],
+        },
+        index=["2020-01-02", "2020-01-03", "2020-01-06", "2020-01-07"],
+    )
+
+
+def test_ranking_windows_cover_six_ranges():
+    assert [w[0] for w in market_endpoint._OPRISK_RANK_WINDOWS] == [
+        "1m", "3m", "1y", "3y", "5y", "all",
+    ]
+    assert [w[0] for w in market_endpoint._OPRISK_RANK_BOARDS] == ["all", "cyb", "star"]
+    assert market_endpoint._OPRISK_RANK_LIMIT_A == 10
+    assert market_endpoint._OPRISK_RANK_LIMIT_HK == 5
+
+
+def test_rank_top_compounds_segment_returns_and_orders_desc():
+    segs = [("2020-01-02", "2020-01-03"), ("2020-01-06", "2020-01-07")]
+    top = market_endpoint._oprisk_rank_top(_matrix(), segs, 10)
+
+    # (11/10)*(13/12)-1=19.17%；600000 首段 22/20，第二段缺 1/6 时沿用 25/25（与 top-movers 口径一致）
+    assert [x[0] for x in top] == ["000001", "600000", "300001"]
+    assert top[0][1:] == (19.17, 2)
+    assert top[1][1] == 10.0
+    assert top[2] == ("300001", 0.0, 2)
+
+
+def test_rank_top_requires_80pct_segment_coverage():
+    matrix = _matrix()
+    matrix.loc["2020-01-02":"2020-01-03", "000001"] = None  # 第一段整段无值
+    matrix.loc["2020-01-06":"2020-01-07", "600000"] = None  # 第二段整段无值
+    segs = [("2020-01-02", "2020-01-03"), ("2020-01-06", "2020-01-07")]
+    top = market_endpoint._oprisk_rank_top(matrix, segs, 10)
+    assert {x[0] for x in top} == {"300001"}
+
+
+def test_rank_segment_details_return_per_segment_pct():
+    segs = [("2020-01-02", "2020-01-03"), ("2020-01-06", "2020-01-07")]
+    detail = market_endpoint._oprisk_rank_segments_detail(_matrix(), segs, "000001")
+    assert [(d.start, d.end, d.pct) for d in detail] == [
+        ("2020-01-02", "2020-01-03", 10.0),
+        ("2020-01-06", "2020-01-07", 8.33),
+    ]
+
+
+def test_rank_rise_segments_detect_zigzag_rise():
+    rise = market_endpoint._oprisk_rank_rise_segments([1, 1, 1, 4, 4, 4])
+    assert rise == [(0, 5)]
+
+
+def test_rankings_endpoint_caches_by_latest_date(monkeypatch):
+    import src.storage as storage
+    from api.v1.schemas.market import OpriskRiseRankingsResponse
+
+    class _Result:
+        def scalar(self):
+            return "2026-12-25"
+
+        def fetchone(self):
+            return None
+
+        def fetchall(self):
+            return []
+
+    class _FakeDB:
+        def get_session(self):
+            return self
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+        def connection(self):
+            return self
+
+        def execute(self, *args, **kwargs):
+            return _Result()
+
+        def commit(self):
+            pass
+
+    response = OpriskRiseRankingsResponse(latest_date="2026-12-25")
+    calls = []
+
+    monkeypatch.setattr(storage, "DatabaseManager", lambda: _FakeDB())
+    monkeypatch.setattr(
+        market_endpoint,
+        "_build_oprisk_rise_rankings",
+        lambda latest: calls.append(latest) or response,
+    )
+    market_endpoint._OPRISK_RANK_CACHE.clear()
+    try:
+        first = market_endpoint.get_oprisk_rise_rankings()
+        second = market_endpoint.get_oprisk_rise_rankings()
+        assert first is response and second is response
+        assert calls == ["2026-12-25"]
+    finally:
+        market_endpoint._OPRISK_RANK_CACHE.clear()
+
+
+def test_rank_snapshot_roundtrip_and_replaces_old_snapshot(monkeypatch):
+    import src.storage as storage
+    from src.storage import DatabaseManager
+    from api.v1.schemas.market import OpriskRiseRankingsResponse
+
+    DatabaseManager.reset_instance()
+    db = DatabaseManager(db_url="sqlite:///:memory:")
+    try:
+        monkeypatch.setattr(storage, "DatabaseManager", lambda: db)
+        resp = OpriskRiseRankingsResponse(latest_date="2026-12-25")
+        market_endpoint._save_oprisk_rise_rank_snapshot(resp)
+        assert market_endpoint._load_oprisk_rise_rank_snapshot("2026-12-25") == resp
+        assert market_endpoint._load_oprisk_rise_rank_snapshot("2026-12-24") is None
+
+        newer = OpriskRiseRankingsResponse(latest_date="2026-12-26")
+        market_endpoint._save_oprisk_rise_rank_snapshot(newer)
+        assert market_endpoint._load_oprisk_rise_rank_snapshot("2026-12-25") is None
+        assert market_endpoint._load_oprisk_rise_rank_snapshot("2026-12-26") == newer
+    finally:
+        DatabaseManager.reset_instance()
+
+
+def test_board_snapshot_roundtrip_and_delete(monkeypatch):
+    import src.storage as storage
+    from src.storage import DatabaseManager
+    from api.v1.schemas.market import KdjBreadthResponse
+
+    DatabaseManager.reset_instance()
+    db = DatabaseManager(db_url="sqlite:///:memory:")
+    try:
+        monkeypatch.setattr(storage, "DatabaseManager", lambda: db)
+        resp = KdjBreadthResponse(
+            latest_date="2026-12-25", stock_n=1, market_state="中性",
+            rating="逢低布局", score=50, note="", points=[],
+        )
+        market_endpoint._save_oprisk_board_snapshot("all", resp)
+        assert market_endpoint._load_oprisk_board_snapshot("all", "2026-12-25") == resp
+        assert market_endpoint._load_oprisk_board_snapshot("cyb", "2026-12-25") is None
+        assert market_endpoint._load_oprisk_board_snapshot("all", "2026-12-24") is None
+
+        market_endpoint._delete_oprisk_board_snapshots()
+        assert market_endpoint._load_oprisk_board_snapshot("all", "2026-12-25") is None
+    finally:
+        DatabaseManager.reset_instance()
+
+
+def test_top_movers_reuses_standard_window_snapshot(monkeypatch):
+    from api.v1.schemas.market import (
+        OpriskRankBoard,
+        OpriskRankItem,
+        OpriskRankWindow,
+        OpriskRiseRankingsResponse,
+    )
+
+    items = [
+        OpriskRankItem(code=f"00000{i}", name=f"A{i}", market="A", pct=100.0 - i, days=2, segs_total=2)
+        for i in range(12)
+    ] + [
+        OpriskRankItem(code=f"00{i:03d}", name=f"HK{i}", market="HK", pct=90.0 - i, days=2, segs_total=2)
+        for i in range(5)
+    ]
+    snapshot = OpriskRiseRankingsResponse(
+        latest_date="2026-12-25",
+        boards=[OpriskRankBoard(
+            board="all", label="全市场",
+            windows=[OpriskRankWindow(
+                key="1y", label="1年", start="2025-12-24", end="2026-12-25", items=items,
+            )],
+        )],
+    )
+    monkeypatch.setattr(market_endpoint, "_load_latest_oprisk_rise_rank_snapshot", lambda: snapshot)
+
+    resp = market_endpoint.get_top_movers(
+        start="2025-12-24", end="2026-12-25", market="A", board="all",
+        limit=7, hk_limit=3, min_seg_ratio=0.8,
+    )
+
+    assert [it.code for it in resp.items] == [f"00000{i}" for i in range(7)]
+    assert [it.code for it in resp.hk_items] == ["00000", "00001", "00002"]
+    assert resp.items[0].pct == 100.0 and resp.items[0].days == 2

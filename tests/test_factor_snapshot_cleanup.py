@@ -65,6 +65,7 @@ def test_refresh_postmarket_data_runs_snapshot_cleanup(monkeypatch):
     fake_db = MagicMock()
     fake_db.get_limit_pool.return_value = None
     cleanup = MagicMock(return_value=0)
+    ranking_refresh = MagicMock(return_value=True)
 
     for name in dir(scanner):
         if name.startswith("refresh_") and name.endswith("_postmarket"):
@@ -72,7 +73,9 @@ def test_refresh_postmarket_data_runs_snapshot_cleanup(monkeypatch):
 
     with patch("src.storage.DatabaseManager", return_value=fake_db), \
             patch.object(scanner, "cleanup_factor_score_snapshots", cleanup), \
-            patch("src.discovery.hm_tracker.HmTracker"):
+            patch("src.discovery.hm_tracker.HmTracker"), \
+            patch("api.v1.endpoints.market.refresh_oprisk_rise_rank_snapshot", ranking_refresh):
         scanner.refresh_postmarket_data(MagicMock(), today="20261226")
 
     cleanup.assert_called_once_with("20261226")
+    ranking_refresh.assert_called_once_with()
