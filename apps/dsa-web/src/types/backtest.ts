@@ -56,6 +56,8 @@ export interface BacktestTaskStatusResponse {
 
 export interface BacktestResultItem {
   analysisHistoryId: number;
+  analysisQueryId?: string | null;
+  analysisCreatedAt?: string | null;
   code: string;
   stockName?: string;
   analysisDate?: string;

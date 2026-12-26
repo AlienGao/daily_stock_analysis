@@ -28,6 +28,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import math
 import time
 from dataclasses import dataclass, field
 from enum import Enum
@@ -88,7 +89,7 @@ def _read_quote_float(quote: Any, *field_names: str) -> Optional[float]:
             except Exception:
                 raw_value = None
 
-        if raw_value is None:
+        if raw_value is None or isinstance(raw_value, bool):
             continue
 
         if isinstance(raw_value, str):
@@ -99,9 +100,11 @@ def _read_quote_float(quote: Any, *field_names: str) -> Optional[float]:
                 continue
 
         try:
-            return float(raw_value)
+            value = float(raw_value)
         except (TypeError, ValueError):
             continue
+        if math.isfinite(value):
+            return value
 
     return None
 
@@ -484,6 +487,20 @@ def parse_event_alert_rules(raw_rules: Any) -> List[Dict[str, Any]]:
     return parsed
 
 
+def _positive_finite_rule_number(value: Any, field_name: str) -> float:
+    if isinstance(value, bool):
+        raise ValueError(f"invalid {field_name}: {value}")
+    try:
+        number = float(value)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"invalid {field_name}: {value}") from exc
+    if not math.isfinite(number):
+        raise ValueError(f"{field_name} must be finite")
+    if number <= 0:
+        raise ValueError(f"{field_name} must be > 0")
+    return number
+
+
 def validate_event_alert_rule(rule: Dict[str, Any]) -> None:
     """Validate one serialized EventMonitor rule."""
     if not isinstance(rule, dict):
@@ -519,29 +536,14 @@ def validate_event_alert_rule(rule: Dict[str, Any]) -> None:
         direction = str(rule.get("direction", "above")).lower()
         if direction not in {"above", "below"}:
             raise ValueError(f"invalid direction: {direction}")
-        try:
-            price = float(rule.get("price"))
-        except (TypeError, ValueError) as exc:
-            raise ValueError(f"invalid price: {rule.get('price')}") from exc
-        if price <= 0:
-            raise ValueError("price must be > 0")
+        _positive_finite_rule_number(rule.get("price"), "price")
     elif alert_type == AlertType.PRICE_CHANGE_PERCENT:
         direction = str(rule.get("direction", "up")).lower()
         if direction not in {"up", "down"}:
             raise ValueError(f"invalid direction: {direction}")
-        try:
-            change_pct = float(rule.get("change_pct"))
-        except (TypeError, ValueError) as exc:
-            raise ValueError(f"invalid change_pct: {rule.get('change_pct')}") from exc
-        if change_pct <= 0:
-            raise ValueError("change_pct must be > 0")
+        _positive_finite_rule_number(rule.get("change_pct"), "change_pct")
     elif alert_type == AlertType.VOLUME_SPIKE:
-        try:
-            multiplier = float(rule.get("multiplier", 2.0))
-        except (TypeError, ValueError) as exc:
-            raise ValueError(f"invalid multiplier: {rule.get('multiplier')}") from exc
-        if multiplier <= 0:
-            raise ValueError("multiplier must be > 0")
+        _positive_finite_rule_number(rule.get("multiplier", 2.0), "multiplier")
 
 
 def build_event_monitor_from_config(config=None, notifier=None) -> Optional[EventMonitor]:

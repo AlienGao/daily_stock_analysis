@@ -82,6 +82,7 @@ def _build_agent_chat_context(
     context = dict(base_context if base_context is not None else request.context or {})
     context.pop("skills", None)
     context.pop("strategies", None)
+    context.pop("analysis_memory_section", None)
     if skills is not None:
         context["skills"] = skills
     report_language = context.get("report_language")
