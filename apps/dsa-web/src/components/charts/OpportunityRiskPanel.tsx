@@ -386,9 +386,9 @@ const OpriskRankTooltip: React.FC<{
         </div>
       )}
       {profitPct != null && (
-        <div className="mb-1" style={{ color: UP }}>
+        <div className="mb-1">
           时段内盈利时段占比{' '}
-          <span className="font-mono">{profitPct.toFixed(1)}%</span>
+          <span className="font-mono" style={{ color: UP }}>{profitPct.toFixed(1)}%</span>
           <span className="ml-1">（盈利 {profitSegs}/{segTotal} 段）</span>
         </div>
       )}
@@ -426,7 +426,8 @@ const OpriskRiseRankingsSection: React.FC<{
   data: OpriskRiseRankingsResponse | null;
   loading: boolean;
   error: string | null;
-}> = ({ data, loading, error }) => {
+  onPick: (item: OpriskRankItem) => void;
+}> = ({ data, loading, error, onPick }) => {
   const topAppearances = useMemo(() => collectOpriskTopAppearances(data), [data]);
   const topAppearanceByKey = useMemo(
     () => new Map(topAppearances.map((a) => [a.key, a])),
@@ -443,7 +444,7 @@ const OpriskRiseRankingsSection: React.FC<{
           </span>
         )}
       </div>
-      <span className="text-[10px] text-tertiary-text">按上升段累计收益从高到低 · 鼠标移入个股查看收益阶段详情</span>
+      <span className="text-[10px] text-tertiary-text">按上升段累计收益从高到低 · 鼠标移入查看收益阶段详情 · 点击个股叠加到主图（已有叠加则替换）</span>
     </div>
     {data && topAppearances.length > 0 && (
       <div className="mb-2 flex flex-wrap items-center gap-1.5 text-[10px] text-tertiary-text">
@@ -500,8 +501,10 @@ const OpriskRiseRankingsSection: React.FC<{
                                 title={<OpriskRankTooltip item={it} windowLabel={w.label} appearance={appearance} />}
                                 overlayInnerStyle={{ maxHeight: 360, overflowY: 'auto' }}
                               >
-                                <div
-                                  className="flex shrink-0 cursor-default items-center gap-1 rounded border border-white/10 bg-black/30 px-1.5 py-0.5"
+                                <button
+                                  type="button"
+                                  onClick={() => onPick(it)}
+                                  className="flex shrink-0 cursor-pointer items-center gap-1 rounded border border-white/10 bg-black/30 px-1.5 py-0.5 text-left"
                                   style={appearance ? OPRISK_TOP_APPEARANCE_STYLES[appearance.rank - 1] : undefined}
                                 >
                                   <span className="font-mono text-[9px] text-tertiary-text">{i + 1}</span>
@@ -512,7 +515,7 @@ const OpriskRiseRankingsSection: React.FC<{
                                   <span className={`rounded px-0.5 text-[9px] ${it.market === 'HK' ? 'bg-purple-500/20 text-purple-300' : 'bg-sky-500/20 text-sky-300'}`}>
                                     {it.market === 'HK' ? '港' : 'A'}
                                   </span>
-                                </div>
+                                </button>
                               </Tooltip>
                               );
                             })}
@@ -543,8 +546,8 @@ const OpportunityRiskPanel: React.FC = () => {
   const [range, setRange] = useState<RangeKey>('1y');
   const [board, setBoard] = useState<KdjBoard>('all');
   const [legendSelected, setLegendSelected] = useState<Record<string, boolean>>({});
-  // 段统计/背景展示模式：上升 / 下降（控制统计卡口径与背景框）
-  const [segMode, setSegMode] = useState<'rise' | 'fall'>('rise');
+  // 只展示风险上升段（风险下降切换已移除）
+  const [segMode] = useState<'rise' | 'fall'>('rise');
   // 手动拖动 dataZoom 后的实际显示窗口（按日期保存，切换板块时保持同一时间范围；null=跟随预设 range）
   const [zoomRange, setZoomRange] = useState<{ start: string; end: string } | null>(null);
   // 各板块数据缓存（后端另有 30 分钟缓存，切换秒回）
@@ -1556,21 +1559,6 @@ const OpportunityRiskPanel: React.FC = () => {
               {stockError && <span className="text-[11px]" style={{ color: UP }}>{stockError}</span>}
             </div>
             <div className="flex items-center gap-2">
-              {/* 段展示模式：控制背景框 + 统计卡口径 */}
-              <div className="flex items-center gap-1 rounded-md border border-white/10 bg-black/20 p-0.5 text-xs">
-                <span className="px-1 text-tertiary-text">风险</span>
-                {([['rise', '上升'], ['fall', '下降']] as const).map(([k, label]) => (
-                  <button
-                    key={k}
-                    type="button"
-                    onClick={() => setSegMode(k)}
-                    className={`rounded px-2 py-0.5 ${segMode === k ? 'bg-white/15 font-medium text-foreground' : 'text-secondary-text hover:text-foreground'}`}
-                    title={k === 'rise' ? '统计/展示风险上升段' : '统计/展示风险下降段'}
-                  >
-                    {label}
-                  </button>
-                ))}
-              </div>
               <div className="flex items-center gap-1 rounded-md border border-white/10 bg-black/20 p-0.5 text-xs">
                 {RANGE_KEYS.map((k) => (
                   <button
@@ -1645,6 +1633,7 @@ const OpportunityRiskPanel: React.FC = () => {
         data={opriskRankings}
         loading={opriskRankingsLoading}
         error={opriskRankingsError}
+        onPick={(item) => void loadStock(item.code, item.market)}
       />
       {/* 收藏抽屉：由右侧固定悬浮图标打开 */}
       <Drawer
@@ -1657,8 +1646,7 @@ const OpportunityRiskPanel: React.FC = () => {
       >
         <div className="flex flex-col gap-2">
           <div className="text-[11px] leading-4 text-tertiary-text">
-            收益口径：各板块风险曲线 3 日平滑 → 之字转折分段（≥2pct）→ 段内首末收盘复利。
-            展示跟随主图「风险」开关：<span style={{ color: UP }}>上升</span>=上升段收益，<span style={{ color: DOWN }}>下降</span>=下降段收益；
+            收益口径：各板块风险曲线 3 日平滑 → 之字转折分段（≥2pct）→ 段内首末收盘复利；仅统计风险上升段。
             期间范围与主图展示区间同步：{pts[effStart]?.date ?? '--'} ~ {pts[effEnd]?.date ?? '--'}，拖动底部滚动条或切换时间范围自动重算。
             <span style={{ color: GOLD }}>★</span> 标记该个股{segMode === 'fall' ? '下降' : '上升'}段收益最高的板块模式。
             亏损时段 = 各板块当前分段模式（{segMode === 'fall' ? '下降' : '上升'}段）中个股段收益为负的时段数，与主图卡片口径一致；下方红字为盈利时段占比（盈利时段数 / 个股总时段）。默认按亏损时段占个股总时段比例低者优先，占比相同按三板块{segMode === 'fall' ? '下降' : '上升'}段收益均值降序。

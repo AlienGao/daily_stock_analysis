@@ -169,3 +169,53 @@ describe('上升段累计收益排行出现次数统计', () => {
 
   });
 });
+
+describe('上升段累计收益排行点击叠加', () => {
+  it('点击排行个股叠加到主图；已有叠加时用新点击的标的替换', async () => {
+    apiMocks.fetchKdjBreadth.mockResolvedValue(allResponse);
+    apiMocks.fetchOpriskRiseRankings.mockResolvedValue({
+      latest_date: DATES[DATES.length - 1],
+      limit_a: 10,
+      limit_hk: 5,
+      boards: [{
+        board: 'all',
+        label: '全市场',
+        windows: [{
+          key: '1y',
+          label: '1年',
+          start: DATES[0],
+          end: DATES[DATES.length - 1],
+          items: [
+            { code: '600519', name: '贵州茅台', market: 'A', pct: 1, days: 1, segs_total: 1, segments: [] },
+            { code: '000001', name: '平安银行', market: 'A', pct: 2, days: 1, segs_total: 1, segments: [] },
+          ],
+        }],
+      }],
+    });
+    apiMocks.fetchStockPeriodSeries.mockImplementation(async (code: string) => ({
+      code,
+      name: code === '600519' ? '贵州茅台' : '平安银行',
+      market: 'A' as const,
+      points: [
+        { date: DATES[0], close: 1 },
+        { date: DATES[DATES.length - 1], close: 2 },
+      ],
+    }));
+
+    render(<OpportunityRiskPanel />);
+
+    const maotaiButton = await screen.findByRole('button', { name: /贵州茅台/ });
+    await act(async () => {
+      fireEvent.click(maotaiButton);
+    });
+    expect(apiMocks.fetchStockPeriodSeries).toHaveBeenLastCalledWith('600519', DATES[0], DATES[DATES.length - 1], 'A');
+    expect(await screen.findByDisplayValue('贵州茅台')).toBeInTheDocument();
+
+    const pinganButton = await screen.findByRole('button', { name: /平安银行/ });
+    await act(async () => {
+      fireEvent.click(pinganButton);
+    });
+    expect(apiMocks.fetchStockPeriodSeries).toHaveBeenLastCalledWith('000001', DATES[0], DATES[DATES.length - 1], 'A');
+    expect(await screen.findByDisplayValue('平安银行')).toBeInTheDocument();
+  });
+});
