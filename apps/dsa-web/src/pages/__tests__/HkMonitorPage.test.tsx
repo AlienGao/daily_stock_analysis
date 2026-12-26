@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest';
 import type { HkStockListItem } from '../../api/hkMonitor';
 import { calcBollBandWidthPct, compareBollBandWidth } from '../../utils/hkBollBandwidth';
 import { filterRecentDrawdowns, filterRecentGains } from '../../utils/hkMonitorDrawdown';
-import { mergeHkRealtimeBollPicks, mergeHkRealtimeItems } from '../../utils/hkMonitorRealtime';
+import { mergeHkRealtimeBollPicks, mergeHkRealtimeItems, resolveHkRealtimePriceDate } from '../../utils/hkMonitorRealtime';
 import { sortHkItemsByPctChangeDesc } from '../../utils/hkMonitorSort';
 
 const stock = (
@@ -247,5 +247,43 @@ describe('港股通分钟行情刷新', () => {
     });
 
     expect(updated.close).toBe(14.92);
+  });
+});
+
+describe('港股通表头数据日期', () => {
+  it('盘中使用分钟快照日期', () => {
+    expect(resolveHkRealtimePriceDate(
+      '20261224',
+      '20261225',
+      [{ latest_price: 510, bar_time: '2026-12-25 10:30:00' }],
+      { marketOpen: true, listTradeDate: '20261224' },
+    )).toBe('20261225');
+  });
+
+  it('盘后日线已含当日收盘时使用日线日期', () => {
+    expect(resolveHkRealtimePriceDate(
+      '20261224',
+      '20261224',
+      [{ latest_price: 510, bar_time: '2026-12-24 15:59:00' }],
+      { marketOpen: false, listTradeDate: '20261224' },
+    )).toBe('20261224');
+  });
+
+  it('盘后日线滞后时使用分钟快照日期', () => {
+    expect(resolveHkRealtimePriceDate(
+      '20261224',
+      '20261225',
+      [{ latest_price: 510, bar_time: '2026-12-25 15:59:00' }],
+      { marketOpen: false, listTradeDate: '20261224' },
+    )).toBe('20261225');
+  });
+
+  it('无实时行情时回退日线日期', () => {
+    expect(resolveHkRealtimePriceDate(
+      '20261224',
+      '20261226',
+      [],
+      { marketOpen: false, listTradeDate: '20261224' },
+    )).toBe('20261224');
   });
 });

@@ -10097,6 +10097,8 @@ class DatabaseManager(metaclass=_DatabaseManagerMeta):
         """
         from datetime import timedelta
         cutoff = datetime.now().date() - timedelta(days=retention_years * 365)
+        from src.history_retention import clamp_cleanup_cutoff
+        cutoff = clamp_cleanup_cutoff(cutoff)
         cutoff_str = cutoff.strftime("%Y%m%d")
 
         # (表名, 日期列名, 参数值, param_name)

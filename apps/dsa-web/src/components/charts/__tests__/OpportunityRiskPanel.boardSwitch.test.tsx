@@ -1,0 +1,136 @@
+import { act, fireEvent, render, screen } from '@testing-library/react';
+import { beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
+import type { KdjBreadthPoint, KdjBreadthResponse } from '../../../api/publicFund';
+
+const apiMocks = vi.hoisted(() => ({
+  fetchKdjBreadth: vi.fn(),
+  fetchStockPeriodSeries: vi.fn(),
+  fetchTopMovers: vi.fn(),
+  searchOverlaySymbols: vi.fn(),
+}));
+
+vi.mock('../../../api/publicFund', () => apiMocks);
+
+const echartsMocks = vi.hoisted(() => {
+  const chart = {
+    setOption: vi.fn(),
+    on: vi.fn(),
+    resize: vi.fn(),
+    getOption: vi.fn(() => ({ dataZoom: [{}], xAxis: [{ data: [] }] })),
+  };
+  return {
+    chart,
+    use: vi.fn(),
+    init: vi.fn(() => chart),
+    getInstanceByDom: vi.fn(() => null),
+  };
+});
+
+vi.mock('echarts/core', () => echartsMocks);
+vi.mock('echarts/charts', () => ({ LineChart: {} }));
+vi.mock('echarts/components', () => ({
+  GridComponent: {},
+  DataZoomComponent: {},
+  TooltipComponent: {},
+  LegendComponent: {},
+  MarkAreaComponent: {},
+  MarkPointComponent: {},
+}));
+vi.mock('echarts/renderers', () => ({ CanvasRenderer: {} }));
+
+import OpportunityRiskPanel from '../OpportunityRiskPanel';
+
+const DATES = ['2026-12-20', '2026-12-21', '2026-12-22', '2026-12-23', '2026-12-24', '2026-12-25'];
+const OVER_PCT = [1, 1, 1, 4, 4, 4];
+
+function makePoint(date: string, overPct: number, shClose: number): KdjBreadthPoint {
+  return {
+    date,
+    over_pct: overPct,
+    under_pct: 1,
+    over_pctile_1y: null,
+    under_pctile_1y: null,
+    over_n: 1,
+    under_n: 1,
+    stock_n: 100,
+    sh_close: shClose,
+    sh_pct: 0,
+    cyb_close: null,
+  };
+}
+
+function makeBreadth(board: string, shClose: number[]): KdjBreadthResponse {
+  return {
+    latest_date: DATES[DATES.length - 1],
+    stock_n: 100,
+    market_state: '中性',
+    rating: '逢低布局',
+    score: 50,
+    note: board,
+    points: DATES.map((date, i) => makePoint(date, OVER_PCT[i], shClose[i])),
+  };
+}
+
+const allResponse = makeBreadth('all', [100, 100, 100, 110, 110, 110]); // 上升段 +10%
+const cybResponse = makeBreadth('cyb', [200, 200, 200, 250, 250, 250]); // 上升段 +25%
+
+beforeAll(() => {
+  Object.defineProperty(window, 'matchMedia', {
+    writable: true,
+    value: (query: string) => ({
+      matches: false,
+      media: query,
+      onchange: null,
+      addListener: vi.fn(),
+      removeListener: vi.fn(),
+      addEventListener: vi.fn(),
+      removeEventListener: vi.fn(),
+      dispatchEvent: vi.fn(),
+    }),
+  });
+  class ResizeObserverMock {
+    observe() {}
+    unobserve() {}
+    disconnect() {}
+  }
+  vi.stubGlobal('ResizeObserver', ResizeObserverMock);
+});
+
+beforeEach(() => {
+  vi.clearAllMocks();
+  localStorage.clear();
+  echartsMocks.getInstanceByDom.mockReturnValue(null);
+  echartsMocks.init.mockReturnValue(echartsMocks.chart);
+});
+
+describe('机会风险面板板块切换', () => {
+  it('新板块数据未回来前不再沿用旧板块数据展示统计卡', async () => {
+    let resolveCyb!: (value: KdjBreadthResponse) => void;
+    apiMocks.fetchKdjBreadth.mockImplementation((board: string) => {
+      if (board === 'all') return Promise.resolve(allResponse);
+      return new Promise<KdjBreadthResponse>((resolve) => { resolveCyb = resolve; });
+    });
+
+    const view = render(<OpportunityRiskPanel />);
+
+    // 初始（全市场）展示 10% 的上升段指数累计涨幅
+    expect(await screen.findByText('上升段指数累计涨幅')).toBeInTheDocument();
+    expect(screen.getByText('+10.00%')).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('button', { name: '创业板' }));
+
+    // 新板块 data 仍在加载：不能继续用全市场的 +10.00% 冒充创业板口径
+    expect(screen.queryByText('上升段指数累计涨幅')).not.toBeInTheDocument();
+    expect(screen.getAllByText(/计算中/).length).toBeGreaterThan(0);
+
+    await act(async () => {
+      resolveCyb(cybResponse);
+    });
+
+    // 创业板数据到达后再展示对应口径的累计涨幅
+    expect(await screen.findByText('上升段指数累计涨幅')).toBeInTheDocument();
+    expect(screen.getByText('+25.00%')).toBeInTheDocument();
+    expect(screen.queryByText('+10.00%')).not.toBeInTheDocument();
+    view.unmount();
+  });
+});

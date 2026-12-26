@@ -515,12 +515,12 @@ def test_cleanup_old_minute_bars_keeps_recent_trading_days():
 
     result = service.cleanup_old_minute_bars()
 
-    assert result["retention_days"] == 5
-    assert result["kept_dates"] == ["20260918", "20260917", "20260916", "20260915", "20260912"]
-    assert result["removed_dates"] == ["20260911", "20260910"]
+    assert result["retention_days"] == 3
+    assert result["kept_dates"] == ["20260918", "20260917", "20260916"]
+    assert result["removed_dates"] == ["20260915", "20260912", "20260911", "20260910"]
     assert result["deleted_rows"] == 435600
     db.delete_hk_ggt_minute_bars_except_dates.assert_called_once_with(
-        ["20260918", "20260917", "20260916", "20260915", "20260912"]
+        ["20260918", "20260917", "20260916"]
     )
 
 

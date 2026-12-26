@@ -80,9 +80,19 @@ def compute_stock_kdj_signals(
         """).bindparams(bindparam("codes", expanding=True))
         params["codes"] = clean_codes
     df = pd.read_sql(stmt, connection, params=params, parse_dates=["date"])
-    if df.empty:
+    return compute_stock_kdj_signals_from_frame(df)
+
+
+def compute_stock_kdj_signals_from_frame(df: pd.DataFrame) -> pd.DataFrame:
+    """从含 code/date/close/high/low 的日线 DataFrame 计算逐日信号。
+
+    调用方需保证 OHLC 为正价、同一标的按日期升序。返回 _COLS 列，
+    仅保留 k 有效的行（≥9 个交易日历史）。
+    """
+    if df is None or df.empty:
         return pd.DataFrame(columns=_COLS)
 
+    df = df.reset_index(drop=True)
     g = df.groupby("code", sort=False)
     low9 = g["low"].transform(lambda x: x.rolling(9, min_periods=9).min())
     high9 = g["high"].transform(lambda x: x.rolling(9, min_periods=9).max())
@@ -97,8 +107,8 @@ def compute_stock_kdj_signals(
 
     # 连涨/连跌天数（平盘清零；分组块内连续计数）
     prev_close = g["close"].transform(lambda x: x.shift(1))
-    s = np.sign(df["close"] - prev_close).fillna(0)
-    blk = (s != s.groupby(df["code"]).shift(1)).groupby(df["code"]).cumsum()
+    direction = np.sign(df["close"] - prev_close).fillna(0)
+    blk = (direction != direction.groupby(df["code"]).shift(1)).groupby(df["code"]).cumsum()
     run = df.groupby([df["code"], blk]).cumcount() + 1
 
     out = pd.DataFrame({
@@ -113,8 +123,8 @@ def compute_stock_kdj_signals(
         "bias20": (df["close"] - ma20) / ma20 * 100,
         "dist_high60": (df["close"] - hh60) / hh60 * 100,
         "dist_low60": (df["close"] - ll60) / ll60 * 100,
-        "up_streak": np.where(s > 0, run, 0),
-        "down_streak": np.where(s < 0, run, 0),
+        "up_streak": np.where(direction > 0, run, 0),
+        "down_streak": np.where(direction < 0, run, 0),
     })
     out = out[out["k"].notna()].reset_index(drop=True)
     return out

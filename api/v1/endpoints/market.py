@@ -1574,6 +1574,7 @@ def get_risk_breadth() -> RiskBreadthResponse:
 _KDJ_CACHE: dict = {}  # key: 最新表日期 → (时间戳, KdjBreadthResponse)
 _KDJ_CACHE_TTL = 1800  # 秒
 _KDJ_WINDOW_DAYS = 130  # 增量窗口缓冲（KDJ ewm 收敛预热）
+_KDJ_HISTORY_START = "2020-01-02"  # 机会风险曲线最早展示日（往前 130 天为 KDJ 预热窗口）
 _KDJ_NOTE = "KDJ(9,3,3)；统计范围为沪深 A 股（不含北交所）；风险值=K>75且D>75超买占比，机会值=K<15且D<15超卖占比；分母为当日有效样本（停牌/无效行情不计入）；3%-5%为常态波动区间"
 
 
@@ -1646,14 +1647,17 @@ def get_kdj_breadth(
                           fields="trade_date,close")
     cyb_close = {str(r.trade_date): float(r.close) for r in cyb.itertuples() if r.close is not None}
 
-    # 增量补算缺失日期 + 修复已落库的残缺日期（指数日历内、2023 起与已回填范围一致）。
+    # 增量补算缺失日期 + 修复已落库的残缺日期（指数日历内、自 _KDJ_HISTORY_START 起）。
     # 只写入原始行情覆盖充分的日期，避免 stock_daily 分批落库时把盘中残缺快照固化。
     with db.get_session() as session:
         conn = session.connection()
-        raw_counts = load_market_stock_counts(conn, "2022-12-01")
+        raw_counts = load_market_stock_counts(
+            conn,
+            (date.fromisoformat(_KDJ_HISTORY_START) - _timedelta(days=_KDJ_WINDOW_DAYS)).isoformat(),
+        )
         session.commit()
     have = {r.date for r in rows}
-    all_dates = {d for d in raw_counts if d >= "2023-01-01" and d in sh_days}
+    all_dates = {d for d in raw_counts if d >= _KDJ_HISTORY_START and d in sh_days}
     missing = all_dates - have
     incomplete = find_incomplete_kdj_dates([(r.date, r.stock_n) for r in rows], raw_counts)
     candidates = (missing | incomplete) & sh_days
@@ -1769,7 +1773,7 @@ def _board_kdj_breadth(board: str) -> KdjBreadthResponse:
 def _board_kdj_breadth_uncached(board: str) -> KdjBreadthResponse:
     """创业板/科创板成分股 KDJ 超买/超卖占比（实时计算，缓存 30 分钟）。
 
-    序列起点与 market_kdj_daily 对齐（约 2023-01，win_start 前推预热窗口）；
+    序列起点与 market_kdj_daily 对齐（自 _KDJ_HISTORY_START 起，win_start 前推预热窗口）；
     叠画对应板块指数（创业板指 / 科创50），sh_close/sh_pct 字段承载该指数。
     """
     import bisect as _bisect
@@ -1805,14 +1809,14 @@ def _board_kdj_breadth_uncached(board: str) -> KdjBreadthResponse:
     api = TushareFetcher.get_instance()._api
     if api is None:
         raise HTTPException(status_code=500, detail={"error": "internal_error", "message": "Tushare API 未初始化"})
-    idx = api.index_daily(ts_code=meta["index_code"], start_date="20221001", end_date="20261231",
+    idx = api.index_daily(ts_code=meta["index_code"], start_date="20190101", end_date="20261231",
                           fields="trade_date,close")
     idx_close = {str(r.trade_date): float(r.close) for r in idx.itertuples() if r.close is not None}
     idx_dates = sorted(idx_close)
     idx_ret = {d: (idx_close[d] / idx_close[pv] - 1) * 100 for pv, d in zip(idx_dates, idx_dates[1:])}
 
-    # 序列起点对齐 market_kdj_daily（2023-01 起），前置预热窗口供 KDJ ewm 收敛
-    win_start = "2022-11-01"
+    # 序列起点对齐 market_kdj_daily，前置预热窗口供 KDJ ewm 收敛
+    win_start = (date.fromisoformat(_KDJ_HISTORY_START) - _timedelta(days=_KDJ_BOARD_WINDOW_DAYS)).isoformat()
     with db.get_session() as session:
         conn = session.connection()
         agg = compute_kdj_breadth(conn, win_start, latest_str, codes=codes)
@@ -1820,8 +1824,8 @@ def _board_kdj_breadth_uncached(board: str) -> KdjBreadthResponse:
     if agg.empty:
         raise HTTPException(status_code=404, detail={"error": "not_found", "message": f"{meta['label']}窗口内无行情数据"})
 
-    # 裁掉预热期，序列起点与 market_kdj_daily（2023-01-03）对齐
-    agg = agg[agg.index >= "2023-01-03"]
+    # 裁掉预热期，序列起点与 market_kdj_daily 对齐
+    agg = agg[agg.index >= _KDJ_HISTORY_START]
     date_list: list[str] = [d.strftime("%Y-%m-%d") if hasattr(d, "strftime") else str(d) for d in agg.index]
     over_by = {d: (float(v) if v == v else None) for d, v in zip(date_list, agg["over_pct"])}
     under_by = {d: (float(v) if v == v else None) for d, v in zip(date_list, agg["under_pct"])}
@@ -5007,11 +5011,17 @@ def get_top_movers(
         """段内首末 ac 复利 → (pct, valid) 两个 Series，截取前 top_limit 名。"""
         prod = _pd.Series(1.0, index=frame["code"].unique())
         valid = _pd.Series(0, index=prod.index)
+        # 先按日期排序，用 searchsorted 取每段切片；避免每段都对全表做布尔过滤
+        # （全量 2020 起约 4M 行 × 70+ 段，逐段全表过滤会超过前端 300s 超时）。
+        by_date = frame.sort_values("date", kind="stable")
+        date_values = by_date["date"].to_numpy()
         for seg_a, seg_b in seg_list:
-            sub = frame[(frame["date"] >= seg_a) & (frame["date"] <= seg_b)]
-            if sub.empty:
+            left = date_values.searchsorted(seg_a, side="left")
+            right = date_values.searchsorted(seg_b, side="right")
+            if left >= right:
                 continue
-            g = sub.groupby("code")["ac"]
+            sub = by_date.iloc[left:right]
+            g = sub.groupby("code", sort=False)["ac"]
             f, l, n = g.first(), g.last(), g.count()
             ok = (f > 0) & (l > 0) & (n > 0)
             ratio = (l[ok] / f[ok])

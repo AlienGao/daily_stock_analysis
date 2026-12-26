@@ -27,6 +27,8 @@ from src.storage import DatabaseManager
 logger = logging.getLogger(__name__)
 
 DEFAULT_LOOKBACK_DAYS = 180
+# KDJ 评分需要 250 个交易日分位窗口 + 60 日指标预热，港股日线读取约 2 年自然日。
+KDJ_SCORE_LOOKBACK_DAYS = 520
 CACHE_TTL_SEC = 300
 RECENT_TRADE_DATE_LIMIT = 5
 
@@ -220,6 +222,62 @@ def _compute_boll(
     return result
 
 
+def _compute_hk_kdj_score_map(
+    batch_bars: Dict[str, List[Any]],
+    latest_trade_date: str,
+) -> Dict[str, Dict[str, Any]]:
+    """基于港股日线 batch 数据计算最新交易日 KDJ 评分/评级。
+
+    复用 A 股 stock_kdj 的信号与评分口径（近 250 交易日自身分位），
+    仅保留最新信号日与市场最新交易日一致的个股。
+    """
+    if not batch_bars or not latest_trade_date:
+        return {}
+    rows: List[Tuple[str, str, float, float, float]] = []
+    for raw_code, bar_list in batch_bars.items():
+        code = _norm_hk_code(raw_code)
+        for bar in bar_list or []:
+            trade_date = str(getattr(bar, "trade_date", "") or "").replace("-", "")[:8]
+            close = _safe_float(getattr(bar, "close", None))
+            high = _safe_float(getattr(bar, "high", None))
+            low = _safe_float(getattr(bar, "low", None))
+            if not trade_date or close is None or high is None or low is None:
+                continue
+            if close <= 0 or high <= 0 or low <= 0:
+                continue
+            rows.append((code, trade_date, close, high, low))
+    if not rows:
+        return {}
+
+    import pandas as pd
+    from src.stock_kdj import (
+        compute_stock_kdj_signals_from_frame,
+        latest_day_pctiles,
+        rating_of,
+    )
+
+    frame = pd.DataFrame(rows, columns=["code", "date", "close", "high", "low"])
+    frame = (
+        frame.sort_values(["code", "date"])
+        .drop_duplicates(["code", "date"], keep="last")
+        .reset_index(drop=True)
+    )
+    signals = compute_stock_kdj_signals_from_frame(frame)
+    if signals.empty:
+        return {}
+
+    scores: Dict[str, Dict[str, Any]] = {}
+    for code, hist in signals.groupby("code", sort=False):
+        last_date = str(hist["date"].iloc[-1]).replace("-", "")[:8]
+        if last_date != latest_trade_date:
+            continue
+        detail = latest_day_pctiles(hist)
+        if not detail:
+            continue
+        score = int(detail["score"])
+        scores[str(code)] = {"score": score, "rating": rating_of(score)}
+    return scores
+
 
 def _fetch_hk_daily_from_sina(ak_module, fetcher, norm_code: str) -> Optional["pd.DataFrame"]:
     """从新浪 stock_hk_daily 获取港股日 K 线（主数据源）。"""
@@ -402,31 +460,39 @@ class HkStockService:
         latest_bars_by_code: Dict[str, Dict[str, Any]] = {}
         recent_trade_dates: List[str] = []
         if latest_trade_date:
-            batch_start = _fmt_date(
-                _parse_yyyymmdd(latest_trade_date) - timedelta(days=DEFAULT_LOOKBACK_DAYS)
-            )
+            latest_dt = _parse_yyyymmdd(latest_trade_date)
+            batch_start = _fmt_date(latest_dt - timedelta(days=KDJ_SCORE_LOOKBACK_DAYS))
+            recent_start = _fmt_date(latest_dt - timedelta(days=DEFAULT_LOOKBACK_DAYS))
             batch_bars = self._db.list_hk_stock_daily_bars_batch(
                 codes,
                 start_date=batch_start,
                 end_date=latest_trade_date,
             )
+            kdj_score_by_code = _compute_hk_kdj_score_map(batch_bars, latest_trade_date)
             recent_trade_dates = sorted(
                 {
                     str(getattr(bar, "trade_date", ""))
                     for bar_list in batch_bars.values()
                     for bar in bar_list
                     if getattr(bar, "trade_date", None)
+                    and str(getattr(bar, "trade_date", "")).replace("-", "")[:8] >= recent_start
                 },
                 reverse=True,
             )[:RECENT_TRADE_DATE_LIMIT]
             for code, bar_list in batch_bars.items():
                 if not bar_list:
                     continue
+                recent_bars = [
+                    bar for bar in bar_list
+                    if str(getattr(bar, "trade_date", "") or "").replace("-", "")[:8] >= recent_start
+                ]
                 latest_bar = bar_list[-1]
                 if latest_bar.trade_date == latest_trade_date:
+                    if not recent_bars:
+                        recent_bars = [latest_bar]
                     pct_change = None
                     prev_close = None
-                    for pb in reversed(bar_list[:-1]):
+                    for pb in reversed(recent_bars[:-1]):
                         if pb.close is not None and pb.close > 0:
                             prev_close = pb.close
                             break
@@ -439,7 +505,7 @@ class HkStockService:
                     if entry["pct_change"] is None:
                         entry["pct_change"] = _safe_float(latest_bar.pct_chg)
                     dated_closes = []
-                    for bar in bar_list:
+                    for bar in recent_bars:
                         close = _safe_float(getattr(bar, "close", None))
                         if close is not None and close > 0:
                             dated_closes.append((bar.trade_date, close))
@@ -477,6 +543,10 @@ class HkStockService:
                             "boll_upper_dist_pct": _band_distance_pct(close, upper),
                             "boll_lower_dist_pct": _band_distance_pct(close, lower),
                         })
+                    kdj = kdj_score_by_code.get(_norm_hk_code(code))
+                    if kdj:
+                        entry["kdj_score"] = kdj["score"]
+                        entry["kdj_rating"] = kdj["rating"]
                     try:
                         import pandas as _pd
                         from src.etf_flow_indicators import (
@@ -493,7 +563,7 @@ class HkStockService:
                                 "close": _safe_float(getattr(bar, "close", None)),
                                 "volume": _safe_float(getattr(bar, "volume", None)),
                             }
-                            for bar in bar_list
+                            for bar in recent_bars
                             if _safe_float(getattr(bar, "close", None)) is not None
                         ]
                         if signal_rows:
@@ -541,6 +611,8 @@ class HkStockService:
                         "latest_consecutive_gain_start_date",
                         "latest_consecutive_gain_end_date",
                         "indicator_signals",
+                        "kdj_score",
+                        "kdj_rating",
                     ):
                         d[key] = bar_entry.get(key)
             elif latest_trade_date:
@@ -565,6 +637,8 @@ class HkStockService:
             d.setdefault("latest_consecutive_gain_start_date", None)
             d.setdefault("latest_consecutive_gain_end_date", None)
             d.setdefault("indicator_signals", None)
+            d.setdefault("kdj_score", None)
+            d.setdefault("kdj_rating", None)
             items.append(d)
 
         self._list_cache = {

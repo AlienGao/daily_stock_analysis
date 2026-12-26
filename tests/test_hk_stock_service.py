@@ -1,5 +1,6 @@
 # -*- coding: utf-8 -*-
-from datetime import datetime
+import math
+from datetime import datetime, timedelta
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
@@ -24,6 +25,7 @@ def _bar(
     close: float,
     pct_chg: float | None = None,
     high: float | None = None,
+    low: float | None = None,
     open_: float | None = None,
     volume: float | None = None,
 ):
@@ -32,11 +34,31 @@ def _bar(
         trade_date=trade_date,
         open=open_,
         high=close if high is None else high,
-        low=close,
+        low=close if low is None else low,
         close=close,
         volume=volume,
         pct_chg=pct_chg,
     )
+
+
+def _kdj_bars(count: int, latest: str = "20260510"):
+    latest_dt = datetime.strptime(latest, "%Y%m%d").date()
+    start = latest_dt - timedelta(days=count - 1)
+    bars = []
+    for i in range(count):
+        trade_date = (start + timedelta(days=i)).strftime("%Y%m%d")
+        close = round(100 + 12 * math.sin(i / 7.0) + i * 0.25, 2)
+        bars.append(
+            _bar(
+                trade_date,
+                close,
+                high=round(close + 1.5, 2),
+                low=round(close - 1.5, 2),
+                open_=round(close - 0.5, 2),
+                volume=1000.0 + i,
+            )
+        )
+    return bars
 
 
 def test_list_components_uses_latest_market_trade_date_pct_change():
@@ -158,6 +180,44 @@ def test_list_components_includes_latest_indicator_signals():
     assert [s["key"] for s in signals["items"]] == ["macd", "obv", "kdj", "rsi", "ma"]
     assert all(s["passed"] is True for s in signals["items"])
     assert by_code["09988"]["indicator_signals"] is None
+
+
+def test_list_components_includes_latest_kdj_score_and_rating():
+    db = MagicMock()
+    latest = "20260510"
+    db.get_latest_hk_ggt_trade_date.return_value = latest
+    db.list_hk_ggt_components.return_value = [
+        _component("00700", "腾讯控股"),
+        _component("09988", "阿里巴巴"),
+        _component("00005", "汇丰控股"),
+    ]
+    db.batch_get_latest_hk_stock_daily_trade_date.return_value = {
+        "00700": latest,
+        "09988": "20260509",
+        "00005": latest,
+    }
+    db.batch_get_hk_stock_all_time_high.return_value = {}
+    full_bars = _kdj_bars(130, latest)
+    db.list_hk_stock_daily_bars_batch.return_value = {
+        "00700": full_bars,
+        "09988": full_bars[:-1],
+        "00005": _kdj_bars(30, latest),
+    }
+
+    result = HkStockService(db=db).list_components()
+
+    by_code = {item["hk_code"]: item for item in result["items"]}
+    assert by_code["00700"]["kdj_score"] == 36
+    assert by_code["00700"]["kdj_rating"] == "观望"
+    assert by_code["09988"]["kdj_score"] is None
+    assert by_code["09988"]["kdj_rating"] is None
+    assert by_code["00005"]["kdj_score"] is None
+    assert by_code["00005"]["kdj_rating"] is None
+    db.list_hk_stock_daily_bars_batch.assert_called_once_with(
+        ["00700", "09988", "00005"],
+        start_date="20241206",
+        end_date=latest,
+    )
 
 
 def test_list_components_includes_latest_drawdown_from_database_all_time_high():

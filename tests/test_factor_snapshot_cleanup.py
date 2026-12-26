@@ -43,11 +43,12 @@ def test_delete_factor_score_snapshots_before_keeps_cutoff_and_newer_rows():
         DatabaseManager.reset_instance()
 
 
-def test_cleanup_factor_score_snapshots_uses_five_year_cutoff():
+def test_cleanup_factor_score_snapshots_keeps_rows_since_2019():
     db = _make_memory_db()
     try:
-        _add_snapshot(db, "20211225")
-        _add_snapshot(db, "20211226")
+        _add_snapshot(db, "20181231")
+        _add_snapshot(db, "20190101")
+        _add_snapshot(db, "20261225")
 
         with patch("src.storage.DatabaseManager", return_value=db):
             deleted = scanner.cleanup_factor_score_snapshots(today="20261226")
@@ -55,7 +56,7 @@ def test_cleanup_factor_score_snapshots_uses_five_year_cutoff():
         assert deleted == 1
         with db.session_scope() as session:
             remaining = [row.trade_date for row in session.query(FactorScoreSnapshot).all()]
-        assert remaining == ["20211226"]
+        assert sorted(remaining) == ["20190101", "20261225"]
     finally:
         DatabaseManager.reset_instance()
 

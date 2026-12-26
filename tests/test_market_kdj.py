@@ -360,3 +360,8 @@ def test_index_risk_curve_excludes_bse_suffix_and_partial_latest_date(tmp_path, 
     # 残缺末日不应按单只上涨股算出 100%，应沿用前一完整交易日
     assert last.risk == prev.risk
     assert last.risk != 100.0
+
+
+def test_kdj_history_start_covers_2020():
+    """机会风险 KDJ 曲线从 2020-01-02 起展示（2019-08 起为 KDJ 预热）。"""
+    assert market_endpoint._KDJ_HISTORY_START == "2020-01-02"

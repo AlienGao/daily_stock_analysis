@@ -20,7 +20,7 @@ import {
 } from '../api/hkMonitor';
 import { calcBollBandWidthPct, compareBollBandWidth } from '../utils/hkBollBandwidth';
 import { filterRecentDrawdowns, filterRecentGains } from '../utils/hkMonitorDrawdown';
-import { mergeHkRealtimeBollPicks, mergeHkRealtimeItems } from '../utils/hkMonitorRealtime';
+import { mergeHkRealtimeBollPicks, mergeHkRealtimeItems, resolveHkRealtimePriceDate } from '../utils/hkMonitorRealtime';
 import { sortHkItemsByPctChangeDesc } from '../utils/hkMonitorSort';
 
 const fmtPct = (v?: number | null) => {
@@ -58,6 +58,24 @@ const pctColor = (v?: number | null) => {
   return v >= 0 ? 'text-red-400' : 'text-emerald-400';
 };
 
+const kdjScoreColor = (v: number) => (
+  v >= 70 ? '#22c55e' : v >= 50 ? '#eab308' : v >= 30 ? '#f97316' : '#ef4444'
+);
+
+const kdjRatingColor = (v: string) => (
+  v === '积极参与' ? '#22c55e' : v === '逢低布局' ? '#eab308' : v === '观望' ? '#f97316' : '#ef4444'
+);
+
+const compareNullableScore = (
+  a: number | null | undefined,
+  b: number | null | undefined,
+  sortOrder?: SortOrder | null,
+) => {
+  if (a == null) return b == null ? 0 : sortOrder === 'descend' ? -1 : 1;
+  if (b == null) return sortOrder === 'descend' ? 1 : -1;
+  return a - b;
+};
+
 const fmtPrice = (v?: number | null) => (v == null || Number.isNaN(v) ? '--' : v.toFixed(3));
 const minuteLabel = (v?: string | null) => (v && v.length >= 16 ? v.slice(11, 16) : '--');
 
@@ -70,6 +88,22 @@ const fullDateLabel = (v?: string | null) => {
   const normalized = v ? String(v).replaceAll('-', '') : '';
   return /^\d{8}$/.test(normalized) ? `${normalized.slice(0, 4)}-${normalized.slice(4, 6)}-${normalized.slice(6, 8)}` : '--';
 };
+
+const datedColumnTitle = (
+  title: React.ReactNode,
+  date?: string | null,
+  options?: { align?: 'center' | 'right'; titleAttr?: string },
+) => (
+  <span
+    className={`flex flex-col leading-tight ${options?.align === 'right' ? 'items-end' : 'items-center'}`}
+    title={options?.titleAttr}
+  >
+    <span className="whitespace-nowrap">{title}</span>
+    <span className="mt-0.5 whitespace-nowrap font-mono text-[10px] font-normal leading-none tabular-nums text-tertiary-text">
+      {fullDateLabel(date)}
+    </span>
+  </span>
+);
 
 const calcDistPct = (price?: number | null, band?: number | null) => {
   if (price == null || band == null || !Number.isFinite(price) || !Number.isFinite(band) || band <= 0) return null;
@@ -607,6 +641,8 @@ const ExpandPanel: React.FC<{
 const HkMonitorPage: React.FC = () => {
   const [items, setItems] = useState<HkStockListItem[]>([]);
   const [recentTradeDates, setRecentTradeDates] = useState<string[]>([]);
+  const [tradeDate, setTradeDate] = useState<string>('');
+  const [priceTradeDate, setPriceTradeDate] = useState<string>('');
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [expandedKey, setExpandedKey] = useState<string>('');
@@ -688,13 +724,18 @@ const HkMonitorPage: React.FC = () => {
         ]);
       const baseItems = listResp.items ?? [];
       const basePicks = [...(bollResp.upper ?? []), ...(bollResp.mid ?? []), ...(bollResp.lower ?? [])];
+      const listTradeDate = listResp.trade_date || listResp.recent_trade_dates?.[0] || '';
       const mergeOpts = realtimeResp
-        ? { marketOpen: realtimeResp.market_open, listTradeDate: listResp.trade_date }
+        ? { marketOpen: realtimeResp.market_open, listTradeDate }
         : undefined;
       setItems(sortHkItemsByPctChangeDesc(
         realtimeResp ? mergeHkRealtimeItems(baseItems, realtimeResp.items, mergeOpts) : baseItems,
       ));
       setRecentTradeDates(listResp.recent_trade_dates ?? []);
+      setTradeDate(listTradeDate);
+      setPriceTradeDate(realtimeResp
+        ? resolveHkRealtimePriceDate(listTradeDate, realtimeResp.trade_date, realtimeResp.items, mergeOpts)
+        : listTradeDate);
       if (shouldRefresh) setTableSort({ ...DEFAULT_TABLE_SORT });
       setBollPicks(realtimeResp ? mergeHkRealtimeBollPicks(basePicks, realtimeResp.items, mergeOpts) : basePicks);
       // 日内数据 Tab 下线
@@ -718,12 +759,19 @@ const HkMonitorPage: React.FC = () => {
   const refreshRealtime = useCallback(async () => {
     try {
       const realtimeResp = await hkStockApi.getRealtime();
+      const currentListTradeDate = tradeDate || recentTradeDates[0] || '';
       const mergeOpts = {
         marketOpen: realtimeResp.market_open,
-        listTradeDate: recentTradeDates[0],
+        listTradeDate: currentListTradeDate,
       };
       setItems(current => mergeHkRealtimeItems(current, realtimeResp.items, mergeOpts));
       setBollPicks(current => mergeHkRealtimeBollPicks(current, realtimeResp.items, mergeOpts));
+      setPriceTradeDate(resolveHkRealtimePriceDate(
+        currentListTradeDate,
+        realtimeResp.trade_date,
+        realtimeResp.items,
+        mergeOpts,
+      ));
       // 日内数据 Tab 下线
       // setIntradayDrawdowns(realtimeResp.top_drawdowns ?? []);
       // setMinuteGainers(realtimeResp.top_gainers ?? []);
@@ -735,7 +783,7 @@ const HkMonitorPage: React.FC = () => {
     } catch {
       // Keep the last successful snapshot; the backend polling path is best-effort.
     }
-  }, [recentTradeDates]);
+  }, [recentTradeDates, tradeDate]);
 
   useEffect(() => {
     const interval = window.setInterval(() => {
@@ -761,6 +809,8 @@ const HkMonitorPage: React.FC = () => {
     )));
   }, []);
 
+  const kdjTradeDate = tradeDate || recentTradeDates[0] || '';
+  const priceDisplayTradeDate = priceTradeDate || kdjTradeDate;
   const columns: ColumnsType<HkStockListItem> = useMemo(() => [
     {
       title: <span className="whitespace-nowrap">名称 / 代码</span>,
@@ -773,6 +823,57 @@ const HkMonitorPage: React.FC = () => {
           <span className="mt-0.5 block font-mono text-[11px] text-tertiary-text">{record.hk_code}</span>
         </span>
       ),
+    },
+    {
+      title: datedColumnTitle('最新价', priceDisplayTradeDate),
+      dataIndex: 'latest_price',
+      align: 'center',
+      width: 88,
+      render: (v: number | null) => (
+        <span className="font-mono tabular-nums">{fmtPrice(v)}</span>
+      ),
+    },
+    {
+      title: datedColumnTitle('KDJ评分', kdjTradeDate, {
+        titleAttr: 'KDJ 多信号评分（0-100，近 250 交易日自身分位，与个股全量同口径；历史数据不足时显示 --）',
+      }),
+      dataIndex: 'kdj_score',
+      key: 'kdj_score',
+      align: 'center',
+      width: 104,
+      sorter: (a, b, sortOrder) => compareNullableScore(a.kdj_score, b.kdj_score, sortOrder),
+      sortOrder: tableSort.columnKey === 'kdj_score' ? tableSort.order : null,
+      render: (v?: number | null) => {
+        if (v == null) return <span className="text-xs text-tertiary-text">--</span>;
+        return (
+          <span
+            className="rounded px-1.5 py-0.5 font-mono text-sm font-semibold"
+            style={{ color: kdjScoreColor(v), background: 'rgba(255,255,255,0.06)' }}
+          >
+            {v}
+          </span>
+        );
+      },
+    },
+    {
+      title: datedColumnTitle('评级', kdjTradeDate),
+      dataIndex: 'kdj_rating',
+      key: 'kdj_rating',
+      align: 'center',
+      width: 96,
+      sorter: (a, b, sortOrder) => compareNullableScore(a.kdj_score, b.kdj_score, sortOrder),
+      sortOrder: tableSort.columnKey === 'kdj_rating' ? tableSort.order : null,
+      render: (v?: string | null) => {
+        if (!v) return <span className="text-xs text-tertiary-text">--</span>;
+        return <span className="whitespace-nowrap text-xs font-medium" style={{ color: kdjRatingColor(v) }}>{v}</span>;
+      },
+    },
+    {
+      title: INDICATOR_COLUMN_TITLE,
+      key: 'indicator_signals',
+      align: 'center',
+      width: 98,
+      render: (_v, record) => <IndicatorSignalIcons signals={record.indicator_signals} />,
     },
     {
       title: (
@@ -803,34 +904,18 @@ const HkMonitorPage: React.FC = () => {
         );
       },
     },
-    {
-      title: <span className="whitespace-nowrap">最新价</span>,
-      dataIndex: 'latest_price',
-      align: 'right',
-      width: 75,
-      render: (v: number | null) => (
-        <span className="font-mono tabular-nums">{fmtPrice(v)}</span>
-      ),
-    },
-    {
-      title: INDICATOR_COLUMN_TITLE,
-      key: 'indicator_signals',
-      align: 'center',
-      width: 98,
-      render: (_v, record) => <IndicatorSignalIcons signals={record.indicator_signals} />,
-    },
-    {
-      title: <span className="whitespace-nowrap">距上轨</span>,
-      dataIndex: 'boll_upper_dist_pct',
-      key: 'boll_upper_dist_pct',
-      align: 'right',
-      width: 70,
-      sorter: (a, b) => (a.boll_upper_dist_pct ?? Number.POSITIVE_INFINITY) - (b.boll_upper_dist_pct ?? Number.POSITIVE_INFINITY),
-      sortOrder: tableSort.columnKey === 'boll_upper_dist_pct' ? tableSort.order : null,
-      render: (_v: number | null, record) => (
-        <BollDistanceCell distance={record.boll_upper_dist_pct} bandPrice={record.boll_upper} />
-      ),
-    },
+    // {
+    //   title: <span className="whitespace-nowrap">距上轨</span>,
+    //   dataIndex: 'boll_upper_dist_pct',
+    //   key: 'boll_upper_dist_pct',
+    //   align: 'right',
+    //   width: 70,
+    //   sorter: (a, b) => (a.boll_upper_dist_pct ?? Number.POSITIVE_INFINITY) - (b.boll_upper_dist_pct ?? Number.POSITIVE_INFINITY),
+    //   sortOrder: tableSort.columnKey === 'boll_upper_dist_pct' ? tableSort.order : null,
+    //   render: (_v: number | null, record) => (
+    //     <BollDistanceCell distance={record.boll_upper_dist_pct} bandPrice={record.boll_upper} />
+    //   ),
+    // },
     // {
     //   title: <span className="whitespace-nowrap">距中轨</span>,
     //   dataIndex: 'boll_mid_dist_pct',
@@ -843,34 +928,34 @@ const HkMonitorPage: React.FC = () => {
     //     <BollDistanceCell distance={record.boll_mid_dist_pct} bandPrice={record.boll_mid} />
     //   ),
     // },
-    {
-      title: <span className="whitespace-nowrap">距下轨</span>,
-      dataIndex: 'boll_lower_dist_pct',
-      key: 'boll_lower_dist_pct',
-      align: 'right',
-      width: 70,
-      sorter: (a, b) => (a.boll_lower_dist_pct ?? Number.POSITIVE_INFINITY) - (b.boll_lower_dist_pct ?? Number.POSITIVE_INFINITY),
-      sortOrder: tableSort.columnKey === 'boll_lower_dist_pct' ? tableSort.order : null,
-      render: (_v: number | null, record) => (
-        <BollDistanceCell distance={record.boll_lower_dist_pct} bandPrice={record.boll_lower} />
-      ),
-    },
-    {
-      title: <span className="whitespace-nowrap">轨道宽度</span>,
-      key: 'boll_band_width_pct',
-      align: 'right',
-      width: 75,
-      sorter: compareBollBandWidth,
-      sortOrder: tableSort.columnKey === 'boll_band_width_pct' ? tableSort.order : null,
-      render: (_v, record) => {
-        const widthPct = calcBollBandWidthPct(record);
-        return (
-          <span className="font-mono text-xs tabular-nums text-emerald-400">
-            {widthPct == null ? '--' : `${widthPct.toFixed(2)}%`}
-          </span>
-        );
-      },
-    },
+    // {
+    //   title: <span className="whitespace-nowrap">距下轨</span>,
+    //   dataIndex: 'boll_lower_dist_pct',
+    //   key: 'boll_lower_dist_pct',
+    //   align: 'right',
+    //   width: 70,
+    //   sorter: (a, b) => (a.boll_lower_dist_pct ?? Number.POSITIVE_INFINITY) - (b.boll_lower_dist_pct ?? Number.POSITIVE_INFINITY),
+    //   sortOrder: tableSort.columnKey === 'boll_lower_dist_pct' ? tableSort.order : null,
+    //   render: (_v: number | null, record) => (
+    //     <BollDistanceCell distance={record.boll_lower_dist_pct} bandPrice={record.boll_lower} />
+    //   ),
+    // },
+    // {
+    //   title: <span className="whitespace-nowrap">轨道宽度</span>,
+    //   key: 'boll_band_width_pct',
+    //   align: 'right',
+    //   width: 75,
+    //   sorter: compareBollBandWidth,
+    //   sortOrder: tableSort.columnKey === 'boll_band_width_pct' ? tableSort.order : null,
+    //   render: (_v, record) => {
+    //     const widthPct = calcBollBandWidthPct(record);
+    //     return (
+    //       <span className="font-mono text-xs tabular-nums text-emerald-400">
+    //         {widthPct == null ? '--' : `${widthPct.toFixed(2)}%`}
+    //       </span>
+    //     );
+    //   },
+    // },
     {
       title: <span className="whitespace-nowrap">最高回撤</span>,
       dataIndex: 'drawdown_pct',
@@ -926,18 +1011,18 @@ const HkMonitorPage: React.FC = () => {
       },
     },
     {
-      title: <span className="whitespace-nowrap">涨跌幅</span>,
+      title: datedColumnTitle('涨跌幅', priceDisplayTradeDate, { align: 'right' }),
       dataIndex: 'pct_change',
       key: 'pct_change',
       align: 'right',
-      width: 70,
+      width: 96,
       sorter: (a, b) => (a.pct_change ?? Number.NEGATIVE_INFINITY) - (b.pct_change ?? Number.NEGATIVE_INFINITY),
       sortOrder: tableSort.columnKey === 'pct_change' ? tableSort.order : null,
       render: (v: number | null) => (
         <span className={`whitespace-nowrap font-mono tabular-nums ${pctColor(v)}`}>{fmtPct(v)}</span>
       ),
     },
-  ], [tableSort]);
+  ], [tableSort, kdjTradeDate, priceDisplayTradeDate]);
 
   const handleTableChange = useCallback((
     _pagination: unknown,
@@ -977,7 +1062,7 @@ const HkMonitorPage: React.FC = () => {
             <div className="flex items-center gap-2">
               <h1 className="text-lg font-semibold">港股通监控</h1>
             </div>
-            <p className="mt-1 text-xs text-tertiary-text">成份快照 + 技术指标信号 + 展开日 K 线（BOLL 叠加）· BOLL 推荐三列</p>
+            <p className="mt-1 text-xs text-tertiary-text">成份快照 + 技术指标信号 + KDJ 评分/评级 + 展开日 K 线（BOLL 叠加）· BOLL 推荐三列</p>
           </div>
           <div className="flex items-center gap-2">
             <div className="relative">

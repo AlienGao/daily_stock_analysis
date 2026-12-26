@@ -12,6 +12,13 @@ export type HkRealtimeMergeOptions = {
   listTradeDate?: string;
 };
 
+const normalizeDate = (value?: string | null): string => {
+  const normalized = String(value ?? '').replaceAll('-', '');
+  return /^\d{8}$/.test(normalized) ? normalized : '';
+};
+
+const barDateOf = (barTime?: string | null): string => normalizeDate(barTime?.slice(0, 10));
+
 const preferRealtime = (
   barTime: string | null | undefined,
   opts: HkRealtimeMergeOptions | undefined,
@@ -22,6 +29,34 @@ const preferRealtime = (
   // 仅当日线仍停留在更早交易日时，才用分钟快照补位当日价格。
   if (!barTime || !opts.listTradeDate) return false;
   return barTime.slice(0, 10).replaceAll('-', '') > opts.listTradeDate;
+};
+
+/**
+ * 解析最新价/涨跌幅实际采用的数据日期（YYYYMMDD）。
+ * 盘中或盘后分钟快照补位时返回分钟快照日期，否则返回日线列表日期。
+ */
+export const resolveHkRealtimePriceDate = (
+  baseTradeDate: string | null | undefined,
+  realtimeTradeDate: string | null | undefined,
+  items: readonly Pick<HkStockRealtimeItem, 'latest_price' | 'bar_time'>[],
+  opts?: HkRealtimeMergeOptions,
+): string => {
+  const normalizedBase = normalizeDate(baseTradeDate);
+  const usableItems = items.filter(item => item.latest_price != null && Number.isFinite(item.latest_price));
+  if (!usableItems.length) return normalizedBase;
+
+  const latestBarDate = usableItems.reduce((latest, item) => {
+    const barDate = barDateOf(item.bar_time);
+    return barDate > latest ? barDate : latest;
+  }, '');
+
+  if (!opts || opts.marketOpen) {
+    return latestBarDate || normalizeDate(realtimeTradeDate) || normalizedBase;
+  }
+  const comparisonBase = normalizeDate(opts.listTradeDate) || normalizedBase;
+  return latestBarDate && comparisonBase && latestBarDate > comparisonBase
+    ? latestBarDate
+    : normalizedBase;
 };
 
 export const mergeHkRealtimeItems = (

@@ -240,6 +240,8 @@ class HkStockListItem(BaseModel):
     latest_consecutive_gain_start_date: Optional[str] = None
     latest_consecutive_gain_end_date: Optional[str] = None
     indicator_signals: Optional[StockIndicatorSignals] = None
+    kdj_score: Optional[int] = Field(None, description="KDJ 多信号评分（0-100，与个股全量同口径）")
+    kdj_rating: Optional[str] = Field(None, description="KDJ 评分评级：积极参与/逢低布局/观望/谨慎防御")
 
 
 class HkStockListResponse(BaseModel):

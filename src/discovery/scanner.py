@@ -30,6 +30,7 @@ import requests
 from src.discovery.config import DiscoveryConfig, set_active_config, _load_runtime_state_into
 from src.discovery.engine import StockDiscoveryEngine, is_trading_day
 from src.discovery.factors.base import DiscoveryResult
+from src.history_retention import clamp_cleanup_cutoff
 
 logger = logging.getLogger(__name__)
 
@@ -1054,6 +1055,7 @@ def refresh_margin_detail_postmarket(tushare_fetcher) -> int:
 
         # 清理超 5 年数据
         cutoff = str(int(trade_dates[-1][:4]) - 5) + trade_dates[-1][4:]
+        cutoff = clamp_cleanup_cutoff(cutoff)
         with db.get_session() as sess:
             deleted = sess.execute(
                 _text("DELETE FROM margin_detail WHERE trade_date < :cutoff"),
@@ -1105,6 +1107,7 @@ def refresh_daily_basic_postmarket(tushare_fetcher) -> int:
         # 自动清理超 5 年数据
         from datetime import datetime, timedelta
         cutoff = (datetime.now() - timedelta(days=365 * 5)).strftime("%Y%m%d")
+        cutoff = clamp_cleanup_cutoff(cutoff)
         db.delete_daily_basic_before(cutoff)
 
         return saved
@@ -1299,6 +1302,7 @@ def refresh_hm_detail_postmarket(tushare_fetcher, start: Optional[str] = None) -
 
         # 清理超 5 年数据
         cutoff = str(int(trade_dates[-1][:4]) - 5) + trade_dates[-1][4:]
+        cutoff = clamp_cleanup_cutoff(cutoff)
         with db.get_session() as sess:
             deleted = sess.execute(
                 _text("DELETE FROM hm_detail WHERE trade_date < :cutoff"),
@@ -1397,6 +1401,7 @@ def refresh_adj_factor_postmarket(tushare_fetcher) -> int:
         # 清理超 5 年数据
         from datetime import date as _date_cls, timedelta
         cutoff = (_date_cls.today() - timedelta(days=365 * 5 + 2)).strftime("%Y%m%d")
+        cutoff = clamp_cleanup_cutoff(cutoff)
         with db.get_session() as session:
             from sqlalchemy import text as _text
             deleted = session.execute(
@@ -1481,6 +1486,7 @@ def refresh_cyq_perf_postmarket(tushare_fetcher) -> int:
 
         # 清理超 5 年数据
         cutoff = str(int(trade_dates[-1][:4]) - 5) + trade_dates[-1][4:]
+        cutoff = clamp_cleanup_cutoff(cutoff)
         with db.get_session() as sess:
             deleted = sess.execute(
                 _text("DELETE FROM broker_enrichment_cyq_perf WHERE trade_date < :cutoff"),
@@ -1663,6 +1669,7 @@ def refresh_performance_report_postmarket(akshare_fetcher=None) -> int:
         # 清理超过 5 年的数据
         from datetime import date as _date, timedelta
         cutoff = (_date.today() - timedelta(days=365 * 5 + 2)).strftime("%Y%m%d")
+        cutoff = clamp_cleanup_cutoff(cutoff)
         deleted = db.delete_performance_report_before(cutoff)
         if deleted > 0:
             logger.info("[Scanner] 清理 performance_report < %s: %d 条", cutoff, deleted)
@@ -1705,6 +1712,7 @@ def refresh_repurchase_postmarket(tushare_fetcher=None) -> int:
         # 超出 5 年自动删除
         from sqlalchemy import text as _text
         cutoff = str(int(today.strftime("%Y%m%d")[:4]) - 5) + today.strftime("%m%d")
+        cutoff = clamp_cleanup_cutoff(cutoff)
         with db.get_session() as sess:
             deleted = sess.execute(
                 _text("DELETE FROM repurchase WHERE ann_date < :cutoff"),
@@ -1801,6 +1809,7 @@ def refresh_popularity_postmarket(tushare_fetcher) -> int:
         latest_td = str(out["trade_date"].max())[:8] if not out.empty else ""
         if latest_td:
             cutoff = str(int(latest_td[:4]) - 5) + latest_td[4:]
+            cutoff = clamp_cleanup_cutoff(cutoff)
             with db.get_session() as sess:
                 deleted = sess.execute(
                     _text("DELETE FROM popularity_rank WHERE trade_date < :cutoff"),
@@ -2165,6 +2174,7 @@ def cleanup_factor_score_snapshots(
         if len(anchor) != 8 or not anchor.isdigit():
             raise ValueError(f"invalid trade date: {anchor!r}")
         cutoff = f"{int(anchor[:4]) - retention_years}{anchor[4:]}"
+        cutoff = clamp_cleanup_cutoff(cutoff)
         deleted = DatabaseManager().delete_factor_score_snapshots_before(cutoff)
         if deleted > 0:
             logger.info(

@@ -525,6 +525,8 @@ def delete_old_etf_data(max_years: int = 5) -> int:
     from datetime import datetime
 
     cutoff = (datetime.now().replace(hour=0, minute=0, second=0, microsecond=0) - timedelta(days=int(max_years * 365.25))).strftime("%Y-%m-%d")
+    from src.history_retention import clamp_cleanup_cutoff
+    cutoff = clamp_cleanup_cutoff(cutoff)
     db = DatabaseManager()
     with db.get_session() as session:
         cnt1 = session.execute(delete(EtfDaily).where(EtfDaily.date < cutoff)).rowcount

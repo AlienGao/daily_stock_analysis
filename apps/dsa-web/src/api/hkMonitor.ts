@@ -57,6 +57,8 @@ export type HkStockListItem = {
   latest_price?: number | null;
   pct_change?: number | null;
   indicator_signals?: StockIndicatorSignals | null;
+  kdj_score?: number | null;
+  kdj_rating?: string | null;
   top_a_index?: string | null;
   top_a_index_code?: string | null;
   top_a_index_corr?: number | null;
