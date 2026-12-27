@@ -598,7 +598,6 @@ const OpriskRiseRankingsSection: React.FC<{
                                 key={`${w.key}-${it.market}-${it.code}`}
                                 placement="top"
                                 title={<OpriskRankTooltip item={it} windowLabel={w.label} appearance={appearance} profitTop={profitTop} />}
-                                overlayInnerStyle={{ maxHeight: 360, overflowY: 'auto' }}
                               >
                                 <button
                                   type="button"
