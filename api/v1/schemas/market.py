@@ -1080,9 +1080,24 @@ class OpriskRankBoard(BaseModel):
     windows: List[OpriskRankWindow] = []
 
 
+class OpriskScoreRankItem(BaseModel):
+    """机会风险·个股评分排行入选标的（来自收益榜 + 胜率榜候选池）。"""
+    code: str
+    name: Optional[str] = None
+    market: str = Field(..., description="A / HK")
+    score: float = Field(..., description="KDJ 多信号评分（0-100，与个股全量 / 港股通监控同口径）")
+    return_rank: bool = Field(False, description="是否出现在收益榜")
+    win_rate_rank: bool = Field(False, description="是否出现在胜率榜")
+
+
 class OpriskRiseRankingsResponse(BaseModel):
     latest_date: str
     limit_a: int = 10
     limit_hk: int = 5
     boards: List[OpriskRankBoard] = []
-    snapshot_version: int = Field(1, description="快照结构版本；2 起含 win_rate / win_rate_items")
+    snapshot_version: int = Field(1, description="快照结构版本；3 起含评分排行 score_ranking")
+    score_ranking: List[OpriskScoreRankItem] = Field(
+        default=[], description="个股评分排行：候选池为收益榜 + 胜率榜全部个股，A 股前 5 + 港股前 3"
+    )
+    score_date_a: Optional[str] = None
+    score_date_hk: Optional[str] = None

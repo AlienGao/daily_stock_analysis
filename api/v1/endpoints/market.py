@@ -73,6 +73,7 @@ from api.v1.schemas.market import (
     OpriskRankSegment,
     OpriskRankWindow,
     OpriskRiseRankingsResponse,
+    OpriskScoreRankItem,
     OverlaySymbolItem,
     OverlaySymbolSearchResponse,
     StockKdjRecommendItem,
@@ -3890,8 +3891,8 @@ def get_etf_flow_board(
         raise HTTPException(status_code=503, detail={"error": "no_data",
             "message": "etf_share_size_daily 无数据，请先运行 scripts/backfill_etf_share_size.py"})
 
-    # 数据未完整日（etf_share_size 分批入库）重新拉取，待 Tushare 更新后恢复完整显示
-    _inc = _etf_incomplete_dates(rows)
+    # 未完整日（etf_share_size 分批入库）按本看板纳入的 ETF 分类判定并重拉，待 Tushare 更新后恢复完整显示
+    _inc = _etf_incomplete_dates(rows, classifier=_etf_flow_classify)
     _refetch = [d for d in cal_desc if d in _inc][:3]  # 最近优先，单次最多 3 个
     for d in _refetch:
         _etf_fetch_day(db, api, d)
@@ -3902,7 +3903,7 @@ def get_etf_flow_board(
                 "SELECT ts_code, trade_date, etf_name, total_size FROM etf_share_size_daily "
                 "WHERE trade_date >= :d"), {"d": win_start}).fetchall()
             session.commit()
-        _inc = _etf_incomplete_dates(rows)
+        _inc = _etf_incomplete_dates(rows, classifier=_etf_flow_classify)
 
     size_yi: dict[str, dict[str, float]] = {d: {} for d in cal_asc if d >= win_start}  # date → cat → 亿
     fund_cat: dict[str, str] = {}               # ts_code → 分类
@@ -3922,9 +3923,9 @@ def get_etf_flow_board(
         size_yi.setdefault(d, {})
         size_yi[d][cat] = size_yi[d].get(cat, 0.0) + sz_yi
 
-    # 差值矩阵：当日 - 前一交易日（时间倒序展示，最新在最上）；未完整日整行保留但差值留空
-    # 仅保留有规模数据的交易日，避免未更新日（如当日数据次日才发布）出现全 0 假行
-    date_list = [d for d in show_dates if size_yi.get(d)]
+    # 差值矩阵：当日 - 前一交易日（时间倒序展示，最新在最上）
+    # 仅保留有规模数据且数据完整的交易日；未完整日（如仅部分交易所入库）整行不展示
+    date_list = [d for d in show_dates if size_yi.get(d) and d not in _inc]
 
     # 列序固定（用户指定顺序），不再按成交额动态排序
     cols_sorted = _ETF_FLOW_COLS
@@ -3987,7 +3988,7 @@ def get_etf_flow_board(
                 sh_pct_chg[d_fmt] = round(float(r.pct_chg), 2)
         session.commit()
     # 缺数据的指数（如中证红利）从 Tushare 懒补并落库
-    latest_d = show_dates[-1] if show_dates else win_start
+    latest_d = date_list[-1] if date_list else win_start
     api_ = api
     for c in idx_codes:
         if api_ is None:
@@ -4101,7 +4102,8 @@ def get_etf_flow_board(
     base_resp = EtfFlowBoardResponse(
         cols=cols_sorted + ["汇总"],
         rows=out_rows,
-        note="宽基 ETF 按名称聚合，单元格=当日总规模−前一交易日总规模（亿元）；列按最新交易日成交额降序；红=净流入，绿=净流出",
+        note="宽基 ETF 按名称聚合，单元格=当日总规模−前一交易日总规模（亿元）；列按最新交易日成交额降序；红=净流入，绿=净流出"
+        + ("；数据未完整交易日已隐藏" if any(d in _inc for d in show_dates) else ""),
         cost=cost_map or None,
         sh_close=sh_close or None,
         sh_pct_chg=sh_pct_chg or None,
@@ -4179,48 +4181,30 @@ def get_etf_flow_rank(
             """), vals)
             session.commit()
 
-    # 期末/基准日选择 + 数据完整性防护（etf_share_size 分批入库，最新日可能不完整）
-    end_cand = cal[0]
-    year = end_cand[:4]
-    if period == "5d":
-        target = cal[5] if len(cal) > 5 else cal[-1]
-    elif period == "21d":
-        target = cal[21] if len(cal) > 21 else cal[-1]
-    else:
-        target = next((d for d in cal if d < f"{year}0101"), cal[-1])
-
+    # 期末日选择 + 数据完整性防护：最新交易日数据未完整时回退到最近完整交易日
+    latest_d = cal[0]
     with db.get_session() as session:
         conn = session.connection()
-        have = {str(r.date) for r in conn.execute(
-            text("SELECT DISTINCT trade_date AS date FROM etf_share_size_daily "
-                 "WHERE trade_date IN (:a, :b)"), {"a": target, "b": end_cand}).fetchall()}
+        latest_has = conn.execute(text(
+            "SELECT COUNT(total_size) FROM etf_share_size_daily WHERE trade_date = :d"
+        ), {"d": latest_d}).scalar() or 0
         session.commit()
-    for need_d in (end_cand, target):
-        if need_d not in have:
-            _fetch_day(need_d)
+    if not latest_has:
+        _fetch_day(latest_d)
 
-    with db.get_session() as session:
-        conn = session.connection()
-        cnts = {str(r.trade_date): int(r.n) for r in conn.execute(text(
-            "SELECT trade_date, COUNT(total_size) AS n FROM etf_share_size_daily GROUP BY trade_date"
-        )).fetchall()}
-        session.commit()
-
-    # 偏少交易日重新拉取，待 Tushare 更新后恢复完整（用于期末/基准日选择）
-    _inc_days = sorted(_etf_incomplete_counts(cnts), reverse=True)[:3]
-    for d in _inc_days:
-        _etf_fetch_day(db, api, d)
-    if _inc_days:
+    end_d, _inc_recent = _etf_latest_complete_date(
+        db, cal, refetch=lambda d: _etf_fetch_day(db, api, d),
+        classifier=_etf_flow_classify,
+    )
+    if end_d is None:
+        # 最近窗口全部未完整时，退回库内最新有规模数据的交易日
         with db.get_session() as session:
             conn = session.connection()
-            cnts = {str(r.trade_date): int(r.n) for r in conn.execute(text(
-                "SELECT trade_date, COUNT(total_size) AS n FROM etf_share_size_daily GROUP BY trade_date"
-            )).fetchall()}
+            row = conn.execute(text(
+                "SELECT MAX(trade_date) FROM etf_share_size_daily WHERE total_size IS NOT NULL"
+            )).fetchone()
             session.commit()
-
-    # 区间累计净流入 = 逐日基金级配对差值之和（与资金看板热力表逐行口径一致）
-    # 缺数基金自动跳过：某日缺值不产生该日差值，待 Tushare 补数后自动修正
-    end_d = next((d for d in cal if d in cnts), None)
+        end_d = str(row[0]) if row and row[0] and str(row[0]) in cal else None
     if end_d is None:
         raise HTTPException(status_code=503, detail={"error": "no_data", "message": "无数据日"})
     end_idx = cal.index(end_d)
@@ -4234,11 +4218,23 @@ def get_etf_flow_rank(
         n_seg = max(last_year_idx - end_idx, 1)
     n_seg = min(n_seg, len(cal) - end_idx - 1)
 
+    target_d = cal[end_idx + n_seg]
+    with db.get_session() as session:
+        conn = session.connection()
+        target_has = conn.execute(text(
+            "SELECT 1 FROM etf_share_size_daily WHERE trade_date = :d AND total_size IS NOT NULL LIMIT 1"
+        ), {"d": target_d}).scalar()
+        session.commit()
+    if not target_has:
+        _fetch_day(target_d)
+
+    # 区间累计净流入 = 逐日基金级配对差值之和（与资金看板热力表逐行口径一致）
+    # 缺数基金自动跳过：某日缺值不产生该日差值，待 Tushare 补数后自动修正
     with db.get_session() as session:
         conn = session.connection()
         rows = conn.execute(text(
             "SELECT ts_code, etf_name, trade_date, total_size FROM etf_share_size_daily "
-            "WHERE trade_date >= :d"), {"d": cal[end_idx + n_seg]}).fetchall()
+            "WHERE trade_date >= :d"), {"d": target_d}).fetchall()
         session.commit()
 
     fund_cat: dict[str, str] = {}               # ts_code → 分类
@@ -4256,6 +4252,8 @@ def get_etf_flow_rank(
     seg_dates = cal[end_idx:end_idx + n_seg + 1]
     for i in range(len(seg_dates) - 1):
         d, pd = seg_dates[i], seg_dates[i + 1]
+        if d in _inc_recent or pd in _inc_recent:
+            continue
         for code, c in fund_cat.items():
             a = fund_sz.get(code, {}).get(pd)
             b = fund_sz.get(code, {}).get(d)
@@ -4344,16 +4342,60 @@ def _etf_incomplete_counts(cnts: dict[str, int]) -> set[str]:
     return inc
 
 
-def _etf_incomplete_dates(rows) -> set:
-    """etf_share_size 分批入库：当日有效规模条数较相邻交易日明显偏少视为未完整（QDII 更新更慢）。"""
+_ETF_INCOMPLETE_RECENT_DAYS = 20
+_ETF_MISSING_SIZE_RATIO = 0.01
+
+
+def _etf_incomplete_dates(
+    rows,
+    *,
+    recent_days: int = _ETF_INCOMPLETE_RECENT_DAYS,
+    classifier=None,
+) -> set:
+    """判定 etf_share_size 未完整日（可按看板纳入的 ETF 分类分别判定）。
+
+    除沿用「有效条数较前一日骤降 5%」外，再检查最近交易日中前一日有规模、
+    当日却缺失的基金：缺失规模合计占前一日总规模 1% 以上才视为未完整。
+    少量小规模基金（如零规模货币 ETF）缺失不会触发隐藏。
+    classifier 为 None 时统计全部基金；传入分类函数后仅统计该看板纳入的基金。
+    """
+    all_dates = sorted({str(r.trade_date) for r in rows})
+    if not all_dates:
+        return set()
+    recent = set(all_dates[-(recent_days + 1):])
     cnt: dict[str, int] = {}
+    sizes: dict[str, dict[str, float]] = {}
     for r in rows:
+        if r.total_size is None:
+            continue
+        if classifier is not None and classifier(getattr(r, "etf_name", None)) is None:
+            continue
         d = str(r.trade_date)
-        if r.total_size is not None:
-            cnt[d] = cnt.get(d, 0) + 1
+        cnt[d] = cnt.get(d, 0) + 1
+        if d in recent:
+            sizes.setdefault(d, {})[str(r.ts_code)] = float(r.total_size)
     if not cnt:
         return set()
-    return _etf_incomplete_counts(cnt)
+    inc = _etf_incomplete_counts(cnt)
+
+    dates = sorted(cnt)
+    if len(dates) < 2:
+        return inc
+    for i, d in enumerate(dates):
+        if i == 0 or d not in recent:
+            continue
+        prev = dates[i - 1]
+        prev_funds = sizes.get(prev, {})
+        if not prev_funds:
+            continue
+        missing = prev_funds.keys() - sizes.get(d, {}).keys()
+        if not missing:
+            continue
+        prev_total = sum(prev_funds.values())
+        size_ratio = sum(prev_funds[code] for code in missing) / prev_total if prev_total > 0 else 0.0
+        if size_ratio >= _ETF_MISSING_SIZE_RATIO:
+            inc.add(d)
+    return inc
 
 
 def _etf_fetch_day(db, api, d: str) -> None:
@@ -4387,6 +4429,41 @@ def _etf_fetch_day(db, api, d: str) -> None:
         session.commit()
 
 
+def _etf_latest_complete_date(
+    db, cal_desc: list[str], refetch=None, classifier=None
+) -> tuple[Optional[str], set]:
+    """返回最近一个规模数据完整的交易日，并回补最近未完整日（最多 3 个，按分类判定）。"""
+    probe = cal_desc[:_ETF_INCOMPLETE_RECENT_DAYS]
+    if not probe:
+        return None, set()
+
+    def _load():
+        with db.get_session() as session:
+            conn = session.connection()
+            got = conn.execute(text(
+                "SELECT ts_code, etf_name, trade_date, total_size FROM etf_share_size_daily "
+                "WHERE trade_date >= :d"
+            ), {"d": probe[-1]}).fetchall()
+            session.commit()
+        return got
+
+    rows = _load()
+    inc = _etf_incomplete_dates(rows, classifier=classifier)
+    if refetch is not None:
+        retry = [d for d in probe if d in inc][:3]
+        if retry:
+            for d in retry:
+                refetch(d)
+            rows = _load()
+            inc = _etf_incomplete_dates(rows, classifier=classifier)
+    present = {
+        str(r.trade_date)
+        for r in rows
+        if r.total_size is not None
+        and (classifier is None or classifier(getattr(r, "etf_name", None)) is not None)
+    }
+    end_d = next((d for d in probe if d in present and d not in inc), None)
+    return end_d, inc
 
 
 def _etf_theme_cols_by_turnover(rows, latest_d: str) -> list[str]:
@@ -4471,8 +4548,8 @@ def get_etf_theme_board(
         raise HTTPException(status_code=503, detail={"error": "no_data",
             "message": "etf_share_size_daily 无数据，请先运行 scripts/backfill_etf_share_size.py"})
 
-    # 数据未完整日（etf_share_size 分批入库）重新拉取，待 Tushare 更新后恢复完整显示
-    _inc = _etf_incomplete_dates(rows)
+    # 未完整日（etf_share_size 分批入库）按本看板纳入的 ETF 分类判定并重拉，待 Tushare 更新后恢复完整显示
+    _inc = _etf_incomplete_dates(rows, classifier=_etf_theme_classify)
     _refetch = [d for d in cal_desc if d in _inc][:3]  # 最近优先，单次最多 3 个
     for d in _refetch:
         _etf_fetch_day(db, api, d)
@@ -4483,7 +4560,7 @@ def get_etf_theme_board(
                 "SELECT ts_code, trade_date, etf_name, total_size FROM etf_share_size_daily "
                 "WHERE trade_date >= :d"), {"d": win_start}).fetchall()
             session.commit()
-        _inc = _etf_incomplete_dates(rows)
+        _inc = _etf_incomplete_dates(rows, classifier=_etf_theme_classify)
 
     size_yi: dict[str, dict[str, float]] = {d: {} for d in cal_asc if d >= win_start}
     fund_cat: dict[str, str] = {}               # ts_code → 分类
@@ -4504,8 +4581,8 @@ def get_etf_theme_board(
         funds_by_cat.setdefault(cat, []).append(code)
     cal_pos = {d: i for i, d in enumerate(cal_asc)}
 
-    # 仅保留有规模数据的交易日，避免未更新日（如当日数据次日才发布）出现全 0 假行
-    date_list = [d for d in show_dates if size_yi.get(d)]
+    # 仅保留有规模数据且数据完整的交易日；未完整日（如仅部分交易所入库）整行不展示
+    date_list = [d for d in show_dates if size_yi.get(d) and d not in _inc]
     if not date_list:
         raise HTTPException(status_code=503, detail={"error": "no_data", "message": "窗口内无数据"})
 
@@ -4546,7 +4623,8 @@ def get_etf_theme_board(
     resp = EtfFlowBoardResponse(
         cols=cols_sorted + ["汇总"],
         rows=out_rows,
-        note="行业主题 ETF 按名称聚合，单元格=当日总规模−前一交易日总规模（亿元）；列按最新交易日成交额降序；红=净流入，绿=净流出",
+        note="行业主题 ETF 按名称聚合，单元格=当日总规模−前一交易日总规模（亿元）；列按最新交易日成交额降序；红=净流入，绿=净流出"
+        + ("；数据未完整交易日已隐藏" if any(d in _inc for d in show_dates) else ""),
     )
     _ETF_THEME_BOARD_CACHE[days] = (_time.time(), resp)
     return resp
@@ -4614,48 +4692,30 @@ def get_etf_theme_rank(
             """), vals)
             session.commit()
 
-    # 期末/基准日选择 + 数据完整性防护（etf_share_size 分批入库，最新日可能不完整）
-    end_cand = cal[0]
-    year = end_cand[:4]
-    if period == "5d":
-        target = cal[5] if len(cal) > 5 else cal[-1]
-    elif period == "21d":
-        target = cal[21] if len(cal) > 21 else cal[-1]
-    else:
-        target = next((d for d in cal if d < f"{year}0101"), cal[-1])
-
+    # 期末日选择 + 数据完整性防护：最新交易日数据未完整时回退到最近完整交易日
+    latest_d = cal[0]
     with db.get_session() as session:
         conn = session.connection()
-        have = {str(r.date) for r in conn.execute(
-            text("SELECT DISTINCT trade_date AS date FROM etf_share_size_daily "
-                 "WHERE trade_date IN (:a, :b)"), {"a": target, "b": end_cand}).fetchall()}
+        latest_has = conn.execute(text(
+            "SELECT COUNT(total_size) FROM etf_share_size_daily WHERE trade_date = :d"
+        ), {"d": latest_d}).scalar() or 0
         session.commit()
-    for need_d in (end_cand, target):
-        if need_d not in have:
-            _fetch_day(need_d)
+    if not latest_has:
+        _fetch_day(latest_d)
 
-    with db.get_session() as session:
-        conn = session.connection()
-        cnts = {str(r.trade_date): int(r.n) for r in conn.execute(text(
-            "SELECT trade_date, COUNT(total_size) AS n FROM etf_share_size_daily GROUP BY trade_date"
-        )).fetchall()}
-        session.commit()
-
-    # 偏少交易日重新拉取，待 Tushare 更新后恢复完整（用于期末/基准日选择）
-    _inc_days = sorted(_etf_incomplete_counts(cnts), reverse=True)[:3]
-    for d in _inc_days:
-        _etf_fetch_day(db, api, d)
-    if _inc_days:
+    end_d, _inc_recent = _etf_latest_complete_date(
+        db, cal, refetch=lambda d: _etf_fetch_day(db, api, d),
+        classifier=_etf_theme_classify,
+    )
+    if end_d is None:
+        # 最近窗口全部未完整时，退回库内最新有规模数据的交易日
         with db.get_session() as session:
             conn = session.connection()
-            cnts = {str(r.trade_date): int(r.n) for r in conn.execute(text(
-                "SELECT trade_date, COUNT(total_size) AS n FROM etf_share_size_daily GROUP BY trade_date"
-            )).fetchall()}
+            row = conn.execute(text(
+                "SELECT MAX(trade_date) FROM etf_share_size_daily WHERE total_size IS NOT NULL"
+            )).fetchone()
             session.commit()
-
-    # 区间累计净流入 = 逐日基金级配对差值之和（与资金看板热力表逐行口径一致）
-    # 缺数基金自动跳过：某日缺值不产生该日差值，待 Tushare 补数后自动修正
-    end_d = next((d for d in cal if d in cnts), None)
+        end_d = str(row[0]) if row and row[0] and str(row[0]) in cal else None
     if end_d is None:
         raise HTTPException(status_code=503, detail={"error": "no_data", "message": "无数据日"})
     end_idx = cal.index(end_d)
@@ -4669,11 +4729,23 @@ def get_etf_theme_rank(
         n_seg = max(last_year_idx - end_idx, 1)
     n_seg = min(n_seg, len(cal) - end_idx - 1)
 
+    target_d = cal[end_idx + n_seg]
+    with db.get_session() as session:
+        conn = session.connection()
+        target_has = conn.execute(text(
+            "SELECT 1 FROM etf_share_size_daily WHERE trade_date = :d AND total_size IS NOT NULL LIMIT 1"
+        ), {"d": target_d}).scalar()
+        session.commit()
+    if not target_has:
+        _fetch_day(target_d)
+
+    # 区间累计净流入 = 逐日基金级配对差值之和（与资金看板热力表逐行口径一致）
+    # 缺数基金自动跳过：某日缺值不产生该日差值，待 Tushare 补数后自动修正
     with db.get_session() as session:
         conn = session.connection()
         rows = conn.execute(text(
             "SELECT ts_code, etf_name, trade_date, total_size FROM etf_share_size_daily "
-            "WHERE trade_date >= :d"), {"d": cal[end_idx + n_seg]}).fetchall()
+            "WHERE trade_date >= :d"), {"d": target_d}).fetchall()
         session.commit()
 
     fund_cat: dict[str, str] = {}               # ts_code → 分类
@@ -4691,6 +4763,8 @@ def get_etf_theme_rank(
     seg_dates = cal[end_idx:end_idx + n_seg + 1]
     for i in range(len(seg_dates) - 1):
         d, pd = seg_dates[i], seg_dates[i + 1]
+        if d in _inc_recent or pd in _inc_recent:
+            continue
         for code, c in fund_cat.items():
             a = fund_sz.get(code, {}).get(pd)
             b = fund_sz.get(code, {}).get(d)
@@ -5167,12 +5241,14 @@ _OPRISK_RANK_WINDOWS: tuple[tuple[str, str, Optional[int]], ...] = (
 )
 _OPRISK_RANK_LIMIT_A = 10
 _OPRISK_RANK_LIMIT_HK = 5
+_OPRISK_SCORE_RANK_LIMIT_A = 5
+_OPRISK_SCORE_RANK_LIMIT_HK = 3
 _OPRISK_RANK_MIN_SEG_RATIO = 0.8
 _OPRISK_RANK_CACHE: dict = {}
 _OPRISK_RANK_CACHE_TTL = 1800
 _OPRISK_RANK_LOCK = threading.Lock()
 _OPRISK_RANK_SNAPSHOT_TABLE = "market_oprisk_rise_rank"
-_OPRISK_RANK_SNAPSHOT_VERSION = 2
+_OPRISK_RANK_SNAPSHOT_VERSION = 3
 _OPRISK_BOARD_SNAPSHOT_TABLE = "market_oprisk_board_snapshot"
 
 
@@ -5316,6 +5392,47 @@ def _oprisk_rank_segments_detail(matrix, segs: list[tuple[str, str]], code: str)
     return out
 
 
+def _oprisk_pick_score_ranking(
+    boards: list[OpriskRankBoard],
+    a_scores: dict[str, float],
+    hk_scores: dict[str, float],
+) -> list[OpriskScoreRankItem]:
+    """在收益榜 + 胜率榜候选池内，按个股 KDJ 评分取 A 前 5 / 港股前 3。"""
+    candidates: dict[str, dict] = {}
+    for board in boards:
+        for window in board.windows:
+            for items, is_return in ((window.items, True), (window.win_rate_items, False)):
+                for it in items:
+                    key = f"{it.market}:{it.code}"
+                    cur = candidates.get(key)
+                    if cur is None:
+                        candidates[key] = {
+                            "code": it.code,
+                            "name": it.name,
+                            "market": it.market,
+                            "return_rank": is_return,
+                            "win_rate_rank": not is_return,
+                        }
+                    elif is_return:
+                        cur["return_rank"] = True
+                    else:
+                        cur["win_rate_rank"] = True
+
+    scored: list[OpriskScoreRankItem] = []
+    for cur in candidates.values():
+        score = a_scores.get(cur["code"]) if cur["market"] == "A" else hk_scores.get(cur["code"])
+        if score is None:
+            continue
+        scored.append(OpriskScoreRankItem(score=score, **cur))
+
+    def _order(item: OpriskScoreRankItem):
+        return -item.score, item.code, item.market
+
+    top_a = sorted((x for x in scored if x.market == "A"), key=_order)[:_OPRISK_SCORE_RANK_LIMIT_A]
+    top_hk = sorted((x for x in scored if x.market == "HK"), key=_order)[:_OPRISK_SCORE_RANK_LIMIT_HK]
+    return sorted(top_a + top_hk, key=_order)
+
+
 def _build_oprisk_rise_rankings(latest: str) -> OpriskRiseRankingsResponse:
     import pandas as _pd
     from datetime import timedelta as _timedelta
@@ -5436,12 +5553,43 @@ def _build_oprisk_rise_rankings(latest: str) -> OpriskRiseRankingsResponse:
             ))
         boards_out.append(OpriskRankBoard(board=board, label=board_label, windows=windows_out))
 
+    a_scores: dict[str, float] = {}
+    hk_scores: dict[str, float] = {}
+    score_date_a: Optional[str] = None
+    score_date_hk: Optional[str] = None
+    try:
+        a_resp = get_stock_kdj_scores_latest()
+        a_scores = {
+            str(it.code): float(it.score)
+            for it in a_resp.items
+            if it.score is not None
+        }
+        score_date_a = a_resp.latest_date
+    except Exception:
+        logger.warning("oprisk score ranking: A scores unavailable", exc_info=True)
+    try:
+        from src.services.hk_stock_service import HkStockService
+
+        hk_resp = HkStockService().list_components()
+        hk_scores = {
+            str(it.get("hk_code")): float(it["kdj_score"])
+            for it in (hk_resp.get("items") or [])
+            if it.get("kdj_score") is not None and it.get("hk_code")
+        }
+        score_date_hk = str(hk_resp.get("trade_date") or "") or None
+    except Exception:
+        logger.warning("oprisk score ranking: HK scores unavailable", exc_info=True)
+    score_ranking = _oprisk_pick_score_ranking(boards_out, a_scores, hk_scores)
+
     return OpriskRiseRankingsResponse(
         latest_date=latest,
         limit_a=_OPRISK_RANK_LIMIT_A,
         limit_hk=_OPRISK_RANK_LIMIT_HK,
         boards=boards_out,
         snapshot_version=_OPRISK_RANK_SNAPSHOT_VERSION,
+        score_ranking=score_ranking,
+        score_date_a=score_date_a,
+        score_date_hk=score_date_hk,
     )
 
 

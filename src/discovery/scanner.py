@@ -2163,6 +2163,17 @@ def refresh_hk_ggt_components_postmarket(akshare_fetcher=None) -> int:
         return 0
 
 
+def refresh_hk_stock_daily_postmarket() -> int:
+    """盘后补齐港股通成份股日线，供港股 KDJ 评分与评分排行快照使用。"""
+    try:
+        from src.services.hk_stock_service import HkStockService
+
+        return int(HkStockService().backfill_daily() or 0)
+    except Exception:
+        logger.warning("[Scanner] 盘后 hk_stock_daily 刷新失败", exc_info=True)
+        return 0
+
+
 def cleanup_factor_score_snapshots(
     today: Optional[str] = None, retention_years: int = 5
 ) -> int:
@@ -2238,6 +2249,7 @@ def refresh_postmarket_data(
         ("sw_index_daily", lambda: refresh_sw_index_daily_postmarket(tushare_fetcher)),
         ("ths_industry_index_daily", lambda: refresh_ths_industry_index_postmarket(tushare_fetcher)),
         ("hk_ggt_components", lambda: refresh_hk_ggt_components_postmarket(akshare_fetcher)),
+        ("hk_stock_daily", lambda: refresh_hk_stock_daily_postmarket()),
     ]
     refresher_counts: Dict[str, int] = {}
     integrity_warnings: List[str] = []

@@ -735,6 +735,18 @@ export type OpriskRiseRankingsResponse = {
   limit_hk: number;
   boards: OpriskRankBoard[];
   snapshot_version?: number;
+  score_ranking?: OpriskScoreRankItem[];
+  score_date_a?: string | null;
+  score_date_hk?: string | null;
+};
+
+export type OpriskScoreRankItem = {
+  code: string;
+  name?: string | null;
+  market: 'A' | 'HK';
+  score: number;
+  return_rank: boolean;
+  win_rate_rank: boolean;
 };
 
 /** 机会风险·上升段累计收益排行：全市场/创业板/科创板 × 1月~全量，A 股前 10 + 港股通前 5 */

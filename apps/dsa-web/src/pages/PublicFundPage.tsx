@@ -2,6 +2,7 @@ import type React from 'react';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { DatePicker, Input, Modal, Segmented, Select, Slider, Table } from 'antd';
 import dayjs from 'dayjs';
+import { useNavigate } from 'react-router-dom';
 import type { ColumnsType } from 'antd/es/table';
 import { pinyin } from 'pinyin-pro';
 import { Brush, Legend, Line, LineChart, ReferenceDot, ReferenceLine, ResponsiveContainer, Tooltip, XAxis, YAxis } from 'recharts';
@@ -5282,6 +5283,7 @@ const STYLE_PANELS: StylePanelConfig[] = [
 const lastPageState: { view: ViewKey | null; searchText: string } = { view: null, searchText: '' };
 
 const PublicFundPage: React.FC = () => {
+  const navigate = useNavigate();
   const [view, setView] = useState<ViewKey>(() => lastPageState.view ?? 'style');
   const [data, setData] = useState<PublicFundPortfolioTopResponse | null>(null);
   const [industryData, setIndustryData] = useState<PublicFundIndustryResponse | null>(null);
@@ -5551,6 +5553,11 @@ const PublicFundPage: React.FC = () => {
     setView('stocks');
     setSearchText(code); // 400ms 防抖后作为 keyword 触发服务端过滤，锁定该股
   }, []);
+
+  // 港股通监控页支持 ?search= 作为初始搜索词（评分排行点击港股时定位该股）
+  const handleHkStockJump = useCallback((hkCode: string) => {
+    navigate(`/hk-monitor?search=${encodeURIComponent(hkCode)}`);
+  }, [navigate]);
 
   // 跳转后等个股全量表格（含 keyword 过滤请求）渲染完成，滚动到目标行
   useEffect(() => {
@@ -5882,7 +5889,7 @@ const PublicFundPage: React.FC = () => {
         ) : view === 'oprisk' ? (
           // 机会风险独立 Tab：KDJ 超买/超卖占比面板自带数据加载；下方为市场风控曲线（指数级风控值 + 跑赢市场家数占比，自带加载与公式说明）
           <div className="flex flex-col gap-3">
-            <OpportunityRiskPanel />
+            <OpportunityRiskPanel onJumpToStock={handleStockJump} onJumpToHk={handleHkStockJump} />
             <MarketRiskCurve />
           </div>
         ) : view === 'mratio' ? (

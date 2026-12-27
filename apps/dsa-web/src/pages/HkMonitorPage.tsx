@@ -4,6 +4,7 @@ import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } fr
 import { Table, Tabs } from 'antd';
 import type { ColumnsType, SorterResult, SortOrder } from 'antd/es/table/interface';
 import { Loader2, RefreshCw, Search } from 'lucide-react';
+import { useSearchParams } from 'react-router-dom';
 import { AppPage, Button, EmptyState, IndicatorSignalIcons, INDICATOR_COLUMN_TITLE } from '../components/common';
 import { CandlestickMiniChart } from '../components/charts/CandlestickMiniChart';
 import {
@@ -639,6 +640,7 @@ const ExpandPanel: React.FC<{
 // ── 主页面 ────────────────────────────────────────────────
 
 const HkMonitorPage: React.FC = () => {
+  const [searchParams] = useSearchParams();
   const [items, setItems] = useState<HkStockListItem[]>([]);
   const [recentTradeDates, setRecentTradeDates] = useState<string[]>([]);
   const [tradeDate, setTradeDate] = useState<string>('');
@@ -646,7 +648,7 @@ const HkMonitorPage: React.FC = () => {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [expandedKey, setExpandedKey] = useState<string>('');
-  const [searchText, setSearchText] = useState<string>('');
+  const [searchText, setSearchText] = useState<string>(() => searchParams.get('search') ?? '');
   const [bollPicks, setBollPicks] = useState<HkBollPickItem[]>([]);
   // 日内数据 Tab 下线
   // const [intradayDrawdowns, setIntradayDrawdowns] = useState<HkStockRealtimeItem[]>([]);

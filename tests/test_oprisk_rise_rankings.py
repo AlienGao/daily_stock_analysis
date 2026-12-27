@@ -137,12 +137,12 @@ def test_rank_snapshot_roundtrip_and_replaces_old_snapshot(monkeypatch):
     db = DatabaseManager(db_url="sqlite:///:memory:")
     try:
         monkeypatch.setattr(storage, "DatabaseManager", lambda: db)
-        resp = OpriskRiseRankingsResponse(latest_date="2026-12-25", snapshot_version=2)
+        resp = OpriskRiseRankingsResponse(latest_date="2026-12-25", snapshot_version=3)
         market_endpoint._save_oprisk_rise_rank_snapshot(resp)
         assert market_endpoint._load_oprisk_rise_rank_snapshot("2026-12-25") == resp
         assert market_endpoint._load_oprisk_rise_rank_snapshot("2026-12-24") is None
 
-        newer = OpriskRiseRankingsResponse(latest_date="2026-12-26", snapshot_version=2)
+        newer = OpriskRiseRankingsResponse(latest_date="2026-12-26", snapshot_version=3)
         market_endpoint._save_oprisk_rise_rank_snapshot(newer)
         assert market_endpoint._load_oprisk_rise_rank_snapshot("2026-12-25") is None
         assert market_endpoint._load_oprisk_rise_rank_snapshot("2026-12-26") == newer
@@ -208,3 +208,30 @@ def test_top_movers_reuses_standard_window_snapshot(monkeypatch):
     assert [it.code for it in resp.items] == [f"00000{i}" for i in range(7)]
     assert [it.code for it in resp.hk_items] == ["00000", "00001", "00002"]
     assert resp.items[0].pct == 100.0 and resp.items[0].days == 2
+
+
+def test_score_ranking_candidate_union_takes_top5_a_and_top3_hk_with_sources():
+    from api.v1.schemas.market import OpriskRankBoard, OpriskRankItem, OpriskRankWindow
+
+    def item(code: str, market: str, name: str = "") -> OpriskRankItem:
+        return OpriskRankItem(code=code, name=name or code, market=market, pct=0.0, win_rate=0.0)
+
+    boards = [OpriskRankBoard(board="all", label="全市场", windows=[OpriskRankWindow(
+        key="1y", label="1年", start="2025-01-01", end="2026-01-01",
+        items=[item("A1", "A"), item("A2", "A"), item("HK1", "HK"), item("HK2", "HK")],
+        win_rate_items=[
+            item("A3", "A"), item("A1", "A"), item("A4", "A"), item("A5", "A"), item("A6", "A"),
+            item("HK3", "HK"), item("HK4", "HK"),
+        ],
+    )])]
+    got = market_endpoint._oprisk_pick_score_ranking(
+        boards,
+        {"A1": 90, "A2": 80, "A3": 95, "A4": 85, "A5": 70, "A6": 60},
+        {"HK1": 80, "HK2": 70, "HK3": 90, "HK4": 85},
+    )
+    assert [x.code for x in got] == ["A3", "A1", "HK3", "A4", "HK4", "A2", "HK1", "A5"]
+    assert [(x.code, x.return_rank, x.win_rate_rank) for x in got if x.code in ("A1", "A3")] == [
+        ("A3", False, True), ("A1", True, True),
+    ]
+    assert all(x.code != "A6" for x in got)  # 第6名 A 股被截断
+    assert all(x.code != "HK2" for x in got)  # 第4名港股被截断

@@ -117,10 +117,10 @@ beforeEach(() => {
 
 describe('机会风险面板板块切换', () => {
   it('新板块数据未回来前不再沿用旧板块数据展示统计卡', async () => {
-    let resolveCyb!: (value: KdjBreadthResponse) => void;
+    const pending: Record<string, (value: KdjBreadthResponse) => void> = {};
     apiMocks.fetchKdjBreadth.mockImplementation((board: string) => {
       if (board === 'all') return Promise.resolve(allResponse);
-      return new Promise<KdjBreadthResponse>((resolve) => { resolveCyb = resolve; });
+      return new Promise<KdjBreadthResponse>((resolve) => { pending[board] = resolve; });
     });
 
     const view = render(<OpportunityRiskPanel />);
@@ -136,7 +136,7 @@ describe('机会风险面板板块切换', () => {
     expect(screen.getAllByText(/计算中/).length).toBeGreaterThan(0);
 
     await act(async () => {
-      resolveCyb(cybResponse);
+      pending.cyb(cybResponse);
     });
 
     // 创业板数据到达后再展示对应口径的累计涨幅
@@ -258,7 +258,7 @@ describe('上升段累计收益排行 收益/胜率榜单与排序', () => {
       latest_date: DATES[DATES.length - 1],
       limit_a: 10,
       limit_hk: 5,
-      snapshot_version: 2,
+      snapshot_version: 3,
       boards: [{
         board: 'all',
         label: '全市场',
@@ -305,5 +305,121 @@ describe('上升段累计收益排行 收益/胜率榜单与排序', () => {
     expect(await screen.findByText('收益榜 · 按胜率排行（高 → 低）')).toBeInTheDocument();
     expect(chipOrder()[0]).toContain('招商银行');
     expect(chipOrder()[1]).toContain('贵州茅台');
+  });
+});
+
+describe('机会风险综合评价高分提示', () => {
+  it('三板块任一综合评价>=80 显示轮播提示，风险较上日上升用红色背景', async () => {
+    const hotAll = makeBreadth('all', [100, 100, 100, 110, 110, 110]);
+    hotAll.score = 85;
+    hotAll.points[hotAll.points.length - 1].over_pct = 6; // prev=4 → 风险上升
+    const hotCyb = makeBreadth('cyb', [200, 200, 200, 250, 250, 250]);
+    hotCyb.score = 90; // 风险与上日持平 → 黄色
+
+    apiMocks.fetchKdjBreadth.mockImplementation((board: string) => {
+      if (board === 'all') return Promise.resolve(hotAll);
+      if (board === 'cyb') return Promise.resolve(hotCyb);
+      return Promise.resolve(makeBreadth('star', [300, 300, 300, 300, 300, 300]));
+    });
+
+    render(<OpportunityRiskPanel />);
+
+    const banner = await screen.findByRole('status');
+    expect(banner).toHaveTextContent('全市场 综合评价 85 / 100');
+    expect(banner).toHaveTextContent('风险值较上一交易日上升 +2.00pct');
+    expect(banner).toHaveStyle({ backgroundColor: '#dc2626' });
+    expect(screen.getByText('1/2')).toBeInTheDocument();
+  });
+});
+
+describe('机会风险个股评分排行抽屉', () => {
+  it('汇总收益榜+胜率榜个股，按 A股/港股 评分取前5/前3，点击跳转对应页面', async () => {
+    const item = (code: string, name: string, market: 'A' | 'HK', pct: number) => ({
+      code, name, market, pct, days: 1, segs_total: 1, win_rate: 80, segments: [],
+    });
+    apiMocks.fetchKdjBreadth.mockResolvedValue(allResponse);
+    apiMocks.fetchOpriskRiseRankings.mockResolvedValue({
+      latest_date: DATES[DATES.length - 1],
+      limit_a: 10,
+      limit_hk: 5,
+      snapshot_version: 3,
+      boards: [{
+        board: 'all',
+        label: '全市场',
+        windows: [{
+          key: '1y',
+          label: '1年',
+          start: DATES[0],
+          end: DATES[DATES.length - 1],
+          items: [item('600519', '贵州茅台', 'A', 50), item('000001', '平安银行', 'A', 30), item('00700', '腾讯控股', 'HK', 20)],
+          win_rate_items: [item('000002', '万科A', 'A', 10), item('600519', '贵州茅台', 'A', 40), item('09988', '阿里巴巴', 'HK', 15)],
+        }],
+      }],
+      score_ranking: [
+        { code: '600519', name: '贵州茅台', market: 'A', score: 95, return_rank: true, win_rate_rank: true },
+        { code: '000001', name: '平安银行', market: 'A', score: 93, return_rank: true, win_rate_rank: false },
+        { code: '09988', name: '阿里巴巴', market: 'HK', score: 91, return_rank: false, win_rate_rank: true },
+        { code: '000002', name: '万科A', market: 'A', score: 88, return_rank: false, win_rate_rank: true },
+        { code: '00700', name: '腾讯控股', market: 'HK', score: 85, return_rank: true, win_rate_rank: false },
+      ],
+      score_date_a: '2026-12-25',
+      score_date_hk: '20261224',
+    });
+    apiMocks.fetchStockPeriodSeries.mockImplementation(async (code: string, _start: string, _end: string, market: 'A' | 'HK') => ({
+      code,
+      name: code,
+      market,
+      points: [
+        { date: DATES[0], close: 1 },
+        { date: DATES[DATES.length - 1], close: 2 },
+      ],
+    }));
+    const onJumpToStock = vi.fn();
+    const onJumpToHk = vi.fn();
+
+    render(<OpportunityRiskPanel onJumpToStock={onJumpToStock} onJumpToHk={onJumpToHk} />);
+
+    await screen.findByText('全榜出现次数 TOP5：');
+    // 评分榜入选用股在排行区提前显示奖杯标记（无需先打开评分抽屉）
+    expect(await screen.findAllByTitle('评分榜上榜')).toHaveLength(3);
+    fireEvent.click(screen.getByTitle('个股评分排行'));
+
+    const rowButtons = await screen.findAllByTitle('点击叠加该个股并定位到机会风险曲线');
+    expect(rowButtons).toHaveLength(5);
+    expect(rowButtons.map((b) => (b.textContent ?? '').replace(/\s+/g, ' '))).toEqual([
+      expect.stringContaining('600519'),
+      expect.stringContaining('000001'),
+      expect.stringContaining('09988'),
+      expect.stringContaining('000002'),
+      expect.stringContaining('00700'),
+    ]);
+    expect(screen.getByText('来源榜单')).toBeInTheDocument();
+    const rowTexts = rowButtons.map((b) => b.closest('tr')?.textContent ?? '');
+    expect(rowTexts[0]).toContain('收益榜');
+    expect(rowTexts[0]).toContain('胜率榜');
+    expect(rowTexts[1]).toContain('收益榜');
+    expect(rowTexts[1]).not.toContain('胜率榜');
+    expect(rowTexts[2]).toContain('胜率榜');
+    expect(rowTexts[2]).not.toContain('收益榜');
+
+    const seriesCallsBefore = apiMocks.fetchStockPeriodSeries.mock.calls.length;
+    fireEvent.click(rowButtons[0]);
+    expect(onJumpToStock).not.toHaveBeenCalled();
+    expect(apiMocks.fetchStockPeriodSeries.mock.calls.length).toBeGreaterThan(seriesCallsBefore);
+    expect(apiMocks.fetchStockPeriodSeries).toHaveBeenLastCalledWith('600519', DATES[0], DATES[DATES.length - 1], 'A');
+    expect(Element.prototype.scrollIntoView).toHaveBeenCalledWith({ behavior: 'smooth', block: 'center' });
+
+    fireEvent.click(screen.getByTitle('个股评分排行'));
+    const reopened = await screen.findAllByTitle('点击叠加该个股并定位到机会风险曲线');
+    expect(reopened).toHaveLength(5);
+    fireEvent.click(screen.getAllByTitle('点击前往个股全量')[0]);
+    expect(onJumpToStock).toHaveBeenCalledWith('600519');
+
+    fireEvent.click(screen.getByTitle('个股评分排行'));
+    await screen.findAllByTitle('点击叠加该个股并定位到机会风险曲线');
+    const hkScore = screen.getAllByTitle('点击前往港股通监控')
+      .find((b) => (b.closest('tr')?.textContent ?? '').includes('09988'));
+    fireEvent.click(hkScore!);
+    expect(onJumpToHk).toHaveBeenCalledWith('09988');
   });
 });
