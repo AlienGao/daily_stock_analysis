@@ -5365,7 +5365,7 @@ _OPRISK_RANK_CACHE: dict = {}
 _OPRISK_RANK_CACHE_TTL = 1800
 _OPRISK_RANK_LOCK = threading.Lock()
 _OPRISK_RANK_SNAPSHOT_TABLE = "market_oprisk_rise_rank"
-_OPRISK_RANK_SNAPSHOT_VERSION = 4
+_OPRISK_RANK_SNAPSHOT_VERSION = 5
 _OPRISK_BOARD_SNAPSHOT_TABLE = "market_oprisk_board_snapshot"
 
 
@@ -5550,6 +5550,20 @@ def _oprisk_pick_score_ranking(
     return sorted(top_a + top_hk, key=_order)
 
 
+def _attach_oprisk_rank_scores(
+    boards: list[OpriskRankBoard],
+    a_scores: dict[str, float],
+    hk_scores: dict[str, float],
+) -> None:
+    """给排行快照中的每个个股项写入当前技术评分（tooltip 右上角展示用）。"""
+    for board in boards:
+        for window in board.windows:
+            for item in (*window.items, *window.win_rate_items):
+                score = a_scores.get(item.code) if item.market == "A" else hk_scores.get(item.code)
+                if score is not None:
+                    item.score = float(score)
+
+
 def _build_oprisk_rise_rankings(latest: str) -> OpriskRiseRankingsResponse:
     import pandas as _pd
     from datetime import timedelta as _timedelta
@@ -5696,6 +5710,7 @@ def _build_oprisk_rise_rankings(latest: str) -> OpriskRiseRankingsResponse:
         score_date_hk = str(hk_resp.get("trade_date") or "") or None
     except Exception:
         logger.warning("oprisk score ranking: HK scores unavailable", exc_info=True)
+    _attach_oprisk_rank_scores(boards_out, a_scores, hk_scores)
     score_ranking = _oprisk_pick_score_ranking(boards_out, a_scores, hk_scores)
 
     return OpriskRiseRankingsResponse(

@@ -258,7 +258,7 @@ describe('上升段累计收益排行 收益/胜率榜单与排序', () => {
       latest_date: DATES[DATES.length - 1],
       limit_a: 10,
       limit_hk: 5,
-      snapshot_version: 4,
+      snapshot_version: 5,
       boards: [{
         board: 'all',
         label: '全市场',
@@ -342,7 +342,7 @@ describe('机会风险个股评分排行抽屉', () => {
       latest_date: DATES[DATES.length - 1],
       limit_a: 10,
       limit_hk: 5,
-      snapshot_version: 4,
+      snapshot_version: 5,
       boards: [{
         board: 'all',
         label: '全市场',
@@ -421,5 +421,42 @@ describe('机会风险个股评分排行抽屉', () => {
       .find((b) => (b.closest('tr')?.textContent ?? '').includes('09988'));
     fireEvent.click(hkScore!);
     expect(onJumpToHk).toHaveBeenCalledWith('09988');
+  });
+});
+
+describe('上升段累计收益排行个股 tooltip', () => {
+  it('tooltip 右上角显示个股当前评分', async () => {
+    apiMocks.fetchKdjBreadth.mockResolvedValue(allResponse);
+    apiMocks.fetchOpriskRiseRankings.mockResolvedValue({
+      latest_date: DATES[DATES.length - 1],
+      limit_a: 10,
+      limit_hk: 5,
+      snapshot_version: 5,
+      boards: [{
+        board: 'all',
+        label: '全市场',
+        windows: [{
+          key: '1y',
+          label: '1年',
+          start: DATES[0],
+          end: DATES[DATES.length - 1],
+          items: [{
+            code: '600519', name: '贵州茅台', market: 'A', score: 86,
+            pct: 50, days: 1, segs_total: 1, win_rate: 50, segments: [],
+          }],
+          win_rate_items: [],
+        }],
+      }],
+    });
+
+    render(<OpportunityRiskPanel />);
+    await screen.findByText('全榜出现次数 TOP5：');
+    const chip = screen.getAllByRole('button')
+      .find((b) => (b.textContent ?? '').includes('贵州茅台'));
+    expect(chip).toBeTruthy();
+    fireEvent.mouseEnter(chip!);
+
+    const scoreLabel = await screen.findByText('当前评分');
+    expect(scoreLabel.parentElement).toHaveTextContent('86');
   });
 });

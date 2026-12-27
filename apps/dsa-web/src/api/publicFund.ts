@@ -707,6 +707,7 @@ export type OpriskRankItem = {
   code: string;
   name?: string | null;
   market: 'A' | 'HK';
+  score?: number | null; // 个股当前技术评分（随排行快照每日更新）
   pct: number;
   days: number;
   segs_total: number;

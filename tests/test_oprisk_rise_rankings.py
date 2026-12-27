@@ -137,12 +137,12 @@ def test_rank_snapshot_roundtrip_and_replaces_old_snapshot(monkeypatch):
     db = DatabaseManager(db_url="sqlite:///:memory:")
     try:
         monkeypatch.setattr(storage, "DatabaseManager", lambda: db)
-        resp = OpriskRiseRankingsResponse(latest_date="2026-12-25", snapshot_version=4)
+        resp = OpriskRiseRankingsResponse(latest_date="2026-12-25", snapshot_version=5)
         market_endpoint._save_oprisk_rise_rank_snapshot(resp)
         assert market_endpoint._load_oprisk_rise_rank_snapshot("2026-12-25") == resp
         assert market_endpoint._load_oprisk_rise_rank_snapshot("2026-12-24") is None
 
-        newer = OpriskRiseRankingsResponse(latest_date="2026-12-26", snapshot_version=4)
+        newer = OpriskRiseRankingsResponse(latest_date="2026-12-26", snapshot_version=5)
         market_endpoint._save_oprisk_rise_rank_snapshot(newer)
         assert market_endpoint._load_oprisk_rise_rank_snapshot("2026-12-25") is None
         assert market_endpoint._load_oprisk_rise_rank_snapshot("2026-12-26") == newer
@@ -235,3 +235,24 @@ def test_score_ranking_candidate_union_takes_top5_a_and_top3_hk_with_sources():
     ]
     assert all(x.code != "A6" for x in got)  # 第6名 A 股被截断
     assert all(x.code != "HK2" for x in got)  # 第4名港股被截断
+
+
+def test_attach_rank_scores_sets_current_score_for_all_rank_items():
+    from api.v1.schemas.market import OpriskRankBoard, OpriskRankItem, OpriskRankWindow
+
+    def item(code: str, market: str) -> OpriskRankItem:
+        return OpriskRankItem(code=code, market=market, pct=0.0, win_rate=0.0)
+
+    boards = [OpriskRankBoard(board="all", label="全市场", windows=[OpriskRankWindow(
+        key="1y", label="1年", start="2025-01-01", end="2026-01-01",
+        items=[item("A1", "A"), item("A2", "A"), item("HK1", "HK")],
+        win_rate_items=[item("A3", "A"), item("MISSING", "HK")],
+    )])]
+    market_endpoint._attach_oprisk_rank_scores(
+        boards,
+        {"A1": 86, "A2": 42, "A3": 59},
+        {"HK1": 47},
+    )
+    window = boards[0].windows[0]
+    scores = {x.code: x.score for x in (*window.items, *window.win_rate_items)}
+    assert scores == {"A1": 86.0, "A2": 42.0, "HK1": 47.0, "A3": 59.0, "MISSING": None}

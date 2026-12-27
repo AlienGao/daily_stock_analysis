@@ -427,12 +427,30 @@ const OpriskRankTooltip: React.FC<{
   const segTotal = item.segments.length;
   const profitSegs = item.segments.filter((s) => s.pct >= 0).length;
   const profitPct = segTotal ? (profitSegs / segTotal) * 100 : null;
+  const scoreColor =
+    item.score == null
+      ? '#94a3b8'
+      : item.score >= 70
+        ? '#22c55e'
+        : item.score >= 50
+          ? '#eab308'
+          : item.score >= 30
+            ? '#f97316'
+            : '#ef4444';
   return (
     <div className="text-[11px] leading-5">
-      <div className="mb-1 font-medium text-white/85">
-        {item.name ?? item.code}
-        <span className="ml-1 font-mono text-white/50">{item.code}</span>
-        <span className="ml-1 text-white/50">· {windowLabel}</span>
+      <div className="mb-1 flex items-start justify-between gap-4">
+        <div className="min-w-0 font-medium text-white/85">
+          {item.name ?? item.code}
+          <span className="ml-1 font-mono text-white/50">{item.code}</span>
+          <span className="ml-1 text-white/50">· {windowLabel}</span>
+        </div>
+        <div className="shrink-0 rounded border border-white/10 bg-white/[0.06] px-1.5 py-0.5 text-right leading-none">
+          <div className="text-[9px] text-white/45">当前评分</div>
+          <div className="mt-0.5 font-mono text-sm font-semibold" style={{ color: scoreColor }}>
+            {item.score != null ? Math.round(item.score) : '--'}
+          </div>
+        </div>
       </div>
       <div className="mb-1 text-white/65">
         上升段累计收益{' '}

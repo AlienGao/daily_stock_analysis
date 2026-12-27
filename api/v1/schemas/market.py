@@ -1059,6 +1059,9 @@ class OpriskRankItem(BaseModel):
     code: str
     name: Optional[str] = None
     market: str = Field(..., description="A / HK")
+    score: Optional[float] = Field(
+        None, description="该股当前技术评分（与个股评分排行同口径；评分为空时缺省）"
+    )
     pct: float = Field(..., description="窗口内各上升段段内首末收盘复利 %")
     days: int = Field(0, description="有效覆盖的上升段数")
     segs_total: int = Field(0, description="窗口内上升段总数")
@@ -1100,7 +1103,7 @@ class OpriskRiseRankingsResponse(BaseModel):
     limit_a: int = 10
     limit_hk: int = 5
     boards: List[OpriskRankBoard] = []
-    snapshot_version: int = Field(1, description="快照结构版本；4 起评分排行改用加权技术评分")
+    snapshot_version: int = Field(1, description="快照结构版本；5 起排行项携带个股当前技术评分")
     score_ranking: List[OpriskScoreRankItem] = Field(
         default=[], description="个股评分排行：候选池为收益榜 + 胜率榜全部个股，A 股前 5 + 港股前 3"
     )
