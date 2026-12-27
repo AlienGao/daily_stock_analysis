@@ -5,7 +5,7 @@ import { Table, Tabs } from 'antd';
 import type { ColumnsType, SorterResult, SortOrder } from 'antd/es/table/interface';
 import { Loader2, RefreshCw, Search } from 'lucide-react';
 import { useSearchParams } from 'react-router-dom';
-import { AppPage, Button, EmptyState, IndicatorSignalIcons, INDICATOR_COLUMN_TITLE } from '../components/common';
+import { AppPage, Button, EmptyState, IndicatorSignalIcons, INDICATOR_COLUMN_TITLE, TECH_SCORE_TOOLTIP } from '../components/common';
 import { CandlestickMiniChart } from '../components/charts/CandlestickMiniChart';
 import {
   hkStockApi,
@@ -836,8 +836,8 @@ const HkMonitorPage: React.FC = () => {
       ),
     },
     {
-      title: datedColumnTitle('KDJ评分', kdjTradeDate, {
-        titleAttr: 'KDJ 多信号评分（0-100，近 250 交易日自身分位，与个股全量同口径；历史数据不足时显示 --）',
+      title: datedColumnTitle('技术评分', kdjTradeDate, {
+        titleAttr: TECH_SCORE_TOOLTIP,
       }),
       dataIndex: 'kdj_score',
       key: 'kdj_score',
@@ -1064,7 +1064,7 @@ const HkMonitorPage: React.FC = () => {
             <div className="flex items-center gap-2">
               <h1 className="text-lg font-semibold">港股通监控</h1>
             </div>
-            <p className="mt-1 text-xs text-tertiary-text">成份快照 + 技术指标信号 + KDJ 评分/评级 + 展开日 K 线（BOLL 叠加）· BOLL 推荐三列</p>
+            <p className="mt-1 text-xs text-tertiary-text">成份快照 + 技术指标信号 + 技术评分/评级 + 展开日 K 线（BOLL 叠加）· BOLL 推荐三列</p>
           </div>
           <div className="flex items-center gap-2">
             <div className="relative">

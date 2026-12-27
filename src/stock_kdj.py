@@ -12,6 +12,7 @@
 - 机会分位 = mean( 100-pct(k), 100-pct(dist_low60), pct(down_streak) )
 - score = 50 + (机会分位 - 风险分位) / 2，clip 0-100
 - market_state：风险分位 ≥80 偏热 / ≤20 偏冷 / 其余中性；rating 阈值同面板
+- 最终页面评分 = 本模块基础分占 20% + src.technical_score 的 MACD/RSI/OBV/MA 条件按 25%/25%/15%/15% 加权
 
 说明：单股 KDJ 存在钝化（强势股长期超买不跌），因此风险/机会侧混入
 乖离、阶段高低点距离、连涨跌等多个独立信号，避免单一 KDJ 误导。

@@ -1315,7 +1315,7 @@ const OpportunityRiskPanel: React.FC<{
     return [...aRows, ...hkRows].sort((a, b) => favRowDefaultCmp(a, b, segMode));
   }, [topStocks, topHkStocks, topPctMap, favorites, boardSegsMemo, segMode, favTableTick]);
 
-  // 评分排行行：复用收藏榜的板块收益/亏损时段口径，并附带 KDJ 评分
+  // 评分排行行：复用收藏榜的板块收益/亏损时段口径，并附带技术评分
   const scoreRankRows = useMemo<OpriskScoreRankRow[]>(() => {
     // eslint-disable-next-line react-hooks/refs
     const rows = opriskScoreRankStocks.map(({ stock, score, sources }) => ({
@@ -2025,8 +2025,8 @@ const OpportunityRiskPanel: React.FC<{
       >
         <div className="flex flex-col gap-2">
           <div className="text-[11px] leading-4 text-tertiary-text">
-            个股范围 =「上升段累计收益排行」收益榜 + 胜率榜全部个股（去重）；A 股评分取「个股全量」KDJ 评分，
-            港股评分取「港股通监控」KDJ 评分。
+            个股范围 =「上升段累计收益排行」收益榜 + 胜率榜全部个股（去重）；A 股评分取「个股全量」技术评分，
+            港股评分取「港股通监控」技术评分（MACD 25% + RSI 25% + KDJ 20% + OBV 15% + MA 15% 加权）。
             评分日：A 股 {opriskRankings?.score_date_a ?? '--'} · 港股 {opriskRankings?.score_date_hk ?? '--'}。
             取 A 股前 5 + 港股前 3，默认按评分从高到低排列。
           </div>

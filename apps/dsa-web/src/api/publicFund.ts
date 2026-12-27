@@ -17,7 +17,7 @@ export type PublicFundPortfolioTopItem = {
   fund_count_change?: number | null; // 基金数环比变化
   rzye?: number | null; // 融资余额（元，最新交易日）
   rzye_change_pct?: number | null; // 融资余额较上一交易日涨跌 %
-  kdj_score?: number | null; // 个股 KDJ 多信号评分（stock_kdj_daily 最新日）
+  kdj_score?: number | null; // 个股技术评分（MACD/RSI/KDJ/OBV/MA 加权 25/25/20/15/15）
   kdj_rating?: string | null; // 操作评级
   indicator_signals?: StockIndicatorSignals | null; // 5 指标信号（MACD/OBV/KDJ/RSI/MA）
   board_corr?: number | null; // 与所处板块指数近 120 日日收益相关系数
@@ -757,7 +757,7 @@ export async function fetchOpriskRiseRankings(): Promise<OpriskRiseRankingsRespo
   return resp.data;
 }
 
-// ── 行业 KDJ 评分（行业仓位 tab 展开行） ──
+// ── 行业技术评分（行业仓位 tab 展开行） ──
 export type IndustryKdjPoint = {
   date: string;
   over_pct: number | null; // 行业超买占比 %
@@ -803,7 +803,7 @@ export async function fetchIndustryKdjAll(days = 250): Promise<IndustryKdjAllRes
   return resp.data;
 }
 
-// ── 个股 KDJ 多信号评分（个股全量 tab 展开行） ──
+// ── 个股技术评分（个股全量 tab 展开行） ──
 export type StockKdjPoint = {
   date: string;
   close: number | null; // 当日收盘价（个股走势线用）
@@ -853,7 +853,7 @@ export async function fetchStockKdjScore(code: string, days = 750): Promise<Stoc
   return resp.data;
 }
 
-// ── 个股 KDJ 评分（最新日批量，行业仓位展开个股列表用） ──
+// ── 个股技术评分（最新日批量，行业仓位展开个股列表用） ──
 export type StockKdjLatestItem = {
   code: string; // 6 位裸代码
   score: number | null;

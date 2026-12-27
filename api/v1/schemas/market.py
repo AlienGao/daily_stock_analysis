@@ -240,8 +240,11 @@ class HkStockListItem(BaseModel):
     latest_consecutive_gain_start_date: Optional[str] = None
     latest_consecutive_gain_end_date: Optional[str] = None
     indicator_signals: Optional[StockIndicatorSignals] = None
-    kdj_score: Optional[int] = Field(None, description="KDJ 多信号评分（0-100，与个股全量同口径）")
-    kdj_rating: Optional[str] = Field(None, description="KDJ 评分评级：积极参与/逢低布局/观望/谨慎防御")
+    kdj_score: Optional[int] = Field(
+        None,
+        description="技术评分（0-100，MACD 25% + RSI 25% + KDJ 20% + OBV 15% + MA 15%，与个股全量同口径）",
+    )
+    kdj_rating: Optional[str] = Field(None, description="技术评分评级：积极参与/逢低布局/观望/谨慎防御")
 
 
 class HkStockListResponse(BaseModel):
@@ -780,12 +783,12 @@ class IndustryKdjAllResponse(BaseModel):
     items: List[IndustryKdjResponse]
 
 
-# ---------- 个股级 KDJ 多信号评分（方案 B） ----------
+# ---------- 个股级技术评分（MACD/RSI/KDJ/OBV/MA 加权） ----------
 
 class StockKdjPoint(BaseModel):
     date: str
     close: Optional[float] = None  # 当日收盘价（个股走势线用）
-    score: Optional[int] = None  # 综合评分 0-100
+    score: Optional[int] = None  # 技术评分 0-100
     risk_pct: Optional[float] = None  # 风险分位（个股自身近1年）
     opp_pct: Optional[float] = None  # 机会分位
     k: Optional[float] = None
@@ -801,7 +804,7 @@ class StockKdjPoint(BaseModel):
 class StockKdjResponse(BaseModel):
     code: str
     latest_date: str
-    score: int  # 最新日综合评分
+    score: int  # 最新日技术评分
     risk_pct: Optional[float] = None
     opp_pct: Optional[float] = None
     market_state: str  # 偏热/中性/偏冷
@@ -1085,7 +1088,9 @@ class OpriskScoreRankItem(BaseModel):
     code: str
     name: Optional[str] = None
     market: str = Field(..., description="A / HK")
-    score: float = Field(..., description="KDJ 多信号评分（0-100，与个股全量 / 港股通监控同口径）")
+    score: float = Field(
+        ..., description="技术评分（0-100，MACD 25% + RSI 25% + KDJ 20% + OBV 15% + MA 15%）"
+    )
     return_rank: bool = Field(False, description="是否出现在收益榜")
     win_rate_rank: bool = Field(False, description="是否出现在胜率榜")
 
@@ -1095,7 +1100,7 @@ class OpriskRiseRankingsResponse(BaseModel):
     limit_a: int = 10
     limit_hk: int = 5
     boards: List[OpriskRankBoard] = []
-    snapshot_version: int = Field(1, description="快照结构版本；3 起含评分排行 score_ranking")
+    snapshot_version: int = Field(1, description="快照结构版本；4 起评分排行改用加权技术评分")
     score_ranking: List[OpriskScoreRankItem] = Field(
         default=[], description="个股评分排行：候选池为收益榜 + 胜率榜全部个股，A 股前 5 + 港股前 3"
     )

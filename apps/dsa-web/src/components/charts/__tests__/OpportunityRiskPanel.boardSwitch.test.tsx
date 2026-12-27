@@ -258,7 +258,7 @@ describe('上升段累计收益排行 收益/胜率榜单与排序', () => {
       latest_date: DATES[DATES.length - 1],
       limit_a: 10,
       limit_hk: 5,
-      snapshot_version: 3,
+      snapshot_version: 4,
       boards: [{
         board: 'all',
         label: '全市场',
@@ -342,7 +342,7 @@ describe('机会风险个股评分排行抽屉', () => {
       latest_date: DATES[DATES.length - 1],
       limit_a: 10,
       limit_hk: 5,
-      snapshot_version: 3,
+      snapshot_version: 4,
       boards: [{
         board: 'all',
         label: '全市场',

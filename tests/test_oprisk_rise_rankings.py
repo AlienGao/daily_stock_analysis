@@ -137,12 +137,12 @@ def test_rank_snapshot_roundtrip_and_replaces_old_snapshot(monkeypatch):
     db = DatabaseManager(db_url="sqlite:///:memory:")
     try:
         monkeypatch.setattr(storage, "DatabaseManager", lambda: db)
-        resp = OpriskRiseRankingsResponse(latest_date="2026-12-25", snapshot_version=3)
+        resp = OpriskRiseRankingsResponse(latest_date="2026-12-25", snapshot_version=4)
         market_endpoint._save_oprisk_rise_rank_snapshot(resp)
         assert market_endpoint._load_oprisk_rise_rank_snapshot("2026-12-25") == resp
         assert market_endpoint._load_oprisk_rise_rank_snapshot("2026-12-24") is None
 
-        newer = OpriskRiseRankingsResponse(latest_date="2026-12-26", snapshot_version=3)
+        newer = OpriskRiseRankingsResponse(latest_date="2026-12-26", snapshot_version=4)
         market_endpoint._save_oprisk_rise_rank_snapshot(newer)
         assert market_endpoint._load_oprisk_rise_rank_snapshot("2026-12-25") is None
         assert market_endpoint._load_oprisk_rise_rank_snapshot("2026-12-26") == newer

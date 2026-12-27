@@ -207,8 +207,8 @@ def test_list_components_includes_latest_kdj_score_and_rating():
     result = HkStockService(db=db).list_components()
 
     by_code = {item["hk_code"]: item for item in result["items"]}
-    assert by_code["00700"]["kdj_score"] == 36
-    assert by_code["00700"]["kdj_rating"] == "观望"
+    assert by_code["00700"]["kdj_score"] == 62
+    assert by_code["00700"]["kdj_rating"] == "逢低布局"
     assert by_code["09988"]["kdj_score"] is None
     assert by_code["09988"]["kdj_rating"] is None
     assert by_code["00005"]["kdj_score"] is None

@@ -544,9 +544,7 @@ class HkStockService:
                             "boll_lower_dist_pct": _band_distance_pct(close, lower),
                         })
                     kdj = kdj_score_by_code.get(_norm_hk_code(code))
-                    if kdj:
-                        entry["kdj_score"] = kdj["score"]
-                        entry["kdj_rating"] = kdj["rating"]
+                    signals = None
                     try:
                         import pandas as _pd
                         from src.etf_flow_indicators import (
@@ -574,6 +572,13 @@ class HkStockService:
                             }
                     except Exception as exc:  # noqa: BLE001
                         logger.debug("[HkStock] indicator signals %s failed: %s", code, exc)
+                    if kdj:
+                        from src.stock_kdj import rating_of as _rating_of
+                        from src.technical_score import weighted_technical_score
+
+                        score = weighted_technical_score(kdj["score"], signals)
+                        entry["kdj_score"] = score
+                        entry["kdj_rating"] = _rating_of(score)
                     latest_bars_by_code[code] = entry
 
         corr_map = self._a_index_correlation_map(latest_trade_date or trade_date)

@@ -5,6 +5,9 @@ import type { StockIndicatorSignals } from '../../api/publicFund';
 
 // ── 技术指标信号（个股全量 / 行业仓位 / 港股通列表共用 · 红勾绿叉，悬浮展示 5 项详情） ──
 
+export const TECH_SCORE_TOOLTIP =
+  '技术评分（0-100）= MACD DIF/DEA>0 ×25% + RSI(14)>50 ×25% + KDJ 多信号分位评分 ×20% + OBV>MA20 ×15% + MA5>MA20 ×15%；条件满足记 100 分，不满足或数据不足记 0 分';
+
 export const INDICATOR_COLUMN_TITLE = (
   <div className="flex flex-col items-center leading-tight">
     <span className="whitespace-nowrap">技术指标</span>

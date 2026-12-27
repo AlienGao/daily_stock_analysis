@@ -7,7 +7,7 @@ import type { ColumnsType } from 'antd/es/table';
 import { pinyin } from 'pinyin-pro';
 import { Brush, Legend, Line, LineChart, ReferenceDot, ReferenceLine, ResponsiveContainer, Tooltip, XAxis, YAxis } from 'recharts';
 import { Landmark, Loader2, RefreshCw, Search } from 'lucide-react';
-import { AppPage, Button, Card, EmptyState, IndicatorSignalIcons, INDICATOR_COLUMN_TITLE } from '../components/common';
+import { AppPage, Button, Card, EmptyState, IndicatorSignalIcons, INDICATOR_COLUMN_TITLE, TECH_SCORE_TOOLTIP } from '../components/common';
 import { CandlestickMiniChart } from '../components/charts/CandlestickMiniChart';
 import OpportunityRiskPanel from '../components/charts/OpportunityRiskPanel';
 import MarketRiskCurve from '../components/charts/MarketRiskCurve';
@@ -139,7 +139,7 @@ const marginDateLabel = (marginDate?: string | null) => {
   return s.length >= 8 ? `${s.slice(4, 6)}-${s.slice(6, 8)}` : '';
 };
 
-// ── 个股 KDJ 多信号评分卡片（方案 B：KDJ+乖离+阶段高低点+连涨跌，自身近1年分位） ──
+// ── 个股技术评分卡片（KDJ/MACD/RSI/OBV/MA 加权） ──
 
 const STOCK_KDJ_CACHE_TTL = 5 * 60_000;
 const stockKdjCache = new Map<string, { resp: StockKdjResponse; ts: number }>();
@@ -169,12 +169,12 @@ const StockKdjScoreCard: React.FC<{ code: string; name?: string | null }> = ({ c
     };
   }, [code]);
 
-  if (error) return <div className="px-1 py-2 text-xs text-secondary-text">个股 KDJ 评分加载失败：{error}</div>;
+  if (error) return <div className="px-1 py-2 text-xs text-secondary-text">个股技术评分加载失败：{error}</div>;
   if (!data) {
     return (
       <div className="flex items-center px-1 py-2 text-xs text-secondary-text">
         <Loader2 className="mr-1.5 h-3.5 w-3.5 animate-spin" />
-        个股 KDJ 评分加载中…
+        个股技术评分加载中…
       </div>
     );
   }
@@ -200,8 +200,8 @@ const StockKdjScoreCard: React.FC<{ code: string; name?: string | null }> = ({ c
   return (
     <div className="rounded-lg border border-tertiary-text/20 px-3 py-2">
       <div className="mb-1 flex flex-wrap items-center justify-between gap-2">
-        <span className="text-xs font-medium text-foreground">
-          个股 KDJ 评分{name ? ` · ${name}` : ''}（口径同机会风险面板 · 自身近1年分位）
+        <span className="text-xs font-medium text-foreground" title={TECH_SCORE_TOOLTIP}>
+          个股技术评分{name ? ` · ${name}` : ''}（KDJ 20% + MACD 25% + RSI 25% + OBV 15% + MA 15%）
         </span>
         <div className="flex items-center gap-3 text-xs">
           <span>
@@ -276,7 +276,7 @@ const StockKdjScoreCard: React.FC<{ code: string; name?: string | null }> = ({ c
         最新（{last?.date}）：评分 {data.score}（{data.rating}）· 风险分位 {last?.risk_pct?.toFixed(1) ?? '--'}% · 机会分位 {last?.opp_pct?.toFixed(1) ?? '--'}% ·
         {' '}K {last?.k?.toFixed(1) ?? '--'} / D {last?.d?.toFixed(1) ?? '--'} · 乖离20 {last?.bias20?.toFixed(2) ?? '--'}%
         {last?.down_streak ? ` · 连跌 ${last.down_streak} 天` : last?.up_streak ? ` · 连涨 ${last.up_streak} 天` : ''}
-        {' '}· 评分 = 50 +（机会分位 − 风险分位）÷ 2
+        {' '}· 评分 = [50 +（机会分位 − 风险分位）÷ 2] × 20% + MACD条件×25% + RSI条件×25% + OBV条件×15% + MA条件×15%（条件满足记 100，否则 0）
       </div>
     </div>
   );
@@ -421,10 +421,10 @@ const stockColumns = (marginDate?: string | null, onRiskClick?: (row: PublicFund
     render: (_v, row) => <IndicatorSignalIcons signals={row.indicator_signals} />,
   },
   {
-    title: '评分',
+    title: <span title={TECH_SCORE_TOOLTIP}>技术评分</span>,
     dataIndex: 'kdj_score',
     key: 'kdj_score',
-    width: 70,
+    width: 85,
     align: 'center',
     sorter: () => 0, // 服务端排序（见 Table onChange）
     sortDirections: ['descend', 'ascend'] as ('descend' | 'ascend')[],
@@ -581,16 +581,16 @@ const stockColumns = (marginDate?: string | null, onRiskClick?: (row: PublicFund
       </span>
     ),
   },
-  {
-    title: '融资余额涨跌',
-    dataIndex: 'rzye_change_pct',
-    key: 'rzye_change_pct',
-    width: 120,
-    align: 'center',
-    sorter: () => 0, // 服务端排序（见 Table onChange），no-op 防止本地重排
-    sortDirections: ['descend', 'ascend'] as ('descend' | 'ascend')[],
-    render: (v?: number | null) => <ChangeText value={v} />,
-  },
+  // {
+  //   title: '融资余额涨跌',
+  //   dataIndex: 'rzye_change_pct',
+  //   key: 'rzye_change_pct',
+  //   width: 120,
+  //   align: 'center',
+  //   sorter: () => 0, // 服务端排序（见 Table onChange），no-op 防止本地重排
+  //   sortDirections: ['descend', 'ascend'] as ('descend' | 'ascend')[],
+  //   render: (v?: number | null) => <ChangeText value={v} />,
+  // },
   {
     title: '持仓市值(亿元)',
     dataIndex: 'total_mkv',
@@ -1224,7 +1224,7 @@ const IndustryTrendChart: React.FC<{ industry: string }> = ({ industry }) => {
   );
 };
 
-// ── 行业 KDJ 评分卡片（口径与机会风险面板一致，成分股=同花顺行业映射） ──
+// ── 行业技术评分卡片（KDJ 分位分与行业指数 MACD/RSI/OBV/MA 加权） ──
 
 const industryKdjCache = new Map<string, IndustryKdjResponse>();
 const industryKdjFullCache = new Map<string, IndustryKdjResponse>(); // days=750（近3年）
@@ -1294,12 +1294,12 @@ const IndustryKdjScoreCard: React.FC<{ industry: string; preloaded?: IndustryKdj
     };
   }, [industry, range]);
 
-  if (error) return <div className="px-1 py-2 text-xs text-secondary-text">行业 KDJ 评分加载失败：{error}</div>;
+  if (error) return <div className="px-1 py-2 text-xs text-secondary-text">行业技术评分加载失败：{error}</div>;
   if (!data) {
     return (
       <div className="flex items-center px-1 py-2 text-xs text-secondary-text">
         <Loader2 className="mr-1.5 h-3.5 w-3.5 animate-spin" />
-        行业 KDJ 评分计算中（首次约 2-5 秒）…
+        行业技术评分计算中（首次约 2-5 秒）…
       </div>
     );
   }
@@ -1325,8 +1325,8 @@ const IndustryKdjScoreCard: React.FC<{ industry: string; preloaded?: IndustryKdj
   return (
     <div className="rounded-lg border border-tertiary-text/20 px-3 py-2">
       <div className="mb-1 flex flex-wrap items-center justify-between gap-2">
-        <span className="text-xs font-medium text-foreground">
-          行业 KDJ 评分（成分股 {data.stock_n} 只 · 口径同机会风险面板）
+        <span className="text-xs font-medium text-foreground" title={TECH_SCORE_TOOLTIP}>
+          行业技术评分（成分股 {data.stock_n} 只 · KDJ 20% + MACD 25% + RSI 25% + OBV 15% + MA 15%）
         </span>
         <div className="flex items-center gap-3 text-xs">
           <span>
@@ -1419,7 +1419,7 @@ const IndustryKdjScoreCard: React.FC<{ industry: string; preloaded?: IndustryKdj
         最新（{last?.date}）：超买 {last?.over_pct?.toFixed(2) ?? '--'}%（{range === '3y' ? '近3年' : '近1年'} {last?.over_pctile_1y?.toFixed(1) ?? '--'}% 分位）·
         {' '}超卖 {last?.under_pct?.toFixed(2) ?? '--'}%（{range === '3y' ? '近3年' : '近1年'} {last?.under_pctile_1y?.toFixed(1) ?? '--'}% 分位）
         {last?.index_close != null && <> · 行业指数 {Math.round(last.index_close).toLocaleString('zh-CN')}{last?.index_pct_chg != null && <span style={{ color: (last.index_pct_chg ?? 0) >= 0 ? '#f87171' : '#4ade80' }}>（{(last.index_pct_chg ?? 0) >= 0 ? '+' : ''}{last.index_pct_chg!.toFixed(2)}%）</span>}</>}
-        {' '}· 评分 = 50 +（超卖分位 − 超买分位）÷ 2
+        {' '}· 评分 = [50 +（超卖分位 − 超买分位）÷ 2] × 20% + MACD条件×25% + RSI条件×25% + OBV条件×15% + MA条件×15%（条件满足记 100，否则 0）
       </div>
     </div>
   );
@@ -5588,8 +5588,8 @@ const PublicFundPage: React.FC = () => {
     };
     const scoreCol: ColumnsType<PublicFundIndustryItem>[number] = {
       title: (
-        <div className="flex flex-col items-end leading-tight">
-          <span className="whitespace-nowrap">KDJ评分</span>
+        <div className="flex flex-col items-end leading-tight" title={TECH_SCORE_TOOLTIP}>
+          <span className="whitespace-nowrap">技术评分</span>
           <span className="whitespace-nowrap font-mono text-[10px] font-normal text-tertiary-text">
             {industryKdjAll?.latest_date || '评分日'}
           </span>
@@ -5670,10 +5670,10 @@ const PublicFundPage: React.FC = () => {
     return m;
   }, [stockKdjLatest]);
 
-  // 展开行个股列表列：在「名称」后插入 KDJ 评分 / 评级（数据来自全市场批量评分端点）
+  // 展开行个股列表列：在「名称」后插入技术评分 / 评级（数据来自全市场批量评分端点）
   const industryStockColumnsWithKdj = useMemo<ColumnsType<PublicFundIndustryItem['top_stocks'][number]>>(() => {
     const scoreCol: ColumnsType<PublicFundIndustryItem['top_stocks'][number]>[number] = {
-      title: 'KDJ评分',
+      title: <span title={TECH_SCORE_TOOLTIP}>技术评分</span>,
       dataIndex: 'symbol',
       key: 'kdj_score',
       width: 90,

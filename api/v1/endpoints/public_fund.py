@@ -114,7 +114,7 @@ class PublicFundPortfolioTopItem(BaseModel):
     fund_count_change: Optional[int] = None  # 持仓基金数环比变化（个）
     rzye: Optional[float] = None  # 融资余额（元，最新交易日）
     rzye_change_pct: Optional[float] = None  # 较上一交易日涨跌（%）
-    kdj_score: Optional[int] = None  # 个股 KDJ 多信号评分（stock_kdj_daily 最新日）
+    kdj_score: Optional[int] = None  # 个股技术评分（MACD/RSI/KDJ/OBV/MA 加权 25/25/20/15/15）
     kdj_rating: Optional[str] = None  # 操作评级（积极参与/逢低布局/观望/谨慎防御）
     indicator_signals: Optional[StockIndicatorSignals] = None  # 5 指标信号（MACD/OBV/KDJ/RSI/MA）
     board_corr: Optional[float] = None  # 与所处板块指数近 120 日日收益相关系数
@@ -220,7 +220,7 @@ _TOP_CACHE_TTL = 600  # 秒
 
 
 def _latest_stock_kdj_map() -> dict[str, tuple[int, str]]:
-    """个股最新 KDJ 评分/评级：code → (score, rating)。
+    """个股最新技术评分/评级：code → (score, rating)。
 
     每次请求现取（底层按 stock_kdj_daily 最新日期缓存，跨日自动失效），
     不写入标的 meta 缓存，避免评分更新后列表仍显示旧值。
@@ -234,7 +234,7 @@ def _latest_stock_kdj_map() -> dict[str, tuple[int, str]]:
             for item in kdj_resp.items if item.score is not None
         }
     except Exception as exc:  # noqa: BLE001
-        logger.warning("个股 KDJ 评分读取失败（不影响持仓列表）: %s", exc)
+        logger.warning("个股技术评分读取失败（不影响持仓列表）: %s", exc)
         return {}
 
 
@@ -564,7 +564,7 @@ def get_portfolio_top(
     margin_date = meta["margin_date"]
     total_rows = meta["total_rows"]
     total_symbols = meta["total_symbols"]
-    # 现取最新 KDJ 评分/评级并拷贝记录（排序/过滤不污染 meta 缓存）
+    # 现取最新技术评分/评级并拷贝记录（排序/过滤不污染 meta 缓存）
     kdj_map = _latest_stock_kdj_map()
     corr_map = _board_correlation_map()
     risk_map = _risk_tag_map()
@@ -589,7 +589,7 @@ def get_portfolio_top(
             "risk_last_event_title": risk["last_event_title"] if risk else None,
         })
 
-    # 全市场视角：补齐 KDJ 评分覆盖但不在基金持仓中的个股（持仓字段置空）
+    # 全市场视角：补齐技术评分覆盖但不在基金持仓中的个股（持仓字段置空）
     if universe == "all":
         industry_map_all: dict[str, str] = {}
         with db.get_session() as session:
