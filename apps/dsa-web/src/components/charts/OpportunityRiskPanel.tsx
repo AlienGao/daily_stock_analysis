@@ -405,11 +405,11 @@ const OpriskRankTooltip: React.FC<{
       )}
       {item.segments.length ? (
         <>
-          <div className="mb-1 font-medium text-white/85">收益阶段详情（各上升段收益，复利前分项）</div>
+          <div className="mb-1 font-medium text-white/85">收益阶段详情（各上升段收益，复利前分项 · 近期在前）</div>
           <div className="max-h-64 overflow-y-auto">
-            {item.segments.map((s, i) => (
+            {[...item.segments].reverse().map((s, i) => (
               <div key={`${s.start}-${s.end}-${i}`} className="flex items-center justify-between gap-5">
-                <span className="font-mono text-white/55">{s.start} ~ {s.end}</span>
+                <span className="whitespace-nowrap font-mono text-white/55">{s.start} ~ {s.end}</span>
                 <span className="font-mono" style={{ color: s.pct >= 0 ? UP : DOWN }}>
                   {s.pct >= 0 ? '+' : ''}{s.pct.toFixed(2)}%
                 </span>
@@ -439,12 +439,24 @@ const OpriskRiseRankingsSection: React.FC<{
   error: string | null;
   onPick: (item: OpriskRankItem) => void;
 }> = ({ data, loading, error, onPick }) => {
-  const topAppearances = useMemo(() => collectOpriskTopAppearances(data), [data]);
+  const [rankMode, setRankMode] = useState<'return' | 'win_rate'>('return');
+  const [rankSort, setRankSort] = useState<'return' | 'win_rate'>('return');
+  const viewData = useMemo(() => {
+    if (!data || rankMode === 'return') return data;
+    return {
+      ...data,
+      boards: data.boards.map((b) => ({
+        ...b,
+        windows: b.windows.map((w) => ({ ...w, items: w.win_rate_items ?? [] })),
+      })),
+    };
+  }, [data, rankMode]);
+  const topAppearances = useMemo(() => collectOpriskTopAppearances(viewData), [viewData]);
   const topAppearanceByKey = useMemo(
     () => new Map(topAppearances.map((a) => [a.key, a])),
     [topAppearances],
   );
-  const topProfitRatios = useMemo(() => collectOpriskTopProfitRatios(data), [data]);
+  const topProfitRatios = useMemo(() => collectOpriskTopProfitRatios(viewData), [viewData]);
   const topProfitByKey = useMemo(
     () => new Map(topProfitRatios.map((a) => [a.key, a])),
     [topProfitRatios],
@@ -460,7 +472,40 @@ const OpriskRiseRankingsSection: React.FC<{
           </span>
         )}
       </div>
-      <span className="text-[10px] text-tertiary-text">按上升段累计收益从高到低 · 鼠标移入查看收益阶段详情 · 点击个股叠加到主图（已有叠加则替换）</span>
+      <span className="text-[10px] text-tertiary-text">鼠标移入查看收益阶段详情 · 点击个股叠加到主图（已有叠加则替换）</span>
+    </div>
+    <div className="mb-2 flex flex-wrap items-center gap-1.5 text-[10px] text-tertiary-text">
+      <span>榜单：</span>
+      <div className="inline-flex items-center rounded-md border border-white/10 bg-black/20 p-0.5">
+        {([['return', '收益'], ['win_rate', '胜率']] as const).map(([k, label]) => (
+          <button
+            key={k}
+            type="button"
+            onClick={() => { setRankMode(k); setRankSort(k); }}
+            className={`rounded px-2 py-0.5 ${rankMode === k ? 'bg-white/15 font-medium text-foreground' : 'text-secondary-text hover:text-foreground'}`}
+          >
+            {label}
+          </button>
+        ))}
+      </div>
+      <span className="ml-1">排序：</span>
+      <div className="inline-flex items-center rounded-md border border-white/10 bg-black/20 p-0.5">
+        {([['return', '按收益'], ['win_rate', '按胜率']] as const).map(([k, label]) => (
+          <button
+            key={k}
+            type="button"
+            onClick={() => setRankSort(k)}
+            className={`rounded px-2 py-0.5 ${rankSort === k ? 'bg-white/15 font-medium text-foreground' : 'text-secondary-text hover:text-foreground'}`}
+          >
+            {label}
+          </button>
+        ))}
+      </div>
+      <span>
+        {rankMode === 'win_rate'
+          ? '胜率榜：有效上升段中段收益 ≥0 的占比最高；可切换排序'
+          : '收益榜：上升段累计收益最高；可切换排序'}
+      </span>
     </div>
     {data && topAppearances.length > 0 && (
       <div className="mb-2 flex flex-wrap items-center gap-1.5 text-[10px] text-tertiary-text">
@@ -480,7 +525,7 @@ const OpriskRiseRankingsSection: React.FC<{
             </span>
           </Tooltip>
         ))}
-        <span>（3 板块 × 6 时段全榜统计 · 同次数按最高单窗收益排序）</span>
+        <span>（3 板块 × 6 时段全榜统计 · 同次数按平均收益/胜率综合分排序）</span>
       </div>
     )}
     {data && topProfitRatios.length > 0 && (
@@ -501,7 +546,7 @@ const OpriskRiseRankingsSection: React.FC<{
             </span>
           </Tooltip>
         ))}
-        <span>（3 板块 × 6 时段全榜统计 · 已剔除 1月/3月 维度 · 平均盈利时段占比，同均值按上榜次数排序）</span>
+        <span>（3 板块 × 6 时段全榜统计 · 已剔除 1月/3月/1年 维度 · 平均盈利时段占比，同均值按平均收益排序）</span>
       </div>
     )}
     {loading ? (
@@ -520,20 +565,31 @@ const OpriskRiseRankingsSection: React.FC<{
                 <thead>
                   <tr className="text-tertiary-text">
                     <th className="w-[86px] whitespace-nowrap px-1 pb-1 text-left font-normal">时段</th>
-                    <th className="px-1 pb-1 text-left font-normal">上升段累计收益排行（高 → 低）</th>
+                    <th className="px-1 pb-1 text-left font-normal">
+                      {`${rankMode === 'win_rate' ? '胜率榜' : '收益榜'} · 按${rankSort === 'win_rate' ? '胜率' : '累计收益'}排行（高 → 低）`}
+                    </th>
                   </tr>
                 </thead>
                 <tbody>
-                  {b.windows.map((w) => (
+                  {b.windows.map((w) => {
+                    const windowItems = rankMode === 'win_rate' ? (w.win_rate_items ?? []) : w.items;
+                    const sortedItems = rankSort === rankMode
+                      ? windowItems
+                      : [...windowItems].sort((a, b) => (
+                          rankSort === 'win_rate'
+                            ? b.win_rate - a.win_rate || b.pct - a.pct || b.days - a.days || a.code.localeCompare(b.code)
+                            : b.pct - a.pct || b.win_rate - a.win_rate || b.days - a.days || a.code.localeCompare(b.code)
+                        ));
+                    return (
                     <tr key={w.key} className="border-t border-white/5">
                       <td className="whitespace-nowrap px-1 py-1 align-top text-tertiary-text">
                         <div className="text-[11px] font-medium text-secondary-text">{w.label}</div>
                         <div className="text-[9px]">{w.start} ~ {w.end}</div>
                       </td>
                       <td className="px-1 py-1 align-top">
-                        {w.items.length ? (
+                        {sortedItems.length ? (
                           <div className="flex w-max items-center gap-1">
-                            {w.items.map((it, i) => {
+                            {sortedItems.map((it, i) => {
                               const itemKey = `${it.market}:${it.code}`;
                               const appearance = topAppearanceByKey.get(itemKey);
                               const profitTop = topProfitByKey.get(itemKey);
@@ -555,8 +611,17 @@ const OpriskRiseRankingsSection: React.FC<{
                                 >
                                   <span className="font-mono text-[9px] text-tertiary-text">{i + 1}</span>
                                   <span className="max-w-[104px] truncate text-foreground">{it.name ?? it.code}</span>
-                                  <span className="font-mono text-[10px]" style={{ color: it.pct >= 0 ? UP : DOWN }}>
-                                    {it.pct >= 0 ? '+' : ''}{it.pct.toFixed(2)}%
+                                  <span
+                                    className="font-mono text-[10px]"
+                                    style={{
+                                      color: rankSort === 'win_rate'
+                                        ? (it.win_rate >= 50 ? UP : DOWN)
+                                        : (it.pct >= 0 ? UP : DOWN),
+                                    }}
+                                  >
+                                    {rankSort === 'win_rate'
+                                      ? `${it.win_rate.toFixed(1)}%`
+                                      : `${it.pct >= 0 ? '+' : ''}${it.pct.toFixed(2)}%`}
                                   </span>
                                   <span className={`rounded px-0.5 text-[9px] ${it.market === 'HK' ? 'bg-purple-500/20 text-purple-300' : 'bg-sky-500/20 text-sky-300'}`}>
                                     {it.market === 'HK' ? '港' : 'A'}
@@ -571,7 +636,8 @@ const OpriskRiseRankingsSection: React.FC<{
                         )}
                       </td>
                     </tr>
-                  ))}
+                    );
+                  })}
                 </tbody>
               </table>
             </div>
@@ -887,10 +953,10 @@ const OpportunityRiskPanel: React.FC = () => {
   const renderSegTooltip = (list: { aDate: string; bDate: string; pct: number }[] | undefined | null) =>
     list?.length ? (
       <div className="text-[11px] leading-5">
-        <div className="mb-1 font-medium text-white/85">各{segMode === 'fall' ? '下降' : '上升'}段收益（复利前分项）</div>
-        {list.map((s, i) => (
+        <div className="mb-1 font-medium text-white/85">各{segMode === 'fall' ? '下降' : '上升'}段收益（复利前分项 · 近期在前）</div>
+        {[...list].reverse().map((s, i) => (
           <div key={`${s.aDate}-${s.bDate}-${i}`} className="flex items-center justify-between gap-5">
-            <span className="font-mono text-white/55">{s.aDate} ~ {s.bDate}</span>
+            <span className="whitespace-nowrap font-mono text-white/55">{s.aDate} ~ {s.bDate}</span>
             <span className="font-mono" style={{ color: s.pct >= 0 ? UP : DOWN }}>
               {s.pct >= 0 ? '+' : ''}{s.pct.toFixed(2)}%
             </span>

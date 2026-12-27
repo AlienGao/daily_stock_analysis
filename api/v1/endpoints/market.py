@@ -5172,6 +5172,7 @@ _OPRISK_RANK_CACHE: dict = {}
 _OPRISK_RANK_CACHE_TTL = 1800
 _OPRISK_RANK_LOCK = threading.Lock()
 _OPRISK_RANK_SNAPSHOT_TABLE = "market_oprisk_rise_rank"
+_OPRISK_RANK_SNAPSHOT_VERSION = 2
 _OPRISK_BOARD_SNAPSHOT_TABLE = "market_oprisk_board_snapshot"
 
 
@@ -5231,17 +5232,16 @@ def _oprisk_rank_window_segments(
     return segs
 
 
-def _oprisk_rank_top(
-    matrix, segs: list[tuple[str, str]], limit: int
-) -> list[tuple[str, float, int]]:
-    """按段内首末收盘复利，返回 (code, pct, valid_segments) 降序前 limit 名。"""
+def _oprisk_rank_stats(matrix, segs: list[tuple[str, str]]):
+    """计算每个个股的段内复利收益、上升段胜率与有效覆盖段数（仅保留覆盖率达标者）。"""
     import math as _math
     import pandas as _pd
 
-    if not segs or limit <= 0 or matrix.empty:
-        return []
+    if not segs or matrix.empty:
+        return None
     prod = _pd.Series(1.0, index=matrix.columns)
     valid = _pd.Series(0, index=matrix.columns, dtype="int64")
+    wins = _pd.Series(0, index=matrix.columns, dtype="int64")
     for a, b in segs:
         sub = matrix.loc[a:b]
         if sub.empty:
@@ -5252,14 +5252,54 @@ def _oprisk_rank_top(
         ratio = (last / first).where(ok, 1.0)
         prod = prod.mul(ratio)
         valid = valid.add(ok.astype(int), fill_value=0)
+        wins = wins.add((ok & (last >= first)).astype(int), fill_value=0)
 
     min_valid = max(1, _math.ceil(_OPRISK_RANK_MIN_SEG_RATIO * len(segs)))
     eligible = valid[valid >= min_valid].index
     if len(eligible) == 0:
-        return []
+        return None
     pct = ((prod - 1.0) * 100.0).round(2)
-    top = pct.loc[eligible].sort_values(ascending=False).head(limit)
-    return [(str(code), float(top.loc[code]), int(valid.loc[code])) for code in top.index]
+    win_rate = ((wins.loc[eligible] / valid.loc[eligible]) * 100.0).round(2)
+    return pct.loc[eligible], win_rate, valid.loc[eligible]
+
+
+def _oprisk_rank_top(
+    matrix, segs: list[tuple[str, str]], limit: int
+) -> list[tuple[str, float, int, float]]:
+    """按段内首末收盘复利，返回 (code, pct, valid_segments, win_rate) 降序前 limit 名。"""
+    if limit <= 0:
+        return []
+    stats = _oprisk_rank_stats(matrix, segs)
+    if stats is None:
+        return []
+    pct, win_rate, valid = stats
+    top = pct.sort_values(ascending=False).head(limit)
+    return [
+        (str(code), float(top.loc[code]), int(valid.loc[code]), float(win_rate.loc[code]))
+        for code in top.index
+    ]
+
+
+def _oprisk_rank_win_top(
+    matrix, segs: list[tuple[str, str]], limit: int
+) -> list[tuple[str, float, float, int]]:
+    """按上升段胜率，返回 (code, win_rate, pct, valid_segments) 降序前 limit 名。"""
+    import pandas as _pd
+
+    if limit <= 0:
+        return []
+    stats = _oprisk_rank_stats(matrix, segs)
+    if stats is None:
+        return []
+    pct, win_rate, valid = stats
+    frame = _pd.DataFrame({"win_rate": win_rate, "pct": pct, "valid": valid})
+    top = frame.sort_values(
+        ["win_rate", "pct", "valid"], ascending=[False, False, False], kind="mergesort"
+    ).head(limit)
+    return [
+        (str(code), float(top.at[code, "win_rate"]), float(top.at[code, "pct"]), int(top.at[code, "valid"]))
+        for code in top.index
+    ]
 
 
 def _oprisk_rank_segments_detail(matrix, segs: list[tuple[str, str]], code: str):
@@ -5357,11 +5397,12 @@ def _build_oprisk_rise_rankings(latest: str) -> OpriskRiseRankingsResponse:
                 i_start = next((i for i, d in enumerate(dates) if d >= start_iso), 0)
             segs = _oprisk_rank_window_segments(dates, rise, i_start)
             items: list[OpriskRankItem] = []
+            win_rate_items: list[OpriskRankItem] = []
             for market, matrix, limit, name_map in (
                 ("A", amat, _OPRISK_RANK_LIMIT_A, a_names),
                 ("HK", hmat, _OPRISK_RANK_LIMIT_HK, hk_names),
             ):
-                for code, pct, valid_count in _oprisk_rank_top(matrix, segs, limit):
+                for code, pct, valid_count, win_rate in _oprisk_rank_top(matrix, segs, limit):
                     items.append(OpriskRankItem(
                         code=code,
                         name=name_map.get(code),
@@ -5369,15 +5410,29 @@ def _build_oprisk_rise_rankings(latest: str) -> OpriskRiseRankingsResponse:
                         pct=pct,
                         days=valid_count,
                         segs_total=len(segs),
+                        win_rate=win_rate,
+                        segments=_oprisk_rank_segments_detail(matrix, segs, code),
+                    ))
+                for code, win_rate, pct, valid_count in _oprisk_rank_win_top(matrix, segs, limit):
+                    win_rate_items.append(OpriskRankItem(
+                        code=code,
+                        name=name_map.get(code),
+                        market=market,
+                        pct=pct,
+                        days=valid_count,
+                        segs_total=len(segs),
+                        win_rate=win_rate,
                         segments=_oprisk_rank_segments_detail(matrix, segs, code),
                     ))
             items.sort(key=lambda it: it.pct, reverse=True)
+            win_rate_items.sort(key=lambda it: (it.win_rate, it.pct), reverse=True)
             windows_out.append(OpriskRankWindow(
                 key=wkey,
                 label=wlabel,
                 start=dates[i_start],
                 end=dates[-1],
                 items=items,
+                win_rate_items=win_rate_items,
             ))
         boards_out.append(OpriskRankBoard(board=board, label=board_label, windows=windows_out))
 
@@ -5386,6 +5441,7 @@ def _build_oprisk_rise_rankings(latest: str) -> OpriskRiseRankingsResponse:
         limit_a=_OPRISK_RANK_LIMIT_A,
         limit_hk=_OPRISK_RANK_LIMIT_HK,
         boards=boards_out,
+        snapshot_version=_OPRISK_RANK_SNAPSHOT_VERSION,
     )
 
 
@@ -5411,10 +5467,14 @@ def _load_oprisk_rise_rank_snapshot(latest_date: str) -> Optional[OpriskRiseRank
     if not row:
         return None
     try:
-        return OpriskRiseRankingsResponse.model_validate_json(str(row[0]))
+        parsed = OpriskRiseRankingsResponse.model_validate_json(str(row[0]))
     except Exception as exc:  # noqa: BLE001 - corrupt snapshot falls back to on-demand compute
         logger.warning("oprisk-rise-rankings snapshot invalid for %s: %s", latest_date, exc)
         return None
+    if parsed.snapshot_version < _OPRISK_RANK_SNAPSHOT_VERSION:
+        # 旧版快照没有胜率排行，回退到现算并在 endpoint 里重建新版快照
+        return None
+    return parsed
 
 
 def _load_latest_oprisk_rise_rank_snapshot() -> Optional[OpriskRiseRankingsResponse]:

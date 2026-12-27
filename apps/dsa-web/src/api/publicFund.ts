@@ -710,6 +710,7 @@ export type OpriskRankItem = {
   pct: number;
   days: number;
   segs_total: number;
+  win_rate: number; // 上升段胜率 %（段收益≥0 的有效上升段占比）
   segments: OpriskRankSegment[];
 };
 
@@ -719,6 +720,7 @@ export type OpriskRankWindow = {
   start: string;
   end: string;
   items: OpriskRankItem[];
+  win_rate_items: OpriskRankItem[];
 };
 
 export type OpriskRankBoard = {
@@ -732,6 +734,7 @@ export type OpriskRiseRankingsResponse = {
   limit_a: number;
   limit_hk: number;
   boards: OpriskRankBoard[];
+  snapshot_version?: number;
 };
 
 /** 机会风险·上升段累计收益排行：全市场/创业板/科创板 × 1月~全量，A 股前 10 + 港股通前 5 */

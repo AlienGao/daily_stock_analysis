@@ -32,9 +32,9 @@ def test_rank_top_compounds_segment_returns_and_orders_desc():
 
     # (11/10)*(13/12)-1=19.17%；600000 首段 22/20，第二段缺 1/6 时沿用 25/25（与 top-movers 口径一致）
     assert [x[0] for x in top] == ["000001", "600000", "300001"]
-    assert top[0][1:] == (19.17, 2)
+    assert top[0][1:] == (19.17, 2, 100.0)
     assert top[1][1] == 10.0
-    assert top[2] == ("300001", 0.0, 2)
+    assert top[2] == ("300001", 0.0, 2, 100.0)
 
 
 def test_rank_top_requires_80pct_segment_coverage():
@@ -44,6 +44,22 @@ def test_rank_top_requires_80pct_segment_coverage():
     segs = [("2020-01-02", "2020-01-03"), ("2020-01-06", "2020-01-07")]
     top = market_endpoint._oprisk_rank_top(matrix, segs, 10)
     assert {x[0] for x in top} == {"300001"}
+
+
+def test_rank_win_top_sorts_by_win_rate_then_tiebreaks_by_pct():
+    matrix = pd.DataFrame(
+        {
+            "000001": [10.0, 20.0, 19.0, 18.0],  # +100% 后 -5.26% → 胜率 50%
+            "600000": [20.0, 21.0, 22.0, 23.0],  # 两段均盈利 → 胜率 100%，累计 +9.77%
+            "300001": [5.0, 5.0, 5.0, 5.0],      # 零收益段按盈利计 → 胜率 100%，累计 0%
+        },
+        index=["2020-01-02", "2020-01-03", "2020-01-06", "2020-01-07"],
+    )
+    segs = [("2020-01-02", "2020-01-03"), ("2020-01-06", "2020-01-07")]
+    top = market_endpoint._oprisk_rank_win_top(matrix, segs, 10)
+    assert [(x[0], x[1]) for x in top] == [("600000", 100.0), ("300001", 100.0), ("000001", 50.0)]
+    assert top[0] == ("600000", 100.0, 9.77, 2)
+    assert top[2] == ("000001", 50.0, 89.47, 2)
 
 
 def test_rank_segment_details_return_per_segment_pct():
@@ -121,12 +137,12 @@ def test_rank_snapshot_roundtrip_and_replaces_old_snapshot(monkeypatch):
     db = DatabaseManager(db_url="sqlite:///:memory:")
     try:
         monkeypatch.setattr(storage, "DatabaseManager", lambda: db)
-        resp = OpriskRiseRankingsResponse(latest_date="2026-12-25")
+        resp = OpriskRiseRankingsResponse(latest_date="2026-12-25", snapshot_version=2)
         market_endpoint._save_oprisk_rise_rank_snapshot(resp)
         assert market_endpoint._load_oprisk_rise_rank_snapshot("2026-12-25") == resp
         assert market_endpoint._load_oprisk_rise_rank_snapshot("2026-12-24") is None
 
-        newer = OpriskRiseRankingsResponse(latest_date="2026-12-26")
+        newer = OpriskRiseRankingsResponse(latest_date="2026-12-26", snapshot_version=2)
         market_endpoint._save_oprisk_rise_rank_snapshot(newer)
         assert market_endpoint._load_oprisk_rise_rank_snapshot("2026-12-25") is None
         assert market_endpoint._load_oprisk_rise_rank_snapshot("2026-12-26") == newer

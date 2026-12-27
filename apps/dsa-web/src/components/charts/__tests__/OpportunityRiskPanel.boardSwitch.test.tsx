@@ -148,9 +148,9 @@ describe('机会风险面板板块切换', () => {
 });
 
 describe('上升段累计收益排行出现次数统计', () => {
-  it('全榜统计取前五，同次数按最高单窗收益排序，A 股/港股代码互不合并', () => {
+  it('全榜统计取前五，同次数按平均收益/胜率综合分排序，A 股/港股代码互不合并', () => {
     const item = (code: string, name: string, pct: number, market: 'A' | 'HK' = 'A') => ({
-      code, name, market, pct, days: 1, segs_total: 1, segments: [],
+      code, name, market, pct, win_rate: pct, days: 1, segs_total: 1, segments: [],
     });
     const data = {
       boards: [{
@@ -226,10 +226,10 @@ describe('上升段累计收益排行点击叠加', () => {
 });
 
 describe('上升段累计收益排行平均盈利时段占比统计', () => {
-  it('按每次上榜的盈利时段占比取算术平均，剔除 1月/3月 维度并排除无有效上升段的记录', () => {
+  it('按每次上榜的盈利时段占比取算术平均，剔除 1月/3月/1年 维度并排除无有效上升段的记录', () => {
     const seg = (pct: number) => ({ start: '2026-01-01', end: '2026-01-02', pct });
-    const item = (code: string, name: string, pcts: number[]) => ({
-      code, name, market: 'A', pct: 0, days: pcts.length, segs_total: pcts.length,
+    const item = (code: string, name: string, pcts: number[], pct = 0) => ({
+      code, name, market: 'A', pct, days: pcts.length, segs_total: pcts.length,
       segments: pcts.map(seg),
     });
     const data = {
@@ -238,15 +238,72 @@ describe('上升段累计收益排行平均盈利时段占比统计', () => {
           { key: '1m', items: [item('000004', '丁', [1])] },
           { key: '3m', items: [item('000005', '戊', [1])] },
           { key: '1y', items: [item('000001', '甲', [1, -1]), item('000002', '乙', [1]), item('000003', '丙', [])] },
-          { key: '3y', items: [item('000001', '甲', [1, 1, 1]), item('000002', '乙', [1])] },
+          { key: '3y', items: [item('000001', '甲', [1, 1, 1], 20), item('000002', '乙', [1], 50)] },
         ],
       }],
     } as unknown as Parameters<typeof collectOpriskTopAppearances>[0];
 
     const top = collectOpriskTopProfitRatios(data);
     expect(top.map((x) => [x.code, x.rank, x.count, x.avgProfitPct])).toEqual([
-      ['000002', 1, 2, 100],
-      ['000001', 2, 2, 75],
+      ['000002', 1, 1, 100],
+      ['000001', 2, 1, 100],
     ]);
+  });
+});
+
+describe('上升段累计收益排行 收益/胜率榜单与排序', () => {
+  it('可在收益榜/胜率榜内按收益或胜率交叉排序', async () => {
+    apiMocks.fetchKdjBreadth.mockResolvedValue(allResponse);
+    apiMocks.fetchOpriskRiseRankings.mockResolvedValue({
+      latest_date: DATES[DATES.length - 1],
+      limit_a: 10,
+      limit_hk: 5,
+      snapshot_version: 2,
+      boards: [{
+        board: 'all',
+        label: '全市场',
+        windows: [{
+          key: '1y',
+          label: '1年',
+          start: DATES[0],
+          end: DATES[DATES.length - 1],
+          items: [
+            { code: '600519', name: '贵州茅台', market: 'A', pct: 50, days: 1, segs_total: 1, win_rate: 50, segments: [] },
+            { code: '600036', name: '招商银行', market: 'A', pct: 30, days: 1, segs_total: 1, win_rate: 90, segments: [] },
+          ],
+          win_rate_items: [
+            { code: '000001', name: '平安银行', market: 'A', pct: 5, days: 2, segs_total: 2, win_rate: 100, segments: [] },
+            { code: '601318', name: '中国平安', market: 'A', pct: 60, days: 2, segs_total: 2, win_rate: 90, segments: [] },
+          ],
+        }],
+      }],
+    });
+
+    const chipOrder = () => screen.getAllByRole('button').map((b) => b.textContent ?? '')
+      .filter((t) => t.includes('平安银行') || t.includes('中国平安') || t.includes('贵州茅台') || t.includes('招商银行'));
+
+    render(<OpportunityRiskPanel />);
+
+    expect(await screen.findByText('收益榜 · 按累计收益排行（高 → 低）')).toBeInTheDocument();
+    expect(screen.getByText('+50.00%')).toBeInTheDocument();
+    expect(screen.queryByText('平安银行')).toBeNull();
+
+    fireEvent.click(screen.getByRole('button', { name: /^胜率$/ }));
+    expect(await screen.findByText('胜率榜 · 按胜率排行（高 → 低）')).toBeInTheDocument();
+    expect(screen.getAllByText('平安银行').length).toBeGreaterThan(0);
+    expect(chipOrder()[0]).toContain('平安银行');
+    expect(chipOrder()[1]).toContain('中国平安');
+
+    fireEvent.click(screen.getByRole('button', { name: /^按收益$/ }));
+    expect(await screen.findByText('胜率榜 · 按累计收益排行（高 → 低）')).toBeInTheDocument();
+    expect(chipOrder()[0]).toContain('中国平安');
+    expect(chipOrder()[1]).toContain('平安银行');
+
+    fireEvent.click(screen.getByRole('button', { name: /^收益$/ }));
+    expect(await screen.findByText('收益榜 · 按累计收益排行（高 → 低）')).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: /^按胜率$/ }));
+    expect(await screen.findByText('收益榜 · 按胜率排行（高 → 低）')).toBeInTheDocument();
+    expect(chipOrder()[0]).toContain('招商银行');
+    expect(chipOrder()[1]).toContain('贵州茅台');
   });
 });

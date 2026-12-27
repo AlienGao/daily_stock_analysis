@@ -1059,6 +1059,7 @@ class OpriskRankItem(BaseModel):
     pct: float = Field(..., description="窗口内各上升段段内首末收盘复利 %")
     days: int = Field(0, description="有效覆盖的上升段数")
     segs_total: int = Field(0, description="窗口内上升段总数")
+    win_rate: float = Field(0.0, description="上升段胜率 %（段收益≥0 的有效上升段占比）")
     segments: List[OpriskRankSegment] = Field(default=[], description="各上升段收益明细")
 
 
@@ -1068,6 +1069,9 @@ class OpriskRankWindow(BaseModel):
     start: str
     end: str
     items: List[OpriskRankItem] = []
+    win_rate_items: List[OpriskRankItem] = Field(
+        default=[], description="按上升段胜率排行（A 前10 + 港股通前5，同胜率按累计收益降序）"
+    )
 
 
 class OpriskRankBoard(BaseModel):
@@ -1081,3 +1085,4 @@ class OpriskRiseRankingsResponse(BaseModel):
     limit_a: int = 10
     limit_hk: int = 5
     boards: List[OpriskRankBoard] = []
+    snapshot_version: int = Field(1, description="快照结构版本；2 起含 win_rate / win_rate_items")
