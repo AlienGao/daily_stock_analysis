@@ -365,3 +365,57 @@ def test_index_risk_curve_excludes_bse_suffix_and_partial_latest_date(tmp_path, 
 def test_kdj_history_start_covers_2020():
     """机会风险 KDJ 曲线从 2020-01-02 起展示（2019-08 起为 KDJ 预热）。"""
     assert market_endpoint._KDJ_HISTORY_START == "2020-01-02"
+
+
+def test_stock_kdj_incremental_fills_resumed_stock_missing_latest_day(tmp_path):
+    """复牌股上一 KDJ 交易日无记录时，也应补齐其最新交易日的 KDJ。"""
+    from src.stock_kdj import (
+        compute_stock_kdj_signals,
+        ensure_stock_kdj_table,
+        write_stock_kdj_rows,
+    )
+
+    engine = _setup_db(tmp_path)
+    dates = pd.bdate_range("2026-11-02", periods=20).strftime("%Y-%m-%d").tolist()
+    with engine.begin() as conn:
+        for i, d in enumerate(dates):
+            for code in ("600000", "600001", "600002"):
+                # 600001 在最后两个交易日前停牌，最新交易日复牌
+                if code == "600001" and d in dates[-3:-1]:
+                    continue
+                px = 10.0 + i * 0.2 + {"600000": 0.0, "600001": 1.0, "600002": 2.0}[code]
+                conn.execute(text(
+                    "INSERT INTO stock_daily (code, date, open, high, low, close) "
+                    "VALUES (:c, :d, :o, :h, :l, :cl)"
+                ), {"c": code, "d": d, "o": px, "h": px + 0.2, "l": px - 0.2, "cl": px})
+            if i >= len(dates) - 3:
+                # 新股只有 3 根日线，尚不足以产出 KDJ，不应写入
+                conn.execute(text(
+                    "INSERT INTO stock_daily (code, date, open, high, low, close) "
+                    "VALUES ('301639', :d, 10, 10.2, 9.8, 10)"
+                ), {"d": d})
+
+        ensure_stock_kdj_table(conn)
+        signals = compute_stock_kdj_signals(conn, dates[0], dates[-1])
+        # 600000 已完整到最新日；600001 只保留停牌前历史（上一 KDJ 交易日无记录）；
+        # 600002 从未生成 KDJ（历史足够）；301639 为历史不足的新股
+        cutoff = pd.Timestamp(dates[-4])
+        base = pd.concat([
+            signals[signals["code"] == "600000"],
+            signals[(signals["code"] == "600001") & (signals["date"] <= cutoff)],
+        ])
+        write_stock_kdj_rows(conn, base)
+        before = conn.execute(text(
+            "SELECT MAX(date) FROM stock_kdj_daily WHERE code = '600001'"
+        )).scalar()
+        assert str(before)[:10] == dates[-4]
+
+    assert market_endpoint._stock_kdj_incremental(_FakeDB(engine)) == dates[-1]
+    with engine.begin() as conn:
+        codes = {
+            str(r[0])
+            for r in conn.execute(text(
+                "SELECT code FROM stock_kdj_daily WHERE date = :d"
+            ), {"d": dates[-1]}).fetchall()
+        }
+    assert codes == {"600000", "600001", "600002"}

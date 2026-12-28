@@ -2402,7 +2402,8 @@ def _stock_kdj_incremental(db) -> str:
     """确保 stock_kdj_daily 补到 stock_daily 最新交易日，返回表内最新日期。
 
     最新 KDJ 日可能因 stock_daily 分批落库被只写入部分个股；仅比较 MAX(date)
-    会把残缺日误判为已补齐，故与上一 KDJ 交易日对比缺失个股并补算。
+    会把残缺日误判为已补齐。另有停牌数日后在最新交易日复牌的个股，其上一 KDJ
+    交易日并无记录，因此按“当日有行情但当日无 KDJ”对比全部个股并补算。
     """
     import time as _time
     from datetime import timedelta as _timedelta
@@ -2437,39 +2438,44 @@ def _stock_kdj_incremental(db) -> str:
     if have_str > latest_str:
         return latest_str
 
-    # 检查表内最新 KDJ 日相对上一 KDJ 交易日的缺失个股（部分写入修复）
+    gap_days = (date.fromisoformat(latest_str) - date.fromisoformat(have_str)).days
+    win_start = (date.fromisoformat(have_str) - _timedelta(days=gap_days + 130)).isoformat()
+
+    # 检查表内最新 KDJ 日与当日行情相比的全部缺失个股（分批写入修复 + 停牌复牌）
     missing_codes: set[str] = set()
     with db.get_session() as session:
         conn = session.connection()
-        prev_str = conn.execute(
-            text("SELECT MAX(date) FROM stock_kdj_daily WHERE date < :d"), {"d": have_str}
-        ).scalar()
-        if prev_str is not None:
-            rows = conn.execute(text("""
-                SELECT k.code FROM stock_kdj_daily k
-                WHERE k.date = :prev
-                  AND EXISTS (
-                      SELECT 1 FROM stock_daily d
-                      WHERE d.code = k.code AND d.date = :have AND d.code NOT LIKE '%.%'
-                  )
-                  AND NOT EXISTS (
-                      SELECT 1 FROM stock_kdj_daily k2
-                      WHERE k2.code = k.code AND k2.date = :have
-                  )
-            """), {"prev": str(prev_str), "have": have_str}).fetchall()
-            missing_codes = {str(r[0]) for r in rows}
+        rows = conn.execute(text("""
+            SELECT DISTINCT d.code FROM stock_daily d
+            WHERE d.date = :have
+              AND d.code NOT LIKE '%.%'
+              AND d.close > 0 AND d.high > 0 AND d.low > 0
+              AND NOT EXISTS (
+                  SELECT 1 FROM stock_kdj_daily k
+                  WHERE k.code = d.code AND k.date = :have
+              )
+              AND (
+                  SELECT COUNT(*) FROM stock_daily s
+                  WHERE s.code = d.code
+                    AND s.date >= :ws AND s.date <= :have
+                    AND s.close > 0 AND s.high > 0 AND s.low > 0
+              ) >= 9
+        """), {"have": have_str, "ws": win_start}).fetchall()
+        missing_codes = {str(r[0]) for r in rows}
         session.commit()
 
     need_new = have_str < latest_str
     if not need_new and not missing_codes:
         return latest_str
 
-    # 缺失区间 + 预热窗口增量补算
-    gap_days = (date.fromisoformat(latest_str) - date.fromisoformat(have_str)).days
-    win_start = (date.fromisoformat(have_str) - _timedelta(days=gap_days + 130)).isoformat()
+    # 缺失区间 + 预热窗口增量补算；无新交易日时只计算缺失个股
     with db.get_session() as session:
         conn = session.connection()
-        df = compute_stock_kdj_signals(conn, win_start, latest_str)
+        df = (
+            compute_stock_kdj_signals(conn, win_start, latest_str)
+            if need_new
+            else compute_stock_kdj_signals(conn, win_start, latest_str, codes=sorted(missing_codes))
+        )
         have_ts = _pd.Timestamp(have_str)
         parts = []
         if missing_codes:

@@ -1,4 +1,4 @@
-import { act, fireEvent, render, screen } from '@testing-library/react';
+import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { KdjBreadthPoint, KdjBreadthResponse } from '../../../api/publicFund';
 
@@ -458,5 +458,69 @@ describe('上升段累计收益排行个股 tooltip', () => {
 
     const scoreLabel = await screen.findByText('当前评分');
     expect(scoreLabel.parentElement).toHaveTextContent('86');
+  });
+});
+
+describe('机会风险主图上升段标签叠加个股区间涨跌幅', () => {
+  type RiskLabel = { formatter?: string; rich?: Record<string, { color?: string }> };
+  const lastRiskAreaLabel = (): RiskLabel | undefined => {
+    const calls = echartsMocks.chart.setOption.mock.calls;
+    const option = calls[calls.length - 1]?.[0] as {
+      series?: Array<{ markArea?: { data?: Array<[{ label?: RiskLabel }, { xAxis?: string }]> } }>;
+    } | undefined;
+    return option?.series?.[0]?.markArea?.data?.[0]?.[0]?.label;
+  };
+
+  it('未叠加个股时保持单行；叠加后第二行显示该段个股涨跌幅', async () => {
+    apiMocks.fetchKdjBreadth.mockResolvedValue(allResponse);
+    apiMocks.fetchOpriskRiseRankings.mockResolvedValue({
+      latest_date: DATES[DATES.length - 1],
+      limit_a: 10,
+      limit_hk: 5,
+      snapshot_version: 5,
+      boards: [{
+        board: 'all',
+        label: '全市场',
+        windows: [{
+          key: '1y',
+          label: '1年',
+          start: DATES[0],
+          end: DATES[DATES.length - 1],
+          items: [{
+            code: '600519', name: '贵州茅台', market: 'A',
+            pct: 10, days: 1, segs_total: 1, segments: [],
+          }],
+          win_rate_items: [],
+        }],
+      }],
+    });
+    apiMocks.fetchStockPeriodSeries.mockResolvedValue({
+      code: '600519',
+      name: '贵州茅台',
+      market: 'A' as const,
+      points: [
+        { date: DATES[0], close: 10 },
+        { date: DATES[DATES.length - 1], close: 8 },
+      ],
+    });
+
+    render(<OpportunityRiskPanel />);
+
+    await waitFor(() => {
+      expect(lastRiskAreaLabel()?.formatter).toBe('+10.0%');
+    });
+
+    const chip = await screen.findByRole('button', { name: /贵州茅台/ });
+    await act(async () => {
+      fireEvent.click(chip);
+    });
+    expect(await screen.findByDisplayValue('贵州茅台')).toBeInTheDocument();
+
+    await waitFor(() => {
+      const label = lastRiskAreaLabel();
+      expect(label?.formatter).toBe('{index|+10.0%}\n{stock|-20.0%}');
+      expect(label?.rich?.index?.color).toBe('#ef4444');
+      expect(label?.rich?.stock?.color).toBe('#22c55e');
+    });
   });
 });

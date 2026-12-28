@@ -124,6 +124,30 @@ const calcSegPcts = (
   }
   return pcts;
 };
+// 单段个股价格统计：段内首末有值收盘复利，并记录最低/最高收盘（labels 与 tooltip 共用）
+type StockSegStats = { low: number; high: number; pct: number };
+const calcStockSegStats = (
+  closeByDate: Map<string, number | null>,
+  pts: KdjBreadthPoint[],
+  a: number,
+  b: number,
+): StockSegStats | null => {
+  let first: number | null = null;
+  let last: number | null = null;
+  let low: number | null = null;
+  let high: number | null = null;
+  for (let i = a; i <= b; i++) {
+    const c = closeByDate.get(pts[i].date);
+    if (c != null && c > 0) {
+      if (first == null) first = c;
+      last = c;
+      if (low == null || c < low) low = c;
+      if (high == null || c > high) high = c;
+    }
+  }
+  if (first == null || last == null || low == null || high == null || first <= 0) return null;
+  return { low, high, pct: (last / first - 1) * 100 };
+};
 // 各段复利合成：∏(1 + 段涨幅) − 1；无有效段返回 null
 const compoundPcts = (pcts: number[]): number | null =>
   pcts.length ? (pcts.reduce((acc, p) => acc * (1 + p / 100), 1) - 1) * 100 : null;
@@ -1392,15 +1416,29 @@ const OpportunityRiskPanel: React.FC<{
       const c1 = pts[s.b].sh_close;
       const chgPct = c0 != null && c1 != null && c0 > 0 ? (c1 / c0 - 1) * 100 : null;
       const down = chgPct != null && chgPct < 0;
+      const indexText = chgPct == null ? '' : `${chgPct >= 0 ? '+' : ''}${chgPct.toFixed(1)}%`;
+      // 叠加个股时，在指数段涨幅下方换行显示该段个股涨跌幅（同段内首末有值收盘复利）
+      const stockSeg = stockOverlay && stockCloseByDate
+        ? calcStockSegStats(stockCloseByDate, pts, s.a, s.b)
+        : null;
+      const stockPct = stockSeg?.pct ?? null;
+      const stockText = stockPct == null ? '' : `${stockPct >= 0 ? '+' : ''}${stockPct.toFixed(1)}%`;
+      const twoLine = chgPct != null && stockPct != null;
       return [
         {
           xAxis: dates[s.a],
           itemStyle: { color: down ? 'rgba(34,197,94,0.09)' : 'rgba(239,68,68,0.09)' },
-          // 框顶标注：段内指数涨跌幅（涨红/跌绿，同市场风控曲线阶段涨跌样式）
+          // 框顶标注：段内指数涨跌幅（涨红/跌绿）；叠加个股时第二行为个股段内涨跌幅
           label: {
             show: chgPct != null,
-            formatter: chgPct == null ? '' : `${chgPct >= 0 ? '+' : ''}${chgPct.toFixed(1)}%`,
+            formatter: twoLine ? `{index|${indexText}}\n{stock|${stockText}}` : indexText,
             color: chgPct != null && chgPct >= 0 ? UP : DOWN,
+            rich: twoLine
+              ? {
+                index: { color: chgPct >= 0 ? UP : DOWN, fontSize: 10 },
+                stock: { color: stockPct >= 0 ? UP : DOWN, fontSize: 9 },
+              }
+              : undefined,
             fontSize: 10,
             position: 'insideTop' as const,
             distance: 3,
@@ -1461,24 +1499,10 @@ const OpportunityRiskPanel: React.FC<{
               segHtml += segRow(`本${isRise ? '上升' : '下降'}段${meta.indexName}`, (c1 / c0 - 1) * 100);
             }
             if (stockCloseByDate && stockOverlay) {
-              let first: number | null = null;
-              let last: number | null = null;
-              let low: number | null = null;
-              let high: number | null = null;
-              for (let i = segHit.a; i <= segHit.b; i++) {
-                const c = stockCloseByDate.get(pts[i].date);
-                if (c != null && c > 0) {
-                  if (first == null) first = c;
-                  last = c;
-                  if (low == null || c < low) low = c;
-                  if (high == null || c > high) high = c;
-                }
-              }
-              if (first != null && last != null) {
-                const priceRange = low != null && high != null
-                  ? `（${low.toFixed(2)} ~ ${high.toFixed(2)}）`
-                  : '';
-                segHtml += segRow(`${stockOverlay.label} 本${isRise ? '上升' : '下降'}段`, (last / first - 1) * 100, priceRange);
+              const stockSeg = calcStockSegStats(stockCloseByDate, pts, segHit.a, segHit.b);
+              if (stockSeg) {
+                const priceRange = `（${stockSeg.low.toFixed(2)} ~ ${stockSeg.high.toFixed(2)}）`;
+                segHtml += segRow(`${stockOverlay.label} 本${isRise ? '上升' : '下降'}段`, stockSeg.pct, priceRange);
               }
             }
           }
@@ -1910,7 +1934,7 @@ const OpportunityRiskPanel: React.FC<{
       {data && (
         <>
           <div className="mt-1 text-[10px] text-tertiary-text">
-            {data.note} · 默认展示 1 年，可切换区间或全量 · {meta.indexName}为右轴 · 曲线经 3 日移动平均平滑显示（悬浮数值为当日真实值） · 金钉=当日综合评分 &gt;80 的交易日（钉在风险曲线上，相邻连续只标评分最高的一日） · 背景框=风险值波动段（升幅/跌幅 ≥2 个百分点，之字转折确认；按「风险」开关切换上升/下降；段内指数上涨红色、下跌绿色，框顶标注=段内{meta.indexName}涨跌幅）{stockOverlay ? ` · 叠加${stockSeries?.market === 'HK' ? '港股' : '个股'}橙线=以当前展示窗口首个有值日归一化的期间涨跌幅（${stockSeries?.market === 'HK' ? '港股不复权收盘价，休市日沿用前收盘' : 'A 股后复权收盘价'}，右二轴，拖动区间自动重算）` : ''}
+            {data.note} · 默认展示 1 年，可切换区间或全量 · {meta.indexName}为右轴 · 曲线经 3 日移动平均平滑显示（悬浮数值为当日真实值） · 金钉=当日综合评分 &gt;80 的交易日（钉在风险曲线上，相邻连续只标评分最高的一日） · 背景框=风险值波动段（升幅/跌幅 ≥2 个百分点，之字转折确认；按「风险」开关切换上升/下降；段内指数上涨红色、下跌绿色，框顶标注=段内{meta.indexName}涨跌幅{stockOverlay ? '，第二行=该段个股涨跌幅' : ''}）{stockOverlay ? ` · 叠加${stockSeries?.market === 'HK' ? '港股' : '个股'}橙线=以当前展示窗口首个有值日归一化的期间涨跌幅（${stockSeries?.market === 'HK' ? '港股不复权收盘价，休市日沿用前收盘' : 'A 股后复权收盘价'}，右二轴，拖动区间自动重算）` : ''}
           </div>
           {/* 智能策略解读 */}
           <div className="mt-3 rounded-lg border border-white/10 bg-black/20 p-3">
