@@ -2,8 +2,8 @@
 // 红线=风险值（超买占比 K>75 且 D>75）、绿线=机会值（超卖占比 K<15 且 D<15）、蓝线=上证（右轴）
 import type React from 'react';
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { AutoComplete, Button, Card, Drawer, Spin, Table, Tooltip } from 'antd';
-import { Loader2, Star, TrendingDown, TrendingUp, Trophy, X } from 'lucide-react';
+import { AutoComplete, Button, Card, Drawer, Input, Spin, Table, Tooltip } from 'antd';
+import { Loader2, Search, Star, TrendingDown, TrendingUp, Trophy, X } from 'lucide-react';
 import * as echarts from 'echarts/core';
 import { LineChart } from 'echarts/charts';
 import {
@@ -17,6 +17,7 @@ import {
 import { CanvasRenderer } from 'echarts/renderers';
 import {
   fetchKdjBreadth,
+  fetchOpriskScorePercentiles,
   fetchOpriskRiseRankings,
   fetchStockKdjScoresLatest,
   fetchStockPeriodSeries,
@@ -31,6 +32,8 @@ import {
 } from '../../api/publicFund';
 import { hkStockApi } from '../../api/hkMonitor';
 import { compareLossRatio, favRowDefaultCmp } from '../../utils/opportunityRiskSort';
+import { normalizeQuery } from '../../utils/normalizeQuery';
+import { matchesPinyinKeyword } from '../../utils/pinyinSearch';
 import {
   collectOpriskTopAppearances,
   collectOpriskTopProfitRatios,
@@ -869,6 +872,12 @@ const OpportunityRiskPanel: React.FC<{
   const [opriskRankingsError, setOpriskRankingsError] = useState<string | null>(null);
   // 个股评分排行抽屉：范围为上升段排行（收益榜 + 胜率榜）全部个股
   const [scoreDrawerOpen, setScoreDrawerOpen] = useState(false);
+  const [scoreSearch, setScoreSearch] = useState('');
+  const [scorePercentiles, setScorePercentiles] = useState<Record<string, number | null>>({});
+  const [scorePercentilesLoading, setScorePercentilesLoading] = useState(false);
+  const [scorePercentilesError, setScorePercentilesError] = useState<string | null>(null);
+  const scorePercentileCacheRef = useRef(new Map<string, Record<string, number | null>>());
+  const scorePercentileSeqRef = useRef(0);
 
   // 全量评分排行已随排行榜快照每日更新；奖杯标记仍只取 A 股前 5 + 港股前 3
   const opriskScoreDrawerStocks = useMemo<{
@@ -1022,6 +1031,50 @@ const OpportunityRiskPanel: React.FC<{
   const scorePctLabel = effStart === rangeStartIdx && effEnd === pts.length - 1
     ? (range === 'all' ? '全量分位' : `近${RANGE_LABEL[range]}分位`)
     : '区间分位';
+
+  // 评分排行的分位跟随外部主图当前生效的时间范围（含手动缩放后的可视区间）
+  const scorePercentileStart = pts[effStart]?.date ?? null;
+  const scorePercentileEnd = pts[effEnd]?.date ?? null;
+
+  useEffect(() => {
+    if (!scoreDrawerOpen || !opriskRankings || !scorePercentileStart || !scorePercentileEnd) return;
+    const key = `${opriskRankings.latest_date}|${scorePercentileStart}|${scorePercentileEnd}`;
+    const seq = ++scorePercentileSeqRef.current;
+    const cached = scorePercentileCacheRef.current.get(key);
+    if (cached) {
+      setScorePercentiles(cached);
+      setScorePercentilesLoading(false);
+      setScorePercentilesError(null);
+      return;
+    }
+    let cancelled = false;
+    setScorePercentiles({});
+    setScorePercentilesLoading(true);
+    setScorePercentilesError(null);
+    fetchOpriskScorePercentiles(scorePercentileStart, scorePercentileEnd)
+      .then((resp) => {
+        if (cancelled || seq !== scorePercentileSeqRef.current) return;
+        if (opriskRankings.latest_date && resp.latest_date !== opriskRankings.latest_date) {
+          setScorePercentilesError('评分排行已更新，请刷新页面后查看分位');
+          return;
+        }
+        const next: Record<string, number | null> = {};
+        for (const item of resp.items ?? []) {
+          next[`${item.market}:${item.code}`] = item.score_percentile ?? null;
+        }
+        scorePercentileCacheRef.current.set(key, next);
+        setScorePercentiles(next);
+      })
+      .catch((err) => {
+        if (!cancelled && seq === scorePercentileSeqRef.current) {
+          setScorePercentilesError(err instanceof Error ? err.message : '分位加载失败');
+        }
+      })
+      .finally(() => {
+        if (!cancelled && seq === scorePercentileSeqRef.current) setScorePercentilesLoading(false);
+      });
+    return () => { cancelled = true; };
+  }, [scoreDrawerOpen, opriskRankings, scorePercentileStart, scorePercentileEnd]);
 
   const searchSymbols = async (q: string) => {
     const seq = ++symbolSearchSeq.current;
@@ -1475,15 +1528,40 @@ const OpportunityRiskPanel: React.FC<{
     return rows.sort((a, b) => b.score - a.score || a.fav.code.localeCompare(b.fav.code));
   }, [opriskScoreDrawerStocks]);
 
-  const { scoreUpRows, scoreDownRows } = useMemo(() => {
+  const scoreSearchKeyword = normalizeQuery(scoreSearch);
+  const {
+    scoreUpRows,
+    scoreDownRows,
+    scoreUpTotal,
+    scoreDownTotal,
+  } = useMemo(() => {
     const scoreUpRows: OpriskScoreRankRow[] = [];
     const scoreDownRows: OpriskScoreRankRow[] = [];
+    let scoreUpTotal = 0;
+    let scoreDownTotal = 0;
     for (const row of scoreRankRows) {
-      if ((row.score_change ?? 0) > 0) scoreUpRows.push(row);
-      else if ((row.score_change ?? 0) < 0) scoreDownRows.push(row);
+      const change = row.score_change ?? 0;
+      if (change === 0) continue;
+      const isUp = change > 0;
+      if (isUp) scoreUpTotal += 1;
+      else scoreDownTotal += 1;
+      if (scoreSearchKeyword) {
+        const codeMatched = row.fav.code.toLowerCase().includes(scoreSearchKeyword);
+        const name = normalizeQuery(row.fav.name);
+        if (!codeMatched && !matchesPinyinKeyword(scoreSearchKeyword, name)) continue;
+      }
+      if (isUp) scoreUpRows.push(row);
+      else scoreDownRows.push(row);
     }
-    return { scoreUpRows, scoreDownRows };
-  }, [scoreRankRows]);
+    return { scoreUpRows, scoreDownRows, scoreUpTotal, scoreDownTotal };
+  }, [scoreRankRows, scoreSearchKeyword]);
+  const scoreSearchActive = scoreSearchKeyword.length > 0;
+  const scoreSearchNoResult = scoreSearchActive
+    && !opriskRankingsLoading
+    && scoreUpRows.length + scoreDownRows.length === 0;
+  const scorePercentileOf = (row: OpriskScoreRankRow): number | null => (
+    scorePercentiles[`${row.fav.market}:${row.fav.code}`] ?? null
+  );
 
   const scoreDrawerColumns = [
     stockColumn(
@@ -1565,6 +1643,40 @@ const OpportunityRiskPanel: React.FC<{
             </button>
           </Tooltip>
         );
+      },
+    },
+    {
+      title: (
+        <div
+          className="flex flex-col items-center leading-tight"
+          title={`当前评分在 ${scorePercentileStart ?? '--'} 至 ${scorePercentileEnd ?? '--'} 该股全部有效历史评分中的分位（并列取中位秩）；点击表头可排序`}
+        >
+          <span className="whitespace-nowrap">分数分位</span>
+          <span className="mt-0.5 whitespace-nowrap font-mono text-[10px] font-normal leading-none text-tertiary-text">
+            {scorePctLabel}
+          </span>
+        </div>
+      ),
+      align: 'center' as const,
+      width: 100,
+      sorter: (a: OpriskScoreRankRow, b: OpriskScoreRankRow) => {
+        const av = scorePercentileOf(a);
+        const bv = scorePercentileOf(b);
+        if (av == null && bv == null) return 0;
+        if (av == null) return -1;
+        if (bv == null) return 1;
+        return av - bv;
+      },
+      // 首次点击优先查看高分位（降序），再切换升序
+      sortDirections: ['descend', 'ascend'] as ('descend' | 'ascend')[],
+      showSorterTooltip: false,
+      render: (_: unknown, row: OpriskScoreRankRow) => {
+        if (scorePercentilesLoading) {
+          return <span className="text-tertiary-text" title="按所选区间加载分位数据中">…</span>;
+        }
+        const percentile = scorePercentileOf(row);
+        if (percentile == null) return <span className="text-tertiary-text">--</span>;
+        return <span className="font-mono">{percentile.toFixed(1)}%</span>;
       },
     },
   ];
@@ -2292,20 +2404,43 @@ const OpportunityRiskPanel: React.FC<{
         destroyOnHidden
       >
         <div className="flex flex-col gap-3">
+          <Input
+            allowClear
+            aria-label="搜索评分排行个股"
+            value={scoreSearch}
+            onChange={(e) => setScoreSearch(e.target.value)}
+            prefix={<Search className="h-4 w-4 text-tertiary-text" />}
+            placeholder="搜索代码、名称或拼音（全拼/首字母）"
+            autoComplete="off"
+            spellCheck={false}
+          />
           <div className="text-[11px] leading-4 text-tertiary-text">
             个股范围 =「上升段累计收益排行」收益榜 + 胜率榜全部个股（去重）；A 股评分取「个股全量」技术评分，
             港股评分取「港股通监控」技术评分（机会 80% + 趋势确认 20% − 过热扣分）。
             评分日：A 股 {formatScoreDate(opriskRankings?.score_date_a) ?? '--'} · 港股 {formatScoreDate(opriskRankings?.score_date_hk) ?? '--'}。
             按当前评分与各自上一交易日评分比较：评分上升、评分下降分别列示，评分持平、无当前评分或无上一交易日评分的不列入；两张表均默认按当前评分从高到低排列。
+            「分数分位」按机会风险主图当前选择的时间范围（手动缩放后按可视区间）内该股全部有效历史评分计算，并列值取中位秩；切换主图区间会重算，无有效样本显示 --。
           </div>
+          {scorePercentilesError && (
+            <div className="text-[11px]" style={{ color: UP }}>
+              分数分位加载失败：{scorePercentilesError}
+            </div>
+          )}
           {opriskRankingsError ? (
             <div className="py-3 text-sm" style={{ color: UP }}>{opriskRankingsError}</div>
+          ) : scoreSearchNoResult ? (
+            <div className="flex flex-col items-center gap-1 py-10 text-center text-sm text-secondary-text">
+              <span>未找到匹配「{scoreSearch.trim()}」的个股</span>
+              <span className="text-[11px] text-tertiary-text">支持股票代码、名称、拼音全拼或首字母</span>
+            </div>
           ) : (
             <>
               <div>
                 <div className="mb-1 flex items-center justify-between text-xs font-medium text-secondary-text">
                   <span>相比上一交易日，评分上升排行</span>
-                  <span>{scoreUpRows.length} 只</span>
+                  <span>
+                    {scoreSearchActive ? `${scoreUpRows.length} / ${scoreUpTotal} 只` : `${scoreUpRows.length} 只`}
+                  </span>
                 </div>
                 <Table<OpriskScoreRankRow>
                   size="small"
@@ -2315,14 +2450,20 @@ const OpportunityRiskPanel: React.FC<{
                   rowKey={(r) => `${r.fav.market}:${r.fav.code}`}
                   onHeaderRow={() => ({ style: { whiteSpace: 'nowrap' } as React.CSSProperties })}
                   scroll={{ y: 320 }}
-                  locale={{ emptyText: opriskRankingsLoading ? '排行数据加载中…' : '暂无评分上升个股' }}
+                  locale={{
+                    emptyText: opriskRankingsLoading
+                      ? '排行数据加载中…'
+                      : scoreSearchActive ? '没有匹配的个股' : '暂无评分上升个股',
+                  }}
                   columns={scoreDrawerColumns}
                 />
               </div>
               <div>
                 <div className="mb-1 flex items-center justify-between text-xs font-medium text-secondary-text">
                   <span>相比上一交易日，评分下降排行</span>
-                  <span>{scoreDownRows.length} 只</span>
+                  <span>
+                    {scoreSearchActive ? `${scoreDownRows.length} / ${scoreDownTotal} 只` : `${scoreDownRows.length} 只`}
+                  </span>
                 </div>
                 <Table<OpriskScoreRankRow>
                   size="small"
@@ -2332,7 +2473,11 @@ const OpportunityRiskPanel: React.FC<{
                   rowKey={(r) => `${r.fav.market}:${r.fav.code}`}
                   onHeaderRow={() => ({ style: { whiteSpace: 'nowrap' } as React.CSSProperties })}
                   scroll={{ y: 320 }}
-                  locale={{ emptyText: opriskRankingsLoading ? '排行数据加载中…' : '暂无评分下降个股' }}
+                  locale={{
+                    emptyText: opriskRankingsLoading
+                      ? '排行数据加载中…'
+                      : scoreSearchActive ? '没有匹配的个股' : '暂无评分下降个股',
+                  }}
                   columns={scoreDrawerColumns}
                 />
               </div>

@@ -116,7 +116,7 @@ def test_rankings_endpoint_caches_by_latest_date(monkeypatch):
     monkeypatch.setattr(
         market_endpoint,
         "_build_oprisk_rise_rankings",
-        lambda latest: calls.append(latest) or response,
+        lambda latest, histories_out=None: calls.append(latest) or response,
     )
     market_endpoint._OPRISK_RANK_CACHE.clear()
     try:
@@ -287,10 +287,160 @@ def test_previous_scores_use_second_last_daily_score(monkeypatch):
             if code == "A1" else {"2026-12-24": 50, "2026-12-28": 55}
         ),
     )
-    a_prev = market_endpoint._oprisk_previous_scores("A", candidates, {"A1": 80.0}, "2026-12-25")
-    hk_prev = market_endpoint._oprisk_previous_scores("HK", candidates, {"HK1": 55.0}, "20261228")
+    a_histories = {}
+    hk_histories = {}
+    a_prev = market_endpoint._oprisk_previous_scores(
+        "A", candidates, {"A1": 80.0}, "2026-12-25", histories_out=a_histories,
+    )
+    hk_prev = market_endpoint._oprisk_previous_scores(
+        "HK", candidates, {"HK1": 55.0}, "20261228", histories_out=hk_histories,
+    )
     assert a_prev == {"A1": 70}
     assert hk_prev == {"HK1": 50}
+    assert a_histories == {"A1": {"2026-12-23": 60, "2026-12-24": 70, "2026-12-25": 80}}
+    assert hk_histories == {"HK1": {"2026-12-24": 50, "2026-12-28": 55}}
+
+
+def test_midrank_percentile_matches_tooltip_formula():
+    assert market_endpoint._oprisk_midrank_percentile([50, 60, 70, 80], 70) == 62.5
+    assert market_endpoint._oprisk_midrank_percentile([70, 70, 80], 70) == 33.3
+    assert market_endpoint._oprisk_midrank_percentile([30, 40], 80) == 100.0
+    assert market_endpoint._oprisk_midrank_percentile([], 80) is None
+
+
+def test_oprisk_score_history_sidecar_roundtrip(monkeypatch):
+    import src.storage as storage
+    from api.v1.schemas.market import OpriskRiseRankingsResponse
+    from src.storage import DatabaseManager
+
+    DatabaseManager.reset_instance()
+    db = DatabaseManager(db_url="sqlite:///:memory:")
+    try:
+        monkeypatch.setattr(storage, "DatabaseManager", lambda: db)
+        histories = {
+            "A": {"600519": {"2026-12-24": 70, "2026-12-25": 80}},
+            "HK": {"00700": {"2026-12-28": 60}},
+        }
+        market_endpoint._save_oprisk_rise_rank_snapshot(
+            OpriskRiseRankingsResponse(latest_date="2026-12-25", snapshot_version=7),
+            histories=histories,
+        )
+        assert market_endpoint._load_oprisk_score_histories("2026-12-25") == histories
+
+        newer = {"A": {"600519": {"2026-12-26": 85}}, "HK": {}}
+        market_endpoint._save_oprisk_score_histories("2026-12-26", newer)
+        assert market_endpoint._load_oprisk_score_histories("2026-12-25") is None
+        assert market_endpoint._load_oprisk_score_histories("2026-12-26") == newer
+
+        # 空历史不覆盖已有缓存；已落库的空缓存按缺失处理，触发下次补算
+        market_endpoint._save_oprisk_score_histories("2026-12-27", {"A": {}, "HK": {}})
+        assert market_endpoint._load_oprisk_score_histories("2026-12-26") == newer
+        from sqlalchemy import text
+
+        with db.get_session() as session:
+            conn = session.connection()
+            market_endpoint._ensure_oprisk_score_history_table(conn)
+            conn.execute(text(
+                f"INSERT OR REPLACE INTO {market_endpoint._OPRISK_SCORE_HISTORY_TABLE}"
+                "(latest_date, payload_json, updated_at) VALUES (:d, :p, :u)"
+            ), {"d": "2026-12-27", "p": '{"A":{},"HK":{}}', "u": "2026-12-28T00:00:00"})
+            session.commit()
+        assert market_endpoint._load_oprisk_score_histories("2026-12-27") is None
+    finally:
+        DatabaseManager.reset_instance()
+
+
+def test_score_percentiles_endpoint_uses_external_date_range(monkeypatch):
+    from api.v1.schemas.market import (
+        OpriskRiseRankingsResponse,
+        OpriskScoreRankItem,
+    )
+
+    snapshot = OpriskRiseRankingsResponse(
+        latest_date="2026-12-25",
+        score_ranking_all=[
+            OpriskScoreRankItem(code="001309", market="A", score=75, return_rank=True),
+            OpriskScoreRankItem(code="00700", market="HK", score=80, return_rank=True),
+        ],
+    )
+    histories = {
+        "A": {"001309": {"2026-09-01": 10, "2026-11-01": 70, "2026-12-01": 80}},
+        "HK": {"00700": {"2026-12-20": 70, "2026-12-24": 80, "2026-12-28": 80}},
+    }
+    monkeypatch.setattr(market_endpoint, "_load_latest_oprisk_rise_rank_snapshot", lambda: snapshot)
+    monkeypatch.setattr(market_endpoint, "_load_oprisk_score_histories", lambda date: histories)
+
+    resp = market_endpoint.get_oprisk_score_percentiles(start="2026-11-01", end="2026-12-31")
+
+    by_code = {item.code: item.score_percentile for item in resp.items}
+    assert by_code == {"001309": 50.0, "00700": 66.7}
+    assert resp.latest_date == "2026-12-25"
+    assert resp.start == "2026-11-01"
+    assert resp.end == "2026-12-31"
+
+
+def test_score_percentiles_endpoint_builds_missing_history_once(monkeypatch):
+    from api.v1.schemas.market import (
+        OpriskRiseRankingsResponse,
+        OpriskScoreRankItem,
+    )
+
+    snapshot = OpriskRiseRankingsResponse(
+        latest_date="2026-12-25",
+        score_ranking_all=[
+            OpriskScoreRankItem(code="001309", market="A", score=75, return_rank=True),
+        ],
+    )
+    histories = {"A": {"001309": {"2026-12-25": 75}}, "HK": {}}
+    saved = []
+    monkeypatch.setattr(market_endpoint, "_load_latest_oprisk_rise_rank_snapshot", lambda: snapshot)
+    monkeypatch.setattr(market_endpoint, "_load_oprisk_score_histories", lambda date: None)
+    monkeypatch.setattr(
+        market_endpoint,
+        "_oprisk_score_histories_from_snapshot",
+        lambda resp: histories,
+    )
+    monkeypatch.setattr(
+        market_endpoint,
+        "_save_oprisk_score_histories",
+        lambda date, payload: saved.append((date, payload)),
+    )
+
+    resp = market_endpoint.get_oprisk_score_percentiles(start="2026-12-01", end="2026-12-31")
+
+    assert resp.items[0].score_percentile == 50.0
+    assert saved == [("2026-12-25", histories)]
+
+
+def test_score_histories_from_snapshot_covers_a_and_hk_candidates(monkeypatch):
+    from api.v1.schemas.market import (
+        OpriskRiseRankingsResponse,
+        OpriskScoreRankItem,
+    )
+
+    snapshot = OpriskRiseRankingsResponse(
+        latest_date="2026-12-25",
+        score_ranking_all=[
+            OpriskScoreRankItem(code="001309", market="A", score=75, return_rank=True),
+            OpriskScoreRankItem(code="00700", market="HK", score=80, return_rank=True),
+        ],
+        score_date_a="2026-12-25",
+        score_date_hk="20261228",
+    )
+
+    def fake_scores(market: str, code: str, end_date: str):
+        return (
+            {"2026-12-24": 60, "2026-12-25": 75}
+            if market == "A" else {"2026-12-24": 70, "2026-12-28": 80}
+        )
+
+    monkeypatch.setattr(market_endpoint, "_stock_score_periods", fake_scores)
+    histories = market_endpoint._oprisk_score_histories_from_snapshot(snapshot)
+
+    assert histories == {
+        "A": {"001309": {"2026-12-24": 60, "2026-12-25": 75}},
+        "HK": {"00700": {"2026-12-24": 70, "2026-12-28": 80}},
+    }
 
 
 def test_attach_rank_scores_sets_current_score_for_all_rank_items():

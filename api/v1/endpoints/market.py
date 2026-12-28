@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import logging
+import math
 from datetime import date
 import threading
 from typing import Any, NamedTuple, Optional
@@ -74,6 +75,8 @@ from api.v1.schemas.market import (
     OpriskRankWindow,
     OpriskRiseRankingsResponse,
     OpriskScoreRankItem,
+    OpriskScorePercentileItem,
+    OpriskScorePercentilesResponse,
     OverlaySymbolItem,
     OverlaySymbolSearchResponse,
     StockKdjRecommendItem,
@@ -2251,9 +2254,18 @@ def get_industry_kdj_all(
 
 _STOCK_KDJ_CACHE: dict = {}  # key: (code, days, latest) → (时间戳, StockKdjResponse)
 _STOCK_KDJ_LATEST_CACHE: dict = {}  # key: latest → (时间戳, StockKdjLatestResponse)
-_STOCK_KDJ_LATEST_INTRADAY_CACHE: dict = {}  # key: (latest, 实时日期, 快照时间) → (时间戳, StockKdjLatestResponse)
+_STOCK_KDJ_LATEST_INTRADAY_CACHE: dict = {}  # key: (完整日, 实时日期, 快照时间) → (时间戳, StockKdjLatestResponse)
+_STOCK_KDJ_UNIVERSE_CACHE: dict = {}  # key: 完整日 → (时间戳, code tuple)
 _STOCK_KDJ_CACHE_TTL = 1800
+_STOCK_KDJ_POSTCLOSE_CACHE_TTL = 12 * 3600
+_STOCK_KDJ_UNIVERSE_CACHE_TTL = 6 * 3600
 _STOCK_KDJ_PCT_WINDOW = 250  # 分位窗口（交易日，近1年）
+_STOCK_KDJ_INCREMENTAL_LOCK = threading.Lock()
+_STOCK_KDJ_LATEST_LOCKS: dict[str, threading.Lock] = {}
+_STOCK_KDJ_LATEST_LOCKS_GUARD = threading.Lock()
+_STOCK_KDJ_PREWARM_LOCK = threading.Lock()
+_STOCK_KDJ_PREWARMED_SIGNATURE: Optional[tuple[str, int]] = None
+_STOCK_KDJ_PREWARMED_INTRADAY_SIGNATURE: Optional[tuple[str, str, str]] = None
 _RECOMMEND_RULE_VERSION = 2
 _RECOMMEND_MIN_SCORE = 60
 _RECOMMEND_MIN_TREND_SCORE = 62
@@ -2262,6 +2274,19 @@ _RECOMMEND_OVERHEAT_LIMIT = 50  # overheat_score 必须严格小于该值
 _STOCK_SCORE_INPUTS_CACHE: dict = {}  # key: end_date → (时间戳, code → 评分输入/分项)
 _STOCK_SCORE_INPUTS_TTL = 1800
 _STOCK_SCORE_INPUTS_LOCK = threading.Lock()
+
+_STOCK_DAILY_COMPLETE_RATIO = 0.98
+_STOCK_DAILY_COMPLETE_LOOKBACK_DAYS = 20
+
+
+def _stock_kdj_latest_lock(key: str) -> threading.Lock:
+    """Return the per-key lock used to coalesce cold latest-score calculations."""
+    with _STOCK_KDJ_LATEST_LOCKS_GUARD:
+        lock = _STOCK_KDJ_LATEST_LOCKS.get(key)
+        if lock is None:
+            lock = threading.Lock()
+            _STOCK_KDJ_LATEST_LOCKS[key] = lock
+        return lock
 
 
 def _load_stock_score_inputs(db, end_date: str) -> dict[str, dict]:
@@ -2569,34 +2594,113 @@ def _a_share_today_iso() -> str:
     return get_market_now("cn").date().isoformat()
 
 
-def _a_share_intraday_snapshot(db) -> Optional[_AShareIntradaySnapshot]:
-    """读取今日 A 股实时快照；仅当实时日线晚于已完成日线时返回。
+def _a_share_is_after_close() -> bool:
+    """A 股是否已收盘并留出最后一轮扫描的落库时间。"""
+    from src.core.trading_calendar import get_market_now
 
-    实时快照只用于盘中临时评分，不写入 stock_daily / stock_kdj_daily。
+    now = get_market_now("cn")
+    return (now.hour, now.minute) >= (15, 5)
+
+
+def _stock_date_iso(value: Any) -> str:
+    digits = "".join(ch for ch in str(value) if ch.isdigit())[:8]
+    if len(digits) == 8:
+        return f"{digits[:4]}-{digits[4:6]}-{digits[6:]}"
+    return str(value)[:10]
+
+
+class _AShareDailyCoverage(NamedTuple):
+    latest_date: str
+    is_complete: bool
+    latest_complete_date: Optional[str]
+    current_count: int
+    baseline_count: int
+
+
+def _a_share_daily_coverage(conn) -> Optional[_AShareDailyCoverage]:
+    """判断 stock_daily 最新 A 股日线是否完整，并返回最近完整交易日。
+
+    盘后同步会分批写入 stock_daily。不能只看 MAX(date)：只要第一只股票写入当日
+    数据，最新日期就会变成当日。这里将当日覆盖数与最近 20 个交易日的最大覆盖数
+    比较，达到 98% 才视为完整；否则继续使用最后一个完整交易日作为正式口径基线。
+    """
+    latest_raw = conn.execute(text(
+        "SELECT MAX(date) FROM stock_daily WHERE code NOT LIKE '%.%'"
+    )).scalar()
+    if not latest_raw:
+        return None
+    latest_date = _stock_date_iso(latest_raw)
+    count_sql = text(
+        "SELECT COUNT(DISTINCT code) FROM stock_daily "
+        "WHERE date = :d AND code NOT LIKE '%.%'"
+    )
+    current_count = int(conn.execute(count_sql, {"d": latest_date}).scalar() or 0)
+
+    prior_rows = conn.execute(text("""
+        SELECT DISTINCT date FROM stock_daily
+        WHERE code NOT LIKE '%.%' AND date < :d
+        ORDER BY date DESC LIMIT :n
+    """), {"d": latest_date, "n": _STOCK_DAILY_COMPLETE_LOOKBACK_DAYS}).fetchall()
+    prior_counts = []
+    for (raw_date,) in prior_rows:
+        d = _stock_date_iso(raw_date)
+        count = int(conn.execute(count_sql, {"d": d}).scalar() or 0)
+        if count > 0:
+            prior_counts.append((d, count))
+
+    baseline_count = max((count for _, count in prior_counts), default=0)
+    if baseline_count <= 0:
+        is_complete = current_count > 0
+    else:
+        is_complete = current_count >= baseline_count * _STOCK_DAILY_COMPLETE_RATIO
+
+    latest_complete_date: Optional[str] = latest_date if is_complete else None
+    if not is_complete and baseline_count > 0:
+        threshold = baseline_count * _STOCK_DAILY_COMPLETE_RATIO
+        latest_complete_date = next(
+            (d for d, count in prior_counts if count >= threshold),
+            None,
+        )
+    return _AShareDailyCoverage(
+        latest_date=latest_date,
+        is_complete=is_complete,
+        latest_complete_date=latest_complete_date,
+        current_count=current_count,
+        baseline_count=baseline_count,
+    )
+
+
+def _a_share_intraday_snapshot(db) -> Optional[_AShareIntradaySnapshot]:
+    """读取今日 A 股实时快照；最新日线不完整时沿用上一完整日作为基线。
+
+    实时快照只用于临时评分，不写入 stock_daily / stock_kdj_daily。
+    最新 stock_daily 日线达到覆盖阈值后才切换到正式日线口径；盘后部分写入的
+    当日数据不会提前截断最后一次盘中快照。
     停牌、无成交（volume<=0）或 OHLC 无效的标的不会进入临时评分。
     """
     import pandas as _pd
 
     today = _a_share_today_iso()
 
-    def _iso_date(value: Any) -> str:
-        digits = "".join(ch for ch in str(value) if ch.isdigit())[:8]
-        if len(digits) == 8:
-            return f"{digits[:4]}-{digits[4:6]}-{digits[6:]}"
-        return str(value)[:10]
-
     with db.get_session() as session:
         conn = session.connection()
-        latest_daily_raw = conn.execute(text(
-            "SELECT MAX(date) FROM stock_daily WHERE code NOT LIKE '%.%'"
-        )).scalar()
+        coverage = _a_share_daily_coverage(conn)
         latest_rt_raw = conn.execute(text("SELECT MAX(trade_date) FROM realtime_spot")).scalar()
-        if not latest_daily_raw or not latest_rt_raw:
+        if coverage is None or not latest_rt_raw:
             session.commit()
             return None
-        official_date = _iso_date(latest_daily_raw)
-        rt_date = _iso_date(latest_rt_raw)
-        if rt_date != today or rt_date <= official_date:
+        rt_date = _stock_date_iso(latest_rt_raw)
+        if rt_date != today or rt_date < coverage.latest_date:
+            session.commit()
+            return None
+        if coverage.is_complete and rt_date <= coverage.latest_date:
+            session.commit()
+            return None
+        official_date = (
+            coverage.latest_date if coverage.is_complete
+            else coverage.latest_complete_date
+        )
+        if not official_date:
             session.commit()
             return None
         bars = _pd.read_sql(
@@ -2626,7 +2730,7 @@ def _a_share_intraday_snapshot(db) -> Optional[_AShareIntradaySnapshot]:
     bars["date"] = rt_date
     return _AShareIntradaySnapshot(
         trade_date=rt_date,
-        official_date=official_date,
+        official_date=str(official_date),
         as_of=str(as_of) if as_of is not None else None,
         bars=bars,
     )
@@ -2763,26 +2867,37 @@ def _stock_kdj_latest_items(tail, score_inputs: dict) -> list[StockKdjLatestItem
     return items
 
 
-def _stock_kdj_incremental(db) -> str:
-    """确保 stock_kdj_daily 补到 stock_daily 最新交易日，返回表内最新日期。
+def _stock_kdj_incremental(db, target_date: Optional[str] = None) -> str:
+    """串行执行 KDJ 增量补算，避免并发请求重复写入同一批缺失个股。"""
+    with _STOCK_KDJ_INCREMENTAL_LOCK:
+        return _stock_kdj_incremental_locked(db, target_date=target_date)
+
+
+def _stock_kdj_incremental_locked(db, target_date: Optional[str] = None) -> str:
+    """确保 stock_kdj_daily 补到目标交易日，返回该日期。
 
     最新 KDJ 日可能因 stock_daily 分批落库被只写入部分个股；仅比较 MAX(date)
     会把残缺日误判为已补齐。另有停牌数日后在最新交易日复牌的个股，其上一 KDJ
     交易日并无记录，因此按“当日有行情但当日无 KDJ”对比全部个股并补算。
+    未指定 target_date 时沿用全局最新 stock_daily 日期；盘中临时口径只补最后
+    完整交易日，避免当日部分写入提前触发正式日数据重算。
     """
-    import time as _time
     from datetime import timedelta as _timedelta
 
     import pandas as _pd
 
     from src.stock_kdj import compute_stock_kdj_signals, ensure_stock_kdj_table, write_stock_kdj_rows
+    global _STOCK_KDJ_PREWARMED_SIGNATURE, _STOCK_KDJ_PREWARMED_INTRADAY_SIGNATURE
 
     with db.get_session() as session:
         conn = session.connection()
         ensure_stock_kdj_table(conn)
-        latest_str = conn.execute(text(
-            "SELECT MAX(date) FROM stock_daily WHERE code NOT LIKE '%.%'"
-        )).scalar()
+        if target_date:
+            latest_str = str(target_date)[:10]
+        else:
+            latest_str = conn.execute(text(
+                "SELECT MAX(date) FROM stock_daily WHERE code NOT LIKE '%.%'"
+            )).scalar()
         if not latest_str:
             raise HTTPException(status_code=500, detail={"error": "internal_error", "message": "stock_daily 无数据"})
         have_str = conn.execute(text("SELECT MAX(date) FROM stock_kdj_daily")).scalar()
@@ -2858,11 +2973,20 @@ def _stock_kdj_incremental(db) -> str:
         _STOCK_KDJ_CACHE.clear()
         _STOCK_KDJ_LATEST_CACHE.clear()
         _STOCK_KDJ_LATEST_INTRADAY_CACHE.clear()
+        _STOCK_KDJ_UNIVERSE_CACHE.clear()
+        _STOCK_SCORE_INPUTS_CACHE.clear()
+        _STOCK_KDJ_PREWARMED_SIGNATURE = None
+        _STOCK_KDJ_PREWARMED_INTRADAY_SIGNATURE = None
     return latest_str
 
 
-def _get_stock_kdj_score_official(code: str, days: int) -> StockKdjResponse:
-    """单只个股最新完整交易日评分（官方日线口径，带缓存）。"""
+def _get_stock_kdj_score_official(
+    code: str,
+    days: int,
+    *,
+    target_date: Optional[str] = None,
+) -> StockKdjResponse:
+    """单只个股截至指定交易日的评分（默认最新官方日线口径，带缓存）。"""
     import math as _math
     import time as _time
 
@@ -2881,7 +3005,7 @@ def _get_stock_kdj_score_official(code: str, days: int) -> StockKdjResponse:
 
     code = _norm_stock_code(code)
     db = DatabaseManager()
-    latest_str = _stock_kdj_incremental(db)
+    latest_str = _stock_kdj_incremental(db, target_date=target_date)
 
     cached = _STOCK_KDJ_CACHE.get((code, days, latest_str))
     if cached is not None and _time.time() - cached[0] < _STOCK_KDJ_CACHE_TTL:
@@ -2890,9 +3014,12 @@ def _get_stock_kdj_score_official(code: str, days: int) -> StockKdjResponse:
     with db.get_session() as session:
         conn = session.connection()
         df = _pd.read_sql(
-            text("SELECT * FROM stock_kdj_daily WHERE code = :c ORDER BY date"),
+            text(
+                "SELECT * FROM stock_kdj_daily "
+                "WHERE code = :c AND date <= :e ORDER BY date"
+            ),
             conn,
-            params={"c": code},
+            params={"c": code, "e": latest_str},
             parse_dates=["date"],
         )
         session.commit()
@@ -3102,25 +3229,26 @@ def get_stock_kdj_score(
     days: int = Query(250, ge=30, le=750, description="返回序列长度（交易日）"),
     include_intraday: bool = False,
 ) -> StockKdjResponse:
-    official = _get_stock_kdj_score_official(code, days)
-    if not include_intraday:
-        return official
-    try:
-        from src.storage import DatabaseManager
+    if include_intraday:
+        try:
+            from src.storage import DatabaseManager
 
-        db = DatabaseManager()
-        snapshot = _a_share_intraday_snapshot(db)
-        if snapshot is None:
-            return official
-        intraday = _get_stock_kdj_score_intraday(db, official, snapshot, days)
-        return intraday or official
-    except Exception as exc:
-        logger.warning("Intraday score unavailable for %s, using daily bars: %s", code, exc)
-        return official
+            db = DatabaseManager()
+            snapshot = _a_share_intraday_snapshot(db)
+            if snapshot is not None:
+                base = _get_stock_kdj_score_official(
+                    code, days, target_date=snapshot.official_date,
+                )
+                intraday = _get_stock_kdj_score_intraday(db, base, snapshot, days)
+                if intraday is not None:
+                    return intraday
+        except Exception as exc:
+            logger.warning("Intraday score unavailable for %s, using daily bars: %s", code, exc)
+    return _get_stock_kdj_score_official(code, days)
 
 
 def _get_stock_kdj_scores_latest_official(db, latest_str: str) -> StockKdjLatestResponse:
-    """全市场最新完整交易日评分（官方日线口径，带缓存）。"""
+    """全市场最新完整交易日评分（官方日线口径，带缓存；同日期并发请求只算一次）。"""
     import time as _time
     from datetime import timedelta as _timedelta
 
@@ -3130,50 +3258,108 @@ def _get_stock_kdj_scores_latest_official(db, latest_str: str) -> StockKdjLatest
     if cached is not None and _time.time() - cached[0] < _STOCK_KDJ_CACHE_TTL:
         return cached[1]
 
-    # 窗口起点：近 250 交易日（约 400 自然日，多取无害）
-    cutoff = (date.fromisoformat(latest_str) - _timedelta(days=430)).isoformat()
+    with _stock_kdj_latest_lock(latest_str):
+        cached = _STOCK_KDJ_LATEST_CACHE.get(latest_str)
+        if cached is not None and _time.time() - cached[0] < _STOCK_KDJ_CACHE_TTL:
+            return cached[1]
+
+        # 窗口起点：近 250 交易日（约 400 自然日，多取无害）
+        cutoff = (date.fromisoformat(latest_str) - _timedelta(days=430)).isoformat()
+        with db.get_session() as session:
+            conn = session.connection()
+            df = _pd.read_sql(
+                text("""
+                    SELECT code, date, k, bias20, dist_high60, dist_low60, up_streak, down_streak
+                    FROM stock_kdj_daily WHERE date >= :ws ORDER BY code, date
+                """),
+                conn,
+                params={"ws": cutoff},
+            )
+            session.commit()
+        if df.empty:
+            raise HTTPException(
+                status_code=500,
+                detail={"error": "internal_error", "message": "stock_kdj_daily 无数据"},
+            )
+        df = df.sort_values(["code", "date"])
+        tail = df.groupby("code", sort=False).tail(_STOCK_KDJ_PCT_WINDOW)
+        score_inputs = _load_stock_score_inputs(db, latest_str)
+        items = _stock_kdj_latest_items(tail, score_inputs)
+        resp = StockKdjLatestResponse(latest_date=latest_str, total=len(items), items=items)
+        _STOCK_KDJ_LATEST_CACHE.clear()
+        _STOCK_KDJ_LATEST_CACHE[latest_str] = (_time.time(), resp)
+        return resp
+
+
+def _stock_kdj_universe_codes(db, end_date: str) -> tuple[str, ...]:
+    """返回该完整交易日前后 KDJ 历史中出现的代码全集，避免临时口径缩表。"""
+    import time as _time
+    from datetime import timedelta as _timedelta
+
+    cached = _STOCK_KDJ_UNIVERSE_CACHE.get(end_date)
+    if cached is not None and _time.time() - cached[0] < _STOCK_KDJ_UNIVERSE_CACHE_TTL:
+        return cached[1]
+    window_start = (date.fromisoformat(end_date) - _timedelta(days=430)).isoformat()
     with db.get_session() as session:
         conn = session.connection()
-        df = _pd.read_sql(
+        rows = conn.execute(
             text("""
-                SELECT code, date, k, bias20, dist_high60, dist_low60, up_streak, down_streak
-                FROM stock_kdj_daily WHERE date >= :ws ORDER BY code, date
+                SELECT DISTINCT code FROM stock_kdj_daily
+                WHERE date >= :ws AND date <= :we
             """),
-            conn,
-            params={"ws": cutoff},
-        )
+            {"ws": window_start, "we": end_date},
+        ).scalars().all()
         session.commit()
-    if df.empty:
-        raise HTTPException(
-            status_code=500,
-            detail={"error": "internal_error", "message": "stock_kdj_daily 无数据"},
-        )
-    df = df.sort_values(["code", "date"])
-    tail = df.groupby("code", sort=False).tail(_STOCK_KDJ_PCT_WINDOW)
-    score_inputs = _load_stock_score_inputs(db, latest_str)
-    items = _stock_kdj_latest_items(tail, score_inputs)
-    resp = StockKdjLatestResponse(latest_date=latest_str, total=len(items), items=items)
-    _STOCK_KDJ_LATEST_CACHE.clear()
-    _STOCK_KDJ_LATEST_CACHE[latest_str] = (_time.time(), resp)
-    return resp
+    codes = tuple(sorted({
+        str(code).strip() for code in rows
+        if code is not None and str(code).strip()
+    }))
+    if len(_STOCK_KDJ_UNIVERSE_CACHE) > 12:
+        _STOCK_KDJ_UNIVERSE_CACHE.clear()
+    _STOCK_KDJ_UNIVERSE_CACHE[end_date] = (_time.time(), codes)
+    return codes
 
 
 def _get_stock_kdj_scores_latest_intraday(
     db,
-    latest_str: str,
-    official: StockKdjLatestResponse,
     snapshot: _AShareIntradaySnapshot,
 ) -> Optional[StockKdjLatestResponse]:
-    """用今日实时快照延展 KDJ，返回临时评分；保留官方评分代码全集避免全市场缺行。"""
+    """读取或生成最新快照的临时评分；同一完整日的并发冷计算只执行一次。"""
     import time as _time
+
+    cache_key = (snapshot.official_date, snapshot.trade_date, snapshot.as_of or "")
+    ttl = (
+        _STOCK_KDJ_POSTCLOSE_CACHE_TTL
+        if _a_share_is_after_close()
+        else _STOCK_KDJ_CACHE_TTL
+    )
+    cached = _STOCK_KDJ_LATEST_INTRADAY_CACHE.get(cache_key)
+    if cached is not None and _time.time() - cached[0] < ttl:
+        return cached[1]
+
+    with _stock_kdj_latest_lock(snapshot.official_date):
+        cached = _STOCK_KDJ_LATEST_INTRADAY_CACHE.get(cache_key)
+        if cached is not None and _time.time() - cached[0] < ttl:
+            return cached[1]
+        resp = _compute_stock_kdj_scores_latest_intraday(db, snapshot)
+        if resp is None:
+            return None
+        _STOCK_KDJ_LATEST_INTRADAY_CACHE.clear()
+        _STOCK_KDJ_LATEST_INTRADAY_CACHE[cache_key] = (_time.time(), resp)
+        return resp
+
+
+def _compute_stock_kdj_scores_latest_intraday(
+    db,
+    snapshot: _AShareIntradaySnapshot,
+) -> Optional[StockKdjLatestResponse]:
+    """用实时快照和最后一个完整交易日延展 KDJ，生成全市场临时评分。"""
     from datetime import timedelta as _timedelta
 
     import pandas as _pd
 
-    cache_key = (latest_str, snapshot.trade_date, snapshot.as_of or "")
-    cached = _STOCK_KDJ_LATEST_INTRADAY_CACHE.get(cache_key)
-    if cached is not None and _time.time() - cached[0] < _STOCK_KDJ_CACHE_TTL:
-        return cached[1]
+    # 仅补齐临时口径依赖的“最后一个完整交易日”；当日部分日线不参与计算。
+    _stock_kdj_incremental(db, target_date=snapshot.official_date)
 
     today_signals, score_inputs = _compute_intraday_signal_inputs(db, snapshot)
     if today_signals.empty:
@@ -3215,20 +3401,17 @@ def _get_stock_kdj_scores_latest_intraday(
 
     provisional = {item.code: item for item in items}
     merged: list[StockKdjLatestItem] = []
-    for item in official.items:
-        merged.append(provisional.pop(item.code, None) or StockKdjLatestItem(code=item.code))
+    for code in _stock_kdj_universe_codes(db, snapshot.official_date):
+        merged.append(provisional.pop(code, None) or StockKdjLatestItem(code=code))
     merged.extend(provisional.values())
 
-    resp = StockKdjLatestResponse(
+    return StockKdjLatestResponse(
         latest_date=snapshot.trade_date,
         total=sum(1 for item in merged if item.score is not None),
         items=merged,
         is_intraday=True,
         as_of=snapshot.as_of,
     )
-    _STOCK_KDJ_LATEST_INTRADAY_CACHE.clear()
-    _STOCK_KDJ_LATEST_INTRADAY_CACHE[cache_key] = (_time.time(), resp)
-    return resp
 
 
 @router.get(
@@ -3243,19 +3426,73 @@ def get_stock_kdj_scores_latest(
     from src.storage import DatabaseManager
 
     db = DatabaseManager()
+    if include_intraday:
+        try:
+            snapshot = _a_share_intraday_snapshot(db)
+            if snapshot is not None:
+                intraday = _get_stock_kdj_scores_latest_intraday(db, snapshot)
+                if intraday is not None:
+                    return intraday
+        except Exception as exc:
+            logger.warning("Intraday A-share scores unavailable, using daily bars: %s", exc)
     latest_str = _stock_kdj_incremental(db)
-    official = _get_stock_kdj_scores_latest_official(db, latest_str)
-    if not include_intraday:
-        return official
-    try:
-        snapshot = _a_share_intraday_snapshot(db)
-        if snapshot is None:
-            return official
-        intraday = _get_stock_kdj_scores_latest_intraday(db, latest_str, official, snapshot)
-        return intraday or official
-    except Exception as exc:
-        logger.warning("Intraday A-share scores unavailable, using daily bars: %s", exc)
-        return official
+    return _get_stock_kdj_scores_latest_official(db, latest_str)
+
+
+def prewarm_stock_kdj_scores_cache() -> bool:
+    """盘后预热评分缓存：日线完整时预热正式口径，否则预热最后实时快照口径。
+
+    由 API 进程的定时任务调用。今日日线覆盖达到阈值后预热正式评分；尚未达到
+    阈值且已收盘时，预热最后一次实时扫描快照，避免首次打开个股全量等待全市场
+    临时评分计算。
+    """
+    global _STOCK_KDJ_PREWARMED_SIGNATURE, _STOCK_KDJ_PREWARMED_INTRADAY_SIGNATURE
+
+    from src.storage import DatabaseManager
+
+    db = DatabaseManager()
+    with db.get_session() as session:
+        coverage = _a_share_daily_coverage(session.connection())
+        session.commit()
+
+    if (
+        coverage is not None
+        and coverage.is_complete
+        and coverage.latest_date == _a_share_today_iso()
+    ):
+        signature = (coverage.latest_date, coverage.current_count)
+        with _STOCK_KDJ_PREWARM_LOCK:
+            if signature == _STOCK_KDJ_PREWARMED_SIGNATURE:
+                return False
+            latest_str = _stock_kdj_incremental(db, target_date=coverage.latest_date)
+            _get_stock_kdj_scores_latest_official(db, latest_str)
+            _STOCK_KDJ_PREWARMED_SIGNATURE = signature
+        logger.info(
+            "Prewarmed latest A-share KDJ score cache for %s (%d stocks)",
+            coverage.latest_date,
+            coverage.current_count,
+        )
+        return True
+
+    if not _a_share_is_after_close():
+        return False
+    snapshot = _a_share_intraday_snapshot(db)
+    if snapshot is None:
+        return False
+    signature = (snapshot.official_date, snapshot.trade_date, snapshot.as_of or "")
+    with _STOCK_KDJ_PREWARM_LOCK:
+        if signature == _STOCK_KDJ_PREWARMED_INTRADAY_SIGNATURE:
+            return False
+        resp = _get_stock_kdj_scores_latest_intraday(db, snapshot)
+        if resp is None:
+            return False
+        _STOCK_KDJ_PREWARMED_INTRADAY_SIGNATURE = signature
+    logger.info(
+        "Prewarmed last intraday A-share KDJ score cache for %s (snapshot %s)",
+        snapshot.trade_date,
+        snapshot.as_of,
+    )
+    return True
 
 
 _STOCK_KDJ_RECOMMEND_CACHE: dict = {}  # key: latest → (时间戳, StockKdjRecommendResponse)
@@ -5973,6 +6210,8 @@ _OPRISK_RANK_LOCK = threading.Lock()
 _OPRISK_RANK_SNAPSHOT_TABLE = "market_oprisk_rise_rank"
 _OPRISK_RANK_SNAPSHOT_VERSION = 7
 _OPRISK_BOARD_SNAPSHOT_TABLE = "market_oprisk_board_snapshot"
+_OPRISK_SCORE_HISTORY_TABLE = "market_oprisk_score_history"
+_OPRISK_SCORE_HISTORY_LOCK = threading.Lock()
 
 
 def _oprisk_rank_rise_segments(vals: list[float]) -> list[tuple[int, int]]:
@@ -6154,6 +6393,7 @@ def _oprisk_previous_scores(
     candidates: dict[str, dict],
     current_scores: dict[str, float],
     end_date: Optional[str],
+    histories_out: Optional[dict[str, dict[str, int]]] = None,
 ) -> dict[str, int]:
     """计算候选股上一交易日 v2 技术评分（用于评分抽屉的日变动分组）。"""
     end_iso = _oprisk_score_date_iso(end_date)
@@ -6171,6 +6411,8 @@ def _oprisk_previous_scores(
         except Exception:  # noqa: BLE001 - 个别股票取历史失败不应阻断排行
             logger.warning("oprisk previous score failed for %s %s", market, code, exc_info=True)
             continue
+        if histories_out is not None:
+            histories_out[code] = history
         days = sorted(history)
         if len(days) >= 2:
             out[code] = int(history[days[-2]])
@@ -6260,7 +6502,11 @@ def _attach_oprisk_rank_scores(
                     item.overheat_score = component.get("overheat_score")
 
 
-def _build_oprisk_rise_rankings(latest: str) -> OpriskRiseRankingsResponse:
+def _build_oprisk_rise_rankings(
+    latest: str,
+    *,
+    histories_out: Optional[dict] = None,
+) -> OpriskRiseRankingsResponse:
     import pandas as _pd
     from datetime import timedelta as _timedelta
 
@@ -6418,8 +6664,17 @@ def _build_oprisk_rise_rankings(latest: str) -> OpriskRiseRankingsResponse:
         logger.warning("oprisk score ranking: HK scores unavailable", exc_info=True)
     _attach_oprisk_rank_scores(boards_out, a_scores, hk_scores, a_components, hk_components)
     candidates = _oprisk_score_candidates(boards_out)
-    a_previous = _oprisk_previous_scores("A", candidates, a_scores, score_date_a)
-    hk_previous = _oprisk_previous_scores("HK", candidates, hk_scores, score_date_hk)
+    a_histories: dict[str, dict[str, int]] = {}
+    hk_histories: dict[str, dict[str, int]] = {}
+    a_previous = _oprisk_previous_scores(
+        "A", candidates, a_scores, score_date_a, histories_out=a_histories,
+    )
+    hk_previous = _oprisk_previous_scores(
+        "HK", candidates, hk_scores, score_date_hk, histories_out=hk_histories,
+    )
+    if histories_out is not None:
+        histories_out.clear()
+        histories_out.update({"A": a_histories, "HK": hk_histories})
     score_ranking_all = _oprisk_score_ranking_items(
         candidates,
         a_scores,
@@ -6442,6 +6697,118 @@ def _build_oprisk_rise_rankings(latest: str) -> OpriskRiseRankingsResponse:
         score_date_a=score_date_a,
         score_date_hk=score_date_hk,
     )
+
+
+def _oprisk_score_histories_from_snapshot(resp: OpriskRiseRankingsResponse) -> dict:
+    """为缺少历史侧表的旧快照补算候选股逐日评分（仅升级后的首次请求触发）。"""
+    histories: dict[str, dict[str, dict[str, int]]] = {"A": {}, "HK": {}}
+    items = resp.score_ranking_all or resp.score_ranking
+    for market, end_date in (("A", resp.score_date_a), ("HK", resp.score_date_hk)):
+        market_items = [it for it in items if it.market == market]
+        if not market_items:
+            continue
+        current_scores = {it.code: float(it.score) for it in market_items}
+        candidates = {
+            f"{market}:{it.code}": {"code": it.code, "market": market}
+            for it in market_items
+        }
+        _oprisk_previous_scores(
+            market,
+            candidates,
+            current_scores,
+            end_date,
+            histories_out=histories[market],
+        )
+    return histories
+
+
+def _ensure_oprisk_score_history_table(conn) -> None:
+    conn.execute(text(
+        f"CREATE TABLE IF NOT EXISTS {_OPRISK_SCORE_HISTORY_TABLE}("
+        "latest_date TEXT PRIMARY KEY, payload_json TEXT NOT NULL, updated_at TEXT NOT NULL)"
+    ))
+
+
+def _upsert_oprisk_score_histories(
+    conn, latest_date: str, histories: dict, updated_at: str,
+) -> None:
+    import json as _json
+
+    if not any(isinstance(v, dict) and v for v in histories.values()):
+        # 构建全部失败时不要把空历史写入缓存，避免覆盖可用的旧数据
+        return
+    _ensure_oprisk_score_history_table(conn)
+    payload = _json.dumps(histories, ensure_ascii=False, separators=(",", ":"))
+    conn.execute(text(
+        f"INSERT OR REPLACE INTO {_OPRISK_SCORE_HISTORY_TABLE}"
+        "(latest_date, payload_json, updated_at) VALUES (:d, :p, :u)"
+    ), {"d": latest_date, "p": payload, "u": updated_at})
+    conn.execute(text(
+        f"DELETE FROM {_OPRISK_SCORE_HISTORY_TABLE} WHERE latest_date <> :d"
+    ), {"d": latest_date})
+
+
+def _save_oprisk_score_histories(latest_date: str, histories: dict) -> None:
+    from datetime import datetime as _datetime
+
+    from src.storage import DatabaseManager
+
+    now = _datetime.now().isoformat(timespec="seconds")
+    db = DatabaseManager()
+    with db.get_session() as session:
+        conn = session.connection()
+        _upsert_oprisk_score_histories(conn, latest_date, histories, now)
+        session.commit()
+
+
+def _load_oprisk_score_histories(latest_date: str) -> Optional[dict]:
+    import json as _json
+
+    from src.storage import DatabaseManager
+
+    db = DatabaseManager()
+    with db.get_session() as session:
+        conn = session.connection()
+        _ensure_oprisk_score_history_table(conn)
+        row = conn.execute(text(
+            f"SELECT payload_json FROM {_OPRISK_SCORE_HISTORY_TABLE} WHERE latest_date = :d"
+        ), {"d": latest_date}).fetchone()
+        session.commit()
+    if not row:
+        return None
+    try:
+        payload = _json.loads(str(row[0]))
+    except Exception as exc:  # noqa: BLE001 - corrupt sidecar is rebuilt on demand
+        logger.warning("oprisk score histories invalid for %s: %s", latest_date, exc)
+        return None
+    if not isinstance(payload, dict):
+        return None
+    # 空映射等同缺失，让接口在下次请求时重新补算
+    return payload if any(isinstance(v, dict) and v for v in payload.values()) else None
+
+
+def _oprisk_midrank_percentile(values, current: float) -> Optional[float]:
+    """当前值在样本中的 mid-rank 百分位，1 位小数，口径与前端 tooltip 一致。"""
+    try:
+        value = float(current)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(value):
+        return None
+    samples = []
+    for raw in values:
+        try:
+            score = float(raw)
+        except (TypeError, ValueError):
+            continue
+        if math.isfinite(score):
+            samples.append(score)
+    if not samples:
+        return None
+    below = sum(1 for score in samples if score < value)
+    not_above = sum(1 for score in samples if score <= value)
+    percentile = (below + not_above) / (2 * len(samples)) * 100
+    return math.floor(percentile * 10 + 0.5) / 10
 
 
 def _ensure_oprisk_rank_snapshot_table(conn) -> None:
@@ -6493,8 +6860,14 @@ def _load_latest_oprisk_rise_rank_snapshot() -> Optional[OpriskRiseRankingsRespo
     return _load_oprisk_rise_rank_snapshot(str(latest))
 
 
-def _save_oprisk_rise_rank_snapshot(resp: OpriskRiseRankingsResponse) -> None:
-    """保存最新排行榜快照（只保留最新一条，避免每日 400KB+ JSON 无限堆积）。"""
+def _save_oprisk_rise_rank_snapshot(
+    resp: OpriskRiseRankingsResponse,
+    histories: Optional[dict] = None,
+) -> None:
+    """保存最新排行榜快照（只保留最新一条，避免每日 400KB+ JSON 无限堆积）。
+
+    histories 为候选股逐日技术评分侧表，供评分排行的外部区间分位额外读取。
+    """
     from datetime import datetime as _datetime
 
     from src.storage import DatabaseManager
@@ -6511,6 +6884,8 @@ def _save_oprisk_rise_rank_snapshot(resp: OpriskRiseRankingsResponse) -> None:
         conn.execute(text(
             f"DELETE FROM {_OPRISK_RANK_SNAPSHOT_TABLE} WHERE latest_date <> :d"
         ), {"d": resp.latest_date})
+        if histories is not None:
+            _upsert_oprisk_score_histories(conn, resp.latest_date, histories, now)
         session.commit()
 
 
@@ -6592,8 +6967,9 @@ def refresh_oprisk_rise_rank_snapshot() -> bool:
     latest = str(latest or "")
     if not latest:
         return False
-    resp = _build_oprisk_rise_rankings(latest)
-    _save_oprisk_rise_rank_snapshot(resp)
+    histories: dict = {}
+    resp = _build_oprisk_rise_rankings(latest, histories_out=histories)
+    _save_oprisk_rise_rank_snapshot(resp, histories=histories)
     _OPRISK_RANK_CACHE.clear()
     return True
 
@@ -6640,8 +7016,9 @@ def get_oprisk_rise_rankings() -> OpriskRiseRankingsResponse:
         cached = _OPRISK_RANK_CACHE.get(latest)
         if cached is not None and now - cached[0] < _OPRISK_RANK_CACHE_TTL:
             return cached[1]
+        histories: dict = {}
         try:
-            resp = _build_oprisk_rise_rankings(latest)
+            resp = _build_oprisk_rise_rankings(latest, histories_out=histories)
         except HTTPException:
             raise
         except Exception as exc:  # noqa: BLE001
@@ -6650,9 +7027,83 @@ def get_oprisk_rise_rankings() -> OpriskRiseRankingsResponse:
                 "error": "internal_error", "message": str(exc),
             }) from exc
         try:
-            _save_oprisk_rise_rank_snapshot(resp)
+            _save_oprisk_rise_rank_snapshot(resp, histories=histories)
         except Exception:  # noqa: BLE001 - snapshot save is best-effort
             logger.warning("oprisk-rise-rankings snapshot save failed", exc_info=True)
         _OPRISK_RANK_CACHE.clear()
         _OPRISK_RANK_CACHE[latest] = (_time.time(), resp)
         return resp
+
+
+@router.get(
+    "/oprisk-score-percentiles",
+    response_model=OpriskScorePercentilesResponse,
+    responses={400: {"model": ErrorResponse}, 404: {"model": ErrorResponse}},
+    summary="机会风险·个股评分排行分位（按外部所选日期区间）",
+)
+def get_oprisk_score_percentiles(
+    start: str = Query(..., description="区间开始日期 YYYY-MM-DD"),
+    end: str = Query(..., description="区间结束日期 YYYY-MM-DD"),
+) -> OpriskScorePercentilesResponse:
+    """返回评分排行候选的当前评分在 [start, end] 历史评分中的 mid-rank 百分位。
+
+    区间由机会风险主图当前选择的时间范围（含手动缩放）传入，不在此接口内固定窗口。
+    """
+    try:
+        date.fromisoformat(start)
+        date.fromisoformat(end)
+    except ValueError:
+        raise HTTPException(status_code=400, detail={
+            "error": "bad_request",
+            "message": "日期格式需为 YYYY-MM-DD",
+        })
+    if start > end:
+        raise HTTPException(status_code=400, detail={
+            "error": "bad_request",
+            "message": "开始日期不能晚于结束日期",
+        })
+
+    snapshot = _load_latest_oprisk_rise_rank_snapshot()
+    if snapshot is None:
+        snapshot = get_oprisk_rise_rankings()
+
+    histories = _load_oprisk_score_histories(snapshot.latest_date)
+    if histories is None:
+        with _OPRISK_SCORE_HISTORY_LOCK:
+            histories = _load_oprisk_score_histories(snapshot.latest_date)
+            if histories is None:
+                logger.info(
+                    "Building OPRISK score history cache for %s",
+                    snapshot.latest_date,
+                )
+                histories = _oprisk_score_histories_from_snapshot(snapshot)
+                try:
+                    _save_oprisk_score_histories(snapshot.latest_date, histories)
+                except Exception as exc:  # noqa: BLE001 - percentile response is still useful
+                    logger.warning(
+                        "OPRISK score history cache save failed for %s: %s",
+                        snapshot.latest_date,
+                        exc,
+                    )
+
+    items: list[OpriskScorePercentileItem] = []
+    for item in (snapshot.score_ranking_all or snapshot.score_ranking):
+        history = (
+            (histories.get(item.market) or {}).get(item.code) or {}
+            if histories else {}
+        )
+        values = [
+            score for day, score in history.items()
+            if start <= str(day) <= end
+        ]
+        items.append(OpriskScorePercentileItem(
+            code=item.code,
+            market=item.market,
+            score_percentile=_oprisk_midrank_percentile(values, item.score),
+        ))
+    return OpriskScorePercentilesResponse(
+        latest_date=snapshot.latest_date,
+        start=start,
+        end=end,
+        items=items,
+    )

@@ -4,7 +4,6 @@ import { DatePicker, Input, Modal, Segmented, Select, Slider, Table } from 'antd
 import dayjs from 'dayjs';
 import { useNavigate } from 'react-router-dom';
 import type { ColumnsType } from 'antd/es/table';
-import { pinyin } from 'pinyin-pro';
 import { Brush, Legend, Line, LineChart, ReferenceDot, ReferenceLine, ResponsiveContainer, Tooltip, XAxis, YAxis } from 'recharts';
 import { Landmark, Loader2, RefreshCw, Search } from 'lucide-react';
 import {
@@ -82,6 +81,7 @@ import {
   type IndexPeBasicItem,
   type IndexPeDjItem,
 } from '../api/publicFund';
+import { matchesPinyinKeyword as matchKw } from '../utils/pinyinSearch';
 
 const fmtYi = (yuan: number | null | undefined) => {
   if (yuan == null || Number.isNaN(yuan)) return '--';
@@ -118,28 +118,6 @@ const marginCellBg = (chg?: number | null, scale = 10): string | undefined => {
   return chg > 0
     ? `rgba(239, 68, 68, ${alpha.toFixed(3)})`
     : `rgba(16, 185, 129, ${alpha.toFixed(3)})`;
-};
-
-// ── 拼音搜索（首字母 / 全拼），如 zjxc / zhongji 命中「中际旭创」 ──
-const pinyinCache = new Map<string, [string, string]>();
-const pinyinKeys = (name: string): [string, string] => {
-  let hit = pinyinCache.get(name);
-  if (!hit) {
-    const base = { toneType: 'none' as const, type: 'array' as const, nonZh: 'consecutive' as const };
-    const full = pinyin(name, base).join('').toLowerCase();
-    const ini = pinyin(name, { ...base, pattern: 'first' }).join('').toLowerCase();
-    hit = [ini, full];
-    pinyinCache.set(name, hit);
-  }
-  return hit;
-};
-
-// 关键词匹配文本：原文包含 或 首字母串/全拼串包含（kw 需已转小写）
-const matchKw = (kw: string, text?: string | null): boolean => {
-  if (!text) return false;
-  if (text.toLowerCase().includes(kw)) return true;
-  const [ini, full] = pinyinKeys(text);
-  return ini.includes(kw) || full.includes(kw);
 };
 
 // ── 个股 Top 100 视图 ──────────────────────────────────────────
@@ -188,7 +166,7 @@ const StockKdjScoreCard: React.FC<{ code: string; name?: string | null }> = ({ c
     };
   }, [code]);
 
-  // 盘中临时评分在评分卡展开期间持续刷新；正式日线入库后响应 is_intraday=false，自动停止
+  // 盘中临时评分在评分卡展开期间持续刷新；日线完整入库后响应 is_intraday=false，自动停止
   useEffect(() => {
     if (!data?.is_intraday) return;
     let alive = true;
@@ -6586,7 +6564,7 @@ const PublicFundPage: React.FC = () => {
                   {data.stock_score_as_of
                     ? `（快照 ${scoreSnapshotTime(data.stock_score_as_of) ?? data.stock_score_as_of}）`
                     : ''}
-                  ，收盘后自动切换为正式日线
+                  ，日线数据完整入库后自动切换为正式日线
                 </span>
               </div>
             )}

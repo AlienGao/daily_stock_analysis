@@ -298,6 +298,39 @@ def _schedule_hk_ggt_minute_cleanup(app: FastAPI) -> None:
     )
 
 
+_STOCK_SCORE_CACHE_WARMUP_INITIAL_DELAY_SECONDS = 60
+_STOCK_SCORE_CACHE_WARMUP_INTERVAL_SECONDS = 60
+
+
+async def _prewarm_stock_score_cache_in_background(
+    *,
+    initial_delay_seconds: int = _STOCK_SCORE_CACHE_WARMUP_INITIAL_DELAY_SECONDS,
+    interval_seconds: int = _STOCK_SCORE_CACHE_WARMUP_INTERVAL_SECONDS,
+) -> None:
+    """盘后日线覆盖完整后，在 API 进程内提前准备最新正式 A 股评分缓存。"""
+    from api.v1.endpoints.market import prewarm_stock_kdj_scores_cache
+
+    loop = asyncio.get_running_loop()
+    next_poll = loop.time() + initial_delay_seconds
+    while True:
+        await asyncio.sleep(max(0, next_poll - loop.time()))
+        next_poll += interval_seconds
+        try:
+            await run_in_threadpool(prewarm_stock_kdj_scores_cache)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # noqa: BLE001 - cache warmup stays best-effort.
+            logger.warning("A-share stock score cache prewarm failed: %s", exc)
+        if next_poll <= loop.time():
+            next_poll = loop.time() + interval_seconds
+
+
+def _schedule_stock_score_cache_warmup(app: FastAPI) -> None:
+    app.state.stock_score_cache_warmup_task = asyncio.create_task(
+        _prewarm_stock_score_cache_in_background()
+    )
+
+
 def _load_runtime_scheduler_args() -> dict:
     raw_value = os.getenv(RUNTIME_SCHEDULER_ARGS_ENV)
     if not raw_value:
@@ -370,6 +403,7 @@ async def app_lifespan(app: FastAPI):
     _schedule_stock_index_background_refresh(app, "startup")
     _schedule_hk_ggt_realtime_poll(app)
     _schedule_hk_ggt_minute_cleanup(app)
+    _schedule_stock_score_cache_warmup(app)
 
     # 名称解析器的 AkShare 缓存预热：命中磁盘缓存则零网络加载，否则发起
     # 后台单飞拉取。把冷启动等待从首个用户请求挪到进程启动窗口。
@@ -384,6 +418,11 @@ async def app_lifespan(app: FastAPI):
             hk_poll_task.cancel()
             with suppress(asyncio.CancelledError):
                 await hk_poll_task
+        score_warmup_task = getattr(app.state, "stock_score_cache_warmup_task", None)
+        if score_warmup_task is not None and not score_warmup_task.done():
+            score_warmup_task.cancel()
+            with suppress(asyncio.CancelledError):
+                await score_warmup_task
         refresh_task = getattr(app.state, "stock_index_refresh_task", None)
         if refresh_task is not None and not refresh_task.done():
             refresh_task.cancel()

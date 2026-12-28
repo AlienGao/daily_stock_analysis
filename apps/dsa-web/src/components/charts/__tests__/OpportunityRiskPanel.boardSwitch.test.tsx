@@ -4,6 +4,7 @@ import type { KdjBreadthPoint, KdjBreadthResponse } from '../../../api/publicFun
 
 const apiMocks = vi.hoisted(() => ({
   fetchKdjBreadth: vi.fn(),
+  fetchOpriskScorePercentiles: vi.fn(),
   fetchOpriskRiseRankings: vi.fn(),
   fetchStockKdjScoresLatest: vi.fn(),
   fetchStockPeriodSeries: vi.fn(),
@@ -115,6 +116,12 @@ beforeEach(() => {
     limit_a: 10,
     limit_hk: 5,
     boards: [],
+  });
+  apiMocks.fetchOpriskScorePercentiles.mockResolvedValue({
+    latest_date: '2026-12-25',
+    start: DATES[0],
+    end: DATES[DATES.length - 1],
+    items: [],
   });
   apiMocks.fetchStockKdjScoresLatest.mockResolvedValue({
     latest_date: '2026-12-25',
@@ -426,6 +433,19 @@ describe('机会风险个股评分排行抽屉', () => {
         { date: DATES[DATES.length - 1], close: 2 },
       ],
     }));
+    apiMocks.fetchOpriskScorePercentiles.mockResolvedValue({
+      latest_date: DATES[DATES.length - 1],
+      start: DATES[0],
+      end: DATES[DATES.length - 1],
+      items: [
+        { code: '000003', market: 'A', score_percentile: 66.7 },
+        { code: '600519', market: 'A', score_percentile: 90.0 },
+        { code: '09988', market: 'HK', score_percentile: 80.0 },
+        { code: '00700', market: 'HK', score_percentile: 33.3 },
+        { code: '00005', market: 'HK', score_percentile: 25.0 },
+        { code: '000001', market: 'A', score_percentile: 40.0 },
+      ],
+    });
     const onJumpToStock = vi.fn();
     const onJumpToHk = vi.fn();
 
@@ -447,6 +467,8 @@ describe('机会风险个股评分排行抽屉', () => {
     expect(view.getAllByText('趋势/机会/过热').length).toBeGreaterThanOrEqual(2);
     expect(view.getAllByText('上一交易日评分').length).toBeGreaterThanOrEqual(2);
     expect(view.getAllByText('评分变化').length).toBeGreaterThanOrEqual(2);
+    expect(view.getAllByText('分数分位').length).toBeGreaterThanOrEqual(2);
+    expect(view.getAllByText('近1年分位').length).toBeGreaterThanOrEqual(2);
     expect(view.queryByText('全市场')).not.toBeInTheDocument();
     expect(view.queryByText('亏损时段')).not.toBeInTheDocument();
     expect(view.queryByText('万科A')).not.toBeInTheDocument();
@@ -467,6 +489,10 @@ describe('机会风险个股评分排行抽屉', () => {
     expect(cellOf('宁德时代', 2)).toHaveTextContent('90');
     expect(cellOf('宁德时代', 3)).toHaveTextContent('+6');
     expect(cellOf('宁德时代', 4)).toHaveTextContent('96');
+    await waitFor(() => expect(cellOf('宁德时代', 5)).toHaveTextContent('66.7%'));
+    expect(cellOf('贵州茅台', 5)).toHaveTextContent('90.0%');
+    expect(cellOf('平安银行', 5)).toHaveTextContent('40.0%');
+    expect(apiMocks.fetchOpriskScorePercentiles).toHaveBeenCalledWith(DATES[0], DATES[DATES.length - 1]);
     expect(cellOf('宁德时代', 1)).toHaveTextContent('趋势 50');
     expect(cellOf('宁德时代', 1)).toHaveTextContent('机会 96');
     expect(cellOf('宁德时代', 1)).not.toHaveTextContent('过热');
@@ -499,6 +525,260 @@ describe('机会风险个股评分排行抽屉', () => {
       .find((b) => (b.textContent ?? '').includes('阿里巴巴'))!.closest('tr') as HTMLElement;
     fireEvent.click(within(aliRow).getByLabelText('点击前往港股通监控'));
     expect(onJumpToHk).toHaveBeenCalledWith('09988');
+  });
+
+  it('评分排行支持按代码、名称、拼音筛选个股', async () => {
+    const lastDate = DATES[DATES.length - 1];
+    const scoreItem = (
+      code: string, name: string, market: 'A' | 'HK', score: number, previous: number,
+    ) => ({
+      code,
+      name,
+      market,
+      score,
+      previous_score: previous,
+      score_change: score - previous,
+      trend_score: 0,
+      opportunity_score: 0,
+      overheat_score: 0,
+      return_rank: true,
+      win_rate_rank: false,
+    });
+    apiMocks.fetchKdjBreadth.mockResolvedValue(allResponse);
+    apiMocks.fetchOpriskRiseRankings.mockResolvedValue({
+      latest_date: lastDate,
+      limit_a: 10,
+      limit_hk: 5,
+      snapshot_version: 7,
+      boards: [],
+      score_ranking_all: [
+        scoreItem('600519', '贵州茅台', 'A', 96, 90),
+        scoreItem('300750', '宁德时代', 'A', 94, 90),
+        scoreItem('000001', '平安银行', 'A', 92, 95),
+        scoreItem('00700', '腾讯控股', 'HK', 91, 93),
+        scoreItem('000088', '盐 田 港', 'A', 89, 94),
+      ],
+      score_date_a: lastDate,
+      score_date_hk: '20261228',
+    });
+
+    render(<OpportunityRiskPanel />);
+    await screen.findByText('上升段指数累计涨幅');
+    fireEvent.click(screen.getByTitle('个股评分排行'));
+
+    const drawer = (await screen.findByText('个股评分排行（较上一交易日）'))
+      .closest('.ant-drawer') as HTMLElement | null;
+    expect(drawer).not.toBeNull();
+    const view = within(drawer!);
+    await view.findByText('贵州茅台');
+    expect(view.getByText('2 只')).toBeInTheDocument();
+    expect(view.getByText('3 只')).toBeInTheDocument();
+
+    const search = view.getByLabelText('搜索评分排行个股');
+    const rowNames = () => view.queryAllByTitle('点击叠加该个股并定位到机会风险曲线')
+      .map((button) => (button.textContent ?? '').replace(/\s+/g, ' '));
+    const searchFor = (value: string) => fireEvent.change(search, { target: { value } });
+
+    searchFor('600519');
+    await waitFor(() => expect(rowNames()).toHaveLength(1));
+    expect(rowNames()[0]).toContain('贵州茅台');
+    expect(view.getByText('1 / 2 只')).toBeInTheDocument();
+    expect(view.getByText('0 / 3 只')).toBeInTheDocument();
+
+    searchFor('茅台');
+    await waitFor(() => expect(rowNames()).toHaveLength(1));
+    expect(rowNames()[0]).toContain('贵州茅台');
+
+    searchFor('GZMT');
+    await waitFor(() => expect(rowNames()).toHaveLength(1));
+    expect(rowNames()[0]).toContain('贵州茅台');
+
+    searchFor('ningdeshidai');
+    await waitFor(() => expect(rowNames()).toHaveLength(1));
+    expect(rowNames()[0]).toContain('宁德时代');
+
+    searchFor('txkg');
+    await waitFor(() => expect(rowNames()).toHaveLength(1));
+    expect(rowNames()[0]).toContain('腾讯控股');
+
+    searchFor('银行');
+    await waitFor(() => expect(rowNames()).toHaveLength(1));
+    expect(rowNames()[0]).toContain('平安银行');
+
+    searchFor('盐田港');
+    await waitFor(() => expect(rowNames()).toHaveLength(1));
+    expect(rowNames()[0]).toContain('盐 田 港');
+
+    searchFor('不存在的股票');
+    expect(await view.findByText('未找到匹配「不存在的股票」的个股')).toBeInTheDocument();
+    expect(rowNames()).toHaveLength(0);
+
+    searchFor('');
+    await waitFor(() => expect(rowNames()).toHaveLength(5));
+    expect(view.getByText('2 只')).toBeInTheDocument();
+    expect(view.getByText('3 只')).toBeInTheDocument();
+  });
+
+  it('分数分位列支持降序、升序并恢复默认排序', async () => {
+    const lastDate = DATES[DATES.length - 1];
+    const scoreItem = (
+      code: string, name: string, market: 'A' | 'HK', score: number, previous: number,
+    ) => ({
+      code,
+      name,
+      market,
+      score,
+      previous_score: previous,
+      score_change: score - previous,
+      trend_score: 0,
+      opportunity_score: 0,
+      overheat_score: 0,
+      return_rank: true,
+      win_rate_rank: false,
+    });
+    apiMocks.fetchKdjBreadth.mockResolvedValue(allResponse);
+    apiMocks.fetchOpriskRiseRankings.mockResolvedValue({
+      latest_date: lastDate,
+      limit_a: 10,
+      limit_hk: 5,
+      snapshot_version: 7,
+      boards: [],
+      score_ranking_all: [
+        scoreItem('600519', '贵州茅台', 'A', 96, 90),
+        scoreItem('300750', '宁德时代', 'A', 95, 90),
+        scoreItem('09988', '阿里巴巴', 'HK', 91, 88),
+        scoreItem('00981', '中芯国际', 'HK', 90, 82),
+        scoreItem('000001', '平安银行', 'A', 93, 95),
+        scoreItem('00700', '腾讯控股', 'HK', 85, 93),
+      ],
+      score_date_a: lastDate,
+      score_date_hk: '20261228',
+    });
+    apiMocks.fetchOpriskScorePercentiles.mockResolvedValue({
+      latest_date: lastDate,
+      start: DATES[0],
+      end: lastDate,
+      items: [
+        { code: '600519', market: 'A', score_percentile: 40.0 },
+        { code: '300750', market: 'A', score_percentile: 90.0 },
+        { code: '09988', market: 'HK', score_percentile: 70.0 },
+        { code: '000001', market: 'A', score_percentile: 20.0 },
+        { code: '00700', market: 'HK', score_percentile: 80.0 },
+      ],
+    });
+
+    render(<OpportunityRiskPanel />);
+    await screen.findByText('上升段指数累计涨幅');
+    fireEvent.click(screen.getByTitle('个股评分排行'));
+
+    const drawer = (await screen.findByText('个股评分排行（较上一交易日）'))
+      .closest('.ant-drawer') as HTMLElement | null;
+    expect(drawer).not.toBeNull();
+    const view = within(drawer!);
+    await view.findByText('90.0%');
+
+    const tables = drawer!.querySelectorAll('.ant-table');
+    const rowNames = (table: Element) => within(table as HTMLElement)
+      .getAllByTitle('点击叠加该个股并定位到机会风险曲线')
+      .map((button) => button.querySelector('.truncate')?.textContent?.trim() ?? '');
+    const upRows = () => rowNames(tables[0]);
+    const downRows = () => rowNames(tables[1]);
+    const clickPercentileHeader = (table: Element) => {
+      const header = Array.from(table.querySelectorAll('thead th'))
+        .find((th) => (th.textContent ?? '').includes('分数分位')) as HTMLElement;
+      fireEvent.click(header);
+    };
+
+    expect(upRows()).toEqual(['贵州茅台', '宁德时代', '阿里巴巴', '中芯国际']);
+    expect(downRows()).toEqual(['平安银行', '腾讯控股']);
+
+    clickPercentileHeader(tables[0]);
+    await waitFor(() => {
+      expect(upRows()).toEqual(['宁德时代', '阿里巴巴', '贵州茅台', '中芯国际']);
+    });
+
+    clickPercentileHeader(tables[0]);
+    await waitFor(() => {
+      expect(upRows()).toEqual(['中芯国际', '贵州茅台', '阿里巴巴', '宁德时代']);
+    });
+
+    clickPercentileHeader(tables[0]);
+    await waitFor(() => {
+      expect(upRows()).toEqual(['贵州茅台', '宁德时代', '阿里巴巴', '中芯国际']);
+    });
+
+    clickPercentileHeader(tables[1]);
+    await waitFor(() => {
+      expect(downRows()).toEqual(['腾讯控股', '平安银行']);
+    });
+    expect(upRows()).toEqual(['贵州茅台', '宁德时代', '阿里巴巴', '中芯国际']);
+  });
+
+  it('分数分位的时间范围跟随主图当前所选区间', async () => {
+    const rangeDates = ['2025-01-01', '2025-06-01', '2025-11-01', '2025-12-01', '2025-12-25'];
+    const lastDate = rangeDates[rangeDates.length - 1];
+    apiMocks.fetchKdjBreadth.mockResolvedValue({
+      ...allResponse,
+      latest_date: lastDate,
+      points: rangeDates.map((date, i) => ({
+        ...makePoint(date, 1, 100 + i * 10),
+        over_pctile_1y: 50,
+        under_pctile_1y: 50,
+      })),
+    });
+    apiMocks.fetchOpriskRiseRankings.mockResolvedValue({
+      latest_date: lastDate,
+      limit_a: 10,
+      limit_hk: 5,
+      boards: [{
+        board: 'all',
+        label: '全市场',
+        windows: [{
+          key: '1y',
+          label: '1年',
+          start: '2025-01-01',
+          end: lastDate,
+          items: [{
+            code: '600519', name: '贵州茅台', market: 'A', pct: 10,
+            days: 1, segs_total: 1, win_rate: 100, segments: [],
+          }],
+          win_rate_items: [],
+        }],
+      }],
+      score_ranking_all: [{
+        code: '600519', name: '贵州茅台', market: 'A', score: 96,
+        previous_score: 90, score_change: 6,
+        trend_score: 50, opportunity_score: 96, overheat_score: 0,
+        return_rank: true, win_rate_rank: false,
+      }],
+      score_date_a: lastDate,
+      score_date_hk: lastDate,
+    });
+    apiMocks.fetchOpriskScorePercentiles.mockImplementation(
+      async (start: string, end: string) => ({
+        latest_date: lastDate,
+        start,
+        end,
+        items: [{ code: '600519', market: 'A' as const, score_percentile: 88.8 }],
+      }),
+    );
+
+    render(<OpportunityRiskPanel />);
+    await waitFor(() => expect(apiMocks.fetchKdjBreadth).toHaveBeenCalledWith('all'));
+    await screen.findByText('全榜出现次数 TOP5：');
+
+    fireEvent.click(screen.getByRole('button', { name: '3月' }));
+    fireEvent.click(screen.getByTitle('个股评分排行'));
+    await waitFor(() => {
+      expect(apiMocks.fetchOpriskScorePercentiles).toHaveBeenLastCalledWith('2025-11-01', lastDate);
+    });
+    expect((await screen.findAllByText('近3月分位')).length).toBeGreaterThanOrEqual(2);
+
+    fireEvent.click(screen.getByRole('button', { name: '全量' }));
+    await waitFor(() => {
+      expect(apiMocks.fetchOpriskScorePercentiles).toHaveBeenLastCalledWith(rangeDates[0], lastDate);
+    });
+    expect(screen.getAllByText('全量分位').length).toBeGreaterThanOrEqual(2);
   });
 });
 

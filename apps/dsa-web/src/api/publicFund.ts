@@ -780,6 +780,31 @@ export async function fetchOpriskRiseRankings(): Promise<OpriskRiseRankingsRespo
   return resp.data;
 }
 
+export type OpriskScorePercentileItem = {
+  code: string;
+  market: 'A' | 'HK';
+  score_percentile?: number | null;
+};
+
+export type OpriskScorePercentilesResponse = {
+  latest_date: string;
+  start: string;
+  end: string;
+  items: OpriskScorePercentileItem[];
+};
+
+/** 机会风险·评分排行分位：按外部所选日期区间计算（含手动缩放） */
+export async function fetchOpriskScorePercentiles(
+  start: string,
+  end: string,
+): Promise<OpriskScorePercentilesResponse> {
+  const resp = await apiClient.get<OpriskScorePercentilesResponse>('/api/v1/market/oprisk-score-percentiles', {
+    params: { start, end },
+    timeout: 300_000, // 旧快照首次打开会补算历史评分，给足超时
+  });
+  return resp.data;
+}
+
 // ── 行业技术评分（行业仓位 tab 展开行） ──
 export type IndustryKdjPoint = {
   date: string;

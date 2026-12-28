@@ -1148,3 +1148,20 @@ class OpriskRiseRankingsResponse(BaseModel):
     )
     score_date_a: Optional[str] = None
     score_date_hk: Optional[str] = None
+
+
+class OpriskScorePercentileItem(BaseModel):
+    """个股当前评分在外部所选日期区间历史评分中的分位。"""
+
+    code: str
+    market: str = Field(..., description="A / HK")
+    score_percentile: Optional[float] = Field(
+        None, description="所选区间内历史评分的 mid-rank 百分位（0-100），无有效样本时为空"
+    )
+
+
+class OpriskScorePercentilesResponse(BaseModel):
+    latest_date: str
+    start: str
+    end: str
+    items: List[OpriskScorePercentileItem] = []
