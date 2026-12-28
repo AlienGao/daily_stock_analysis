@@ -35,7 +35,7 @@ import {
   collectOpriskTopAppearances,
   collectOpriskTopProfitRatios,
 } from '../../utils/opportunityRiskAppearances';
-import { TechnicalScoreTooltipContent } from '../common';
+import { TechnicalScorePartsTags, TechnicalScoreTooltipContent } from '../common';
 
 echarts.use([CanvasRenderer, LineChart, GridComponent, DataZoomComponent, TooltipComponent, LegendComponent, MarkAreaComponent, MarkPointComponent]);
 
@@ -175,6 +175,8 @@ interface FavRow extends FavScoreParts {
 
 interface OpriskScoreRankRow extends FavRow {
   score: number;
+  previous_score?: number | null;
+  score_change?: number | null;
 }
 
 type FavScoreSnapshot = {
@@ -263,43 +265,11 @@ type FavTableColumn = {
   render: (_: unknown, r: FavRow) => React.ReactNode;
 };
 
-const SCORE_PART_DEFS = [
-  { key: 'trend_score', label: '趋势', color: '96,165,250' },
-  { key: 'opportunity_score', label: '机会', color: '34,197,94' },
-  { key: 'overheat_score', label: '过热', color: '249,115,22' },
-] as const;
-
-const ScorePartTags: React.FC<{ parts: FavScoreParts }> = ({ parts }) => {
-  if (SCORE_PART_DEFS.every((part) => parts[part.key] == null)) {
-    return <span className="text-tertiary-text">--</span>;
-  }
-  const items = SCORE_PART_DEFS
-    .map((part) => ({ ...part, value: parts[part.key] }))
-    .filter((part) => part.value !== 0);
-  return (
-    <span className="inline-flex flex-wrap gap-1">
-      {items.map((part) => (
-        <span
-          key={part.label}
-          className="whitespace-nowrap rounded border px-1 text-[10px] leading-4"
-          style={{
-            color: `rgb(${part.color})`,
-            borderColor: `rgba(${part.color},0.35)`,
-            background: `rgba(${part.color},0.12)`,
-          }}
-        >
-          {part.label} <span className="font-mono font-semibold">{part.value ?? '--'}</span>
-        </span>
-      ))}
-    </span>
-  );
-};
-
 // 评分排行、收藏标的、上升段累计涨幅榜共用评分分项列
 const SCORE_PARTS_COLUMN: FavTableColumn = {
   title: <span className="whitespace-nowrap">趋势/机会/过热</span>,
   width: 138,
-  render: (_, r) => <ScorePartTags parts={r} />,
+  render: (_, r) => <TechnicalScorePartsTags parts={r} />,
 };
 
 // 板块收益列（跟随当前分段模式：上升只显示上升段收益，下降只显示下降段收益）
@@ -880,17 +850,21 @@ const OpportunityRiskPanel: React.FC<{
   // 个股评分排行抽屉：范围为上升段排行（收益榜 + 胜率榜）全部个股
   const [scoreDrawerOpen, setScoreDrawerOpen] = useState(false);
 
-  // 评分排行已随排行榜快照每日更新（不再在抽屉打开时请求评分接口）
-  const opriskScoreRankStocks = useMemo<{
+  // 全量评分排行已随排行榜快照每日更新；奖杯标记仍只取 A 股前 5 + 港股前 3
+  const opriskScoreDrawerStocks = useMemo<{
     stock: FavStock;
     score: number;
+    previous_score?: number | null;
+    score_change?: number | null;
     trend_score?: number | null;
     opportunity_score?: number | null;
     overheat_score?: number | null;
   }[]>(() => (
-    (opriskRankings?.score_ranking ?? []).map((it) => ({
+    (opriskRankings?.score_ranking_all ?? opriskRankings?.score_ranking ?? []).map((it) => ({
       stock: { code: it.code, market: it.market, name: it.name ?? it.code, addedAt: 0 },
       score: it.score,
+      previous_score: it.previous_score,
+      score_change: it.score_change,
       trend_score: it.trend_score,
       opportunity_score: it.opportunity_score,
       overheat_score: it.overheat_score,
@@ -898,8 +872,8 @@ const OpportunityRiskPanel: React.FC<{
   ), [opriskRankings]);
 
   const opriskScoreTopKeys = useMemo(
-    () => new Set(opriskScoreRankStocks.map(({ stock }) => `${stock.market}:${stock.code}`)),
-    [opriskScoreRankStocks],
+    () => new Set((opriskRankings?.score_ranking ?? []).map((it) => `${it.market}:${it.code}`)),
+    [opriskRankings],
   );
 
   // 板块 breadth 请求序号：切换板块时旧请求可能后返回，不能把旧板块数据写回 data
@@ -1348,37 +1322,6 @@ const OpportunityRiskPanel: React.FC<{
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [pts, effStart, effEnd, favTableTick, boardSnapshots]);
 
-  // 评分排行抽屉：补齐三板块分段数据与入选个股的日线序列
-  useEffect(() => {
-    if (!scoreDrawerOpen || !opriskScoreRankStocks.length) return;
-    let cancelled = false;
-    const fullStart = pts[0]?.date;
-    const fullEnd = pts[pts.length - 1]?.date;
-    const jobs: Promise<void>[] = [];
-    for (const b of FAV_BOARDS) {
-      if (!boardCacheRef.current.has(b)) {
-        jobs.push(fetchBoardOnce(b).then(() => undefined).catch(() => { /* 静默：缺板块显示 -- */ }));
-      }
-    }
-    if (fullStart && fullEnd) {
-      for (const { stock } of opriskScoreRankStocks) {
-        const key = `${stock.market}:${stock.code}`;
-        if (favSeriesCacheRef.current.has(key)) continue;
-        jobs.push(
-          fetchStockPeriodSeries(stock.code, fullStart, fullEnd, stock.market)
-            .then((d) => { favSeriesCacheRef.current.set(key, d); })
-            .catch(() => { /* 静默：缺序列显示 -- */ }),
-        );
-      }
-    }
-    if (!jobs.length) return;
-    void Promise.all(jobs).then(() => {
-      if (!cancelled) setFavTableTick((t) => t + 1);
-    });
-    return () => { cancelled = true; };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [scoreDrawerOpen, opriskScoreRankStocks, pts]);
-
   // 每只收藏股在三种板块模式下的期间分段收益：窗口与主图当前展示区间同步（含底部滚动条拖动），与主图卡片同算法
   const favRows = useMemo<FavRow[]>(() => {
     const rows = favorites.map((f) => {
@@ -1488,18 +1431,119 @@ const OpportunityRiskPanel: React.FC<{
     return [...aRows, ...hkRows].sort((a, b) => favRowDefaultCmp(a, b, segMode));
   }, [topStocks, topHkStocks, topPctMap, favorites, boardSegsMemo, segMode, favTableTick, favScoreSnapshot]);
 
-  // 评分排行行：复用收藏榜的板块收益/亏损时段口径，并附带技术评分
+  // 评分抽屉行：仅保留评分、评分分项与相邻交易日变化
   const scoreRankRows = useMemo<OpriskScoreRankRow[]>(() => {
-    // eslint-disable-next-line react-hooks/refs
-    const rows = opriskScoreRankStocks.map(({ stock, score, trend_score, opportunity_score, overheat_score }) => ({
-      ...buildFavRow(stock, boardSegsMemo, (k) => favSeriesCacheRef.current.get(k), segMode),
+    const rows = opriskScoreDrawerStocks.map(({
+      stock, score, previous_score, score_change, trend_score, opportunity_score, overheat_score,
+    }) => ({
+      fav: stock,
+      cells: {},
+      lossTotal: 0,
+      segTotal: 0,
+      lossByBoard: {},
       score,
+      previous_score,
+      score_change,
       trend_score,
       opportunity_score,
       overheat_score,
     }));
     return rows.sort((a, b) => b.score - a.score || a.fav.code.localeCompare(b.fav.code));
-  }, [opriskScoreRankStocks, boardSegsMemo, segMode, favTableTick]);
+  }, [opriskScoreDrawerStocks]);
+
+  const { scoreUpRows, scoreDownRows } = useMemo(() => {
+    const scoreUpRows: OpriskScoreRankRow[] = [];
+    const scoreDownRows: OpriskScoreRankRow[] = [];
+    for (const row of scoreRankRows) {
+      if ((row.score_change ?? 0) > 0) scoreUpRows.push(row);
+      else if ((row.score_change ?? 0) < 0) scoreDownRows.push(row);
+    }
+    return { scoreUpRows, scoreDownRows };
+  }, [scoreRankRows]);
+
+  const scoreDrawerColumns = [
+    stockColumn(
+      (r) => `${r.fav.market}:${r.fav.code}` === curFavKey,
+      // eslint-disable-next-line react-hooks/refs
+      (f) => {
+        setScoreDrawerOpen(false);
+        void loadStock(f.code, f.market);
+        containerRef.current?.scrollIntoView?.({ behavior: 'smooth', block: 'center' });
+      },
+      '点击叠加该个股并定位到机会风险曲线',
+    ),
+    SCORE_PARTS_COLUMN,
+    {
+      title: '上一交易日评分',
+      align: 'right' as const,
+      width: 104,
+      render: (_: unknown, r: OpriskScoreRankRow) => (
+        <span className="font-mono">{r.previous_score ?? '--'}</span>
+      ),
+    },
+    {
+      title: '评分变化',
+      align: 'right' as const,
+      width: 86,
+      render: (_: unknown, r: OpriskScoreRankRow) => {
+        const v = r.score_change;
+        if (v == null) return <span className="text-tertiary-text">--</span>;
+        return (
+          <span className="font-mono font-semibold" style={{ color: v > 0 ? UP : v < 0 ? DOWN : '#94a3b8' }}>
+            {v > 0 ? '+' : ''}{v}
+          </span>
+        );
+      },
+    },
+    {
+      title: '评分',
+      dataIndex: 'score',
+      align: 'center' as const,
+      width: 72,
+      sorter: (a: OpriskScoreRankRow, b: OpriskScoreRankRow) => a.score - b.score,
+      defaultSortOrder: 'descend' as const,
+      showSorterTooltip: false,
+      render: (_: unknown, row: OpriskScoreRankRow) => {
+        const v = row.score;
+        const color = v >= 70 ? '#22c55e' : v >= 50 ? '#eab308' : v >= 30 ? '#f97316' : '#ef4444';
+        return (
+          <Tooltip
+            mouseEnterDelay={0.05}
+            styles={{ root: { maxWidth: 'none' } }}
+            title={(
+              <div>
+                <TechnicalScoreTooltipContent
+                  score={v}
+                  parts={{
+                    trend_score: row.trend_score,
+                    opportunity_score: row.opportunity_score,
+                    overheat_score: row.overheat_score,
+                  }}
+                />
+                <div className="mt-1 text-[10px] opacity-60">
+                  {row.fav.market === 'A' ? '点击前往个股全量' : '点击前往港股通监控'}
+                </div>
+              </div>
+            )}
+          >
+            <button
+              type="button"
+              aria-label={row.fav.market === 'A' ? '点击前往个股全量' : '点击前往港股通监控'}
+              onClick={() => {
+                setScoreDrawerOpen(false);
+                if (row.fav.market === 'A') onJumpToStock?.(row.fav.code);
+                else onJumpToHk?.(row.fav.code);
+              }}
+              className="cursor-pointer rounded px-1.5 py-0.5 font-mono text-sm font-semibold hover:opacity-80"
+              style={{ color, background: 'rgba(255,255,255,0.06)' }}
+            >
+              {v}
+            </button>
+          </Tooltip>
+        );
+      },
+    },
+  ];
 
   const option = useMemo(() => {
     if (!data || !pts.length) return null;
@@ -2204,97 +2248,61 @@ const OpportunityRiskPanel: React.FC<{
           />
         </div>
       </Drawer>
-      {/* 个股评分排行抽屉：范围 = 收益榜 + 胜率榜全部个股 → 按 A 股 / 港股评分各取前 5 / 前 3 */}
+      {/* 个股评分排行抽屉：全量候选按较上一交易日评分方向分两张表 */}
       <Drawer
-        title="个股评分排行（A股前 5 · 港股前 3）"
+        title="个股评分排行（较上一交易日）"
         placement="right"
         width={800}
         open={scoreDrawerOpen}
         onClose={() => setScoreDrawerOpen(false)}
         destroyOnHidden
       >
-        <div className="flex flex-col gap-2">
+        <div className="flex flex-col gap-3">
           <div className="text-[11px] leading-4 text-tertiary-text">
             个股范围 =「上升段累计收益排行」收益榜 + 胜率榜全部个股（去重）；A 股评分取「个股全量」技术评分，
             港股评分取「港股通监控」技术评分（机会 80% + 趋势确认 20% − 过热扣分）。
-            评分日：A 股 {opriskRankings?.score_date_a ?? '--'} · 港股 {opriskRankings?.score_date_hk ?? '--'}。
-            取 A 股前 5 + 港股前 3，默认按评分从高到低排列。
+            评分日：A 股 {formatScoreDate(opriskRankings?.score_date_a) ?? '--'} · 港股 {formatScoreDate(opriskRankings?.score_date_hk) ?? '--'}。
+            按当前评分与各自上一交易日评分比较：评分上升、评分下降分别列示，评分持平、无当前评分或无上一交易日评分的不列入；两张表均默认按当前评分从高到低排列。
           </div>
           {opriskRankingsError ? (
             <div className="py-3 text-sm" style={{ color: UP }}>{opriskRankingsError}</div>
           ) : (
-            <Table<OpriskScoreRankRow>
-              size="small"
-              pagination={false}
-              dataSource={scoreRankRows}
-              loading={opriskRankingsLoading}
-              rowKey={(r) => `${r.fav.market}:${r.fav.code}`}
-              onHeaderRow={() => ({ style: { whiteSpace: 'nowrap' } as React.CSSProperties })}
-              locale={{ emptyText: opriskRankingsLoading ? '排行数据加载中…' : '暂无评分排行数据' }}
-              columns={[
-                stockColumn(
-                  (r) => `${r.fav.market}:${r.fav.code}` === curFavKey,
-                  // eslint-disable-next-line react-hooks/refs
-                  (f) => {
-                    setScoreDrawerOpen(false);
-                    void loadStock(f.code, f.market);
-                    containerRef.current?.scrollIntoView?.({ behavior: 'smooth', block: 'center' });
-                  },
-                  '点击叠加该个股并定位到机会风险曲线',
-                ),
-                SCORE_PARTS_COLUMN,
-                ...boardColumns(segMode),
-                LOSS_COLUMN,
-                {
-                  title: '评分',
-                  align: 'center',
-                  width: 72,
-                  sorter: (a, b) => (a as OpriskScoreRankRow).score - (b as OpriskScoreRankRow).score,
-                  defaultSortOrder: 'descend',
-                  showSorterTooltip: false,
-                  render: (_, r) => {
-                    const row = r as OpriskScoreRankRow;
-                    const v = row.score;
-                    const color = v >= 70 ? '#22c55e' : v >= 50 ? '#eab308' : v >= 30 ? '#f97316' : '#ef4444';
-                    return (
-                      <Tooltip
-                        mouseEnterDelay={0.05}
-                        styles={{ root: { maxWidth: 'none' } }}
-                        title={(
-                          <div>
-                            <TechnicalScoreTooltipContent
-                              score={v}
-                              parts={{
-                                trend_score: row.trend_score,
-                                opportunity_score: row.opportunity_score,
-                                overheat_score: row.overheat_score,
-                              }}
-                            />
-                            <div className="mt-1 text-[10px] opacity-60">
-                              {row.fav.market === 'A' ? '点击前往个股全量' : '点击前往港股通监控'}
-                            </div>
-                          </div>
-                        )}
-                      >
-                        <button
-                          type="button"
-                          aria-label={row.fav.market === 'A' ? '点击前往个股全量' : '点击前往港股通监控'}
-                          onClick={() => {
-                            setScoreDrawerOpen(false);
-                            if (row.fav.market === 'A') onJumpToStock?.(row.fav.code);
-                            else onJumpToHk?.(row.fav.code);
-                          }}
-                          className="cursor-pointer rounded px-1.5 py-0.5 font-mono text-sm font-semibold hover:opacity-80"
-                          style={{ color, background: 'rgba(255,255,255,0.06)' }}
-                        >
-                          {v}
-                        </button>
-                      </Tooltip>
-                    );
-                  },
-                },
-              ]}
-            />
+            <>
+              <div>
+                <div className="mb-1 flex items-center justify-between text-xs font-medium text-secondary-text">
+                  <span>相比上一交易日，评分上升排行</span>
+                  <span>{scoreUpRows.length} 只</span>
+                </div>
+                <Table<OpriskScoreRankRow>
+                  size="small"
+                  pagination={false}
+                  dataSource={scoreUpRows}
+                  loading={opriskRankingsLoading}
+                  rowKey={(r) => `${r.fav.market}:${r.fav.code}`}
+                  onHeaderRow={() => ({ style: { whiteSpace: 'nowrap' } as React.CSSProperties })}
+                  scroll={{ y: 320 }}
+                  locale={{ emptyText: opriskRankingsLoading ? '排行数据加载中…' : '暂无评分上升个股' }}
+                  columns={scoreDrawerColumns}
+                />
+              </div>
+              <div>
+                <div className="mb-1 flex items-center justify-between text-xs font-medium text-secondary-text">
+                  <span>相比上一交易日，评分下降排行</span>
+                  <span>{scoreDownRows.length} 只</span>
+                </div>
+                <Table<OpriskScoreRankRow>
+                  size="small"
+                  pagination={false}
+                  dataSource={scoreDownRows}
+                  loading={opriskRankingsLoading}
+                  rowKey={(r) => `${r.fav.market}:${r.fav.code}`}
+                  onHeaderRow={() => ({ style: { whiteSpace: 'nowrap' } as React.CSSProperties })}
+                  scroll={{ y: 320 }}
+                  locale={{ emptyText: opriskRankingsLoading ? '排行数据加载中…' : '暂无评分下降个股' }}
+                  columns={scoreDrawerColumns}
+                />
+              </div>
+            </>
           )}
         </div>
       </Drawer>

@@ -1113,7 +1113,7 @@ class OpriskRankBoard(BaseModel):
 
 
 class OpriskScoreRankItem(BaseModel):
-    """机会风险·个股评分排行入选标的（来自收益榜 + 胜率榜候选池）。"""
+    """机会风险·个股评分排行标的（来自收益榜 + 胜率榜候选池）。"""
     code: str
     name: Optional[str] = None
     market: str = Field(..., description="A / HK")
@@ -1123,6 +1123,8 @@ class OpriskScoreRankItem(BaseModel):
     trend_score: Optional[int] = Field(None, description="趋势确认分 0-100")
     opportunity_score: Optional[int] = Field(None, description="KDJ 机会分 0-100")
     overheat_score: Optional[int] = Field(None, description="过热风险分 0-100")
+    previous_score: Optional[int] = Field(None, description="上一交易日 v2 技术评分")
+    score_change: Optional[int] = Field(None, description="较上一交易日技术评分变化")
     return_rank: bool = Field(False, description="是否出现在收益榜")
     win_rate_rank: bool = Field(False, description="是否出现在胜率榜")
 
@@ -1132,9 +1134,13 @@ class OpriskRiseRankingsResponse(BaseModel):
     limit_a: int = 10
     limit_hk: int = 5
     boards: List[OpriskRankBoard] = []
-    snapshot_version: int = Field(1, description="快照结构版本；5 起排行项携带当前技术评分，6 起携带趋势/机会/过热分项")
+    snapshot_version: int = Field(1, description="快照结构版本；5 起排行项携带当前技术评分，6 起携带趋势/机会/过热分项，7 起全量评分排行携带上一交易日评分与变化")
     score_ranking: List[OpriskScoreRankItem] = Field(
-        default=[], description="个股评分排行：候选池为收益榜 + 胜率榜全部个股，A 股前 5 + 港股前 3"
+        default=[], description="评分榜入选：候选池为收益榜 + 胜率榜全部个股，A 股前 5 + 港股前 3（用于评分榜标记）"
+    )
+    score_ranking_all: List[OpriskScoreRankItem] = Field(
+        default=[],
+        description="全量个股评分排行：候选池为收益榜 + 胜率榜全部个股，含当前评分、分项、上一交易日评分与变化",
     )
     score_date_a: Optional[str] = None
     score_date_hk: Optional[str] = None

@@ -5586,7 +5586,7 @@ _OPRISK_RANK_CACHE: dict = {}
 _OPRISK_RANK_CACHE_TTL = 1800
 _OPRISK_RANK_LOCK = threading.Lock()
 _OPRISK_RANK_SNAPSHOT_TABLE = "market_oprisk_rise_rank"
-_OPRISK_RANK_SNAPSHOT_VERSION = 6
+_OPRISK_RANK_SNAPSHOT_VERSION = 7
 _OPRISK_BOARD_SNAPSHOT_TABLE = "market_oprisk_board_snapshot"
 
 
@@ -5730,14 +5730,18 @@ def _oprisk_rank_segments_detail(matrix, segs: list[tuple[str, str]], code: str)
     return out
 
 
-def _oprisk_pick_score_ranking(
-    boards: list[OpriskRankBoard],
-    a_scores: dict[str, float],
-    hk_scores: dict[str, float],
-    a_components: Optional[dict[str, dict]] = None,
-    hk_components: Optional[dict[str, dict]] = None,
-) -> list[OpriskScoreRankItem]:
-    """在收益榜 + 胜率榜候选池内，按个股技术评分取 A 前 5 / 港股前 3。"""
+def _oprisk_score_date_iso(value: Optional[str]) -> Optional[str]:
+    """把 YYYYMMDD / YYYY-MM-DD 统一为 YYYY-MM-DD。"""
+    if not value:
+        return None
+    digits = "".join(ch for ch in str(value) if ch.isdigit())[:8]
+    if len(digits) == 8:
+        return f"{digits[:4]}-{digits[4:6]}-{digits[6:]}"
+    return str(value)[:10]
+
+
+def _oprisk_score_candidates(boards: list[OpriskRankBoard]) -> dict[str, dict]:
+    """收益榜 + 胜率榜候选池（按市场/代码去重，同时记录两类榜单入选标记）。"""
     candidates: dict[str, dict] = {}
     for board in boards:
         for window in board.windows:
@@ -5757,31 +5761,93 @@ def _oprisk_pick_score_ranking(
                         cur["return_rank"] = True
                     else:
                         cur["win_rate_rank"] = True
+    return candidates
 
+
+def _oprisk_previous_scores(
+    market: str,
+    candidates: dict[str, dict],
+    current_scores: dict[str, float],
+    end_date: Optional[str],
+) -> dict[str, int]:
+    """计算候选股上一交易日 v2 技术评分（用于评分抽屉的日变动分组）。"""
+    end_iso = _oprisk_score_date_iso(end_date)
+    if not end_iso:
+        return {}
+    out: dict[str, int] = {}
+    for cur in candidates.values():
+        if cur.get("market") != market:
+            continue
+        code = str(cur.get("code") or "")
+        if not code or current_scores.get(code) is None:
+            continue
+        try:
+            history = _stock_score_periods(market, code, end_iso)
+        except Exception:  # noqa: BLE001 - 个别股票取历史失败不应阻断排行
+            logger.warning("oprisk previous score failed for %s %s", market, code, exc_info=True)
+            continue
+        days = sorted(history)
+        if len(days) >= 2:
+            out[code] = int(history[days[-2]])
+    return out
+
+
+def _oprisk_score_ranking_items(
+    candidates: dict[str, dict],
+    a_scores: dict[str, float],
+    hk_scores: dict[str, float],
+    a_components: Optional[dict[str, dict]] = None,
+    hk_components: Optional[dict[str, dict]] = None,
+    a_previous_scores: Optional[dict[str, int]] = None,
+    hk_previous_scores: Optional[dict[str, int]] = None,
+) -> list[OpriskScoreRankItem]:
+    """按当前技术评分降序构造全部有评分候选（含上一交易日评分与变动）。"""
     scored: list[OpriskScoreRankItem] = []
     for cur in candidates.values():
-        score = a_scores.get(cur["code"]) if cur["market"] == "A" else hk_scores.get(cur["code"])
+        code = cur["code"]
+        score = a_scores.get(code) if cur["market"] == "A" else hk_scores.get(code)
         if score is None:
             continue
         component = (
-            (a_components or {}).get(cur["code"])
+            (a_components or {}).get(code)
             if cur["market"] == "A"
-            else (hk_components or {}).get(cur["code"])
+            else (hk_components or {}).get(code)
         ) or {}
+        previous = (a_previous_scores or {}).get(code) if cur["market"] == "A" else (hk_previous_scores or {}).get(code)
+        previous_int = int(previous) if previous is not None else None
         scored.append(OpriskScoreRankItem(
             score=score,
             trend_score=component.get("trend_score"),
             opportunity_score=component.get("opportunity_score"),
             overheat_score=component.get("overheat_score"),
+            previous_score=previous_int,
+            score_change=(int(round(score)) - previous_int) if previous_int is not None else None,
             **cur,
         ))
 
-    def _order(item: OpriskScoreRankItem):
-        return -item.score, item.code, item.market
+    scored.sort(key=lambda item: (-item.score, item.code, item.market))
+    return scored
 
-    top_a = sorted((x for x in scored if x.market == "A"), key=_order)[:_OPRISK_SCORE_RANK_LIMIT_A]
-    top_hk = sorted((x for x in scored if x.market == "HK"), key=_order)[:_OPRISK_SCORE_RANK_LIMIT_HK]
-    return sorted(top_a + top_hk, key=_order)
+
+def _oprisk_top_score_ranking(scored: list[OpriskScoreRankItem]) -> list[OpriskScoreRankItem]:
+    """评分榜入选：A 前 5 / 港股前 3，按当前评分整体降序。"""
+    top_a = [x for x in scored if x.market == "A"][:_OPRISK_SCORE_RANK_LIMIT_A]
+    top_hk = [x for x in scored if x.market == "HK"][:_OPRISK_SCORE_RANK_LIMIT_HK]
+    return sorted(top_a + top_hk, key=lambda item: (-item.score, item.code, item.market))
+
+
+def _oprisk_pick_score_ranking(
+    boards: list[OpriskRankBoard],
+    a_scores: dict[str, float],
+    hk_scores: dict[str, float],
+    a_components: Optional[dict[str, dict]] = None,
+    hk_components: Optional[dict[str, dict]] = None,
+) -> list[OpriskScoreRankItem]:
+    """在收益榜 + 胜率榜候选池内，按个股技术评分取 A 前 5 / 港股前 3。"""
+    scored = _oprisk_score_ranking_items(
+        _oprisk_score_candidates(boards), a_scores, hk_scores, a_components, hk_components,
+    )
+    return _oprisk_top_score_ranking(scored)
 
 
 def _attach_oprisk_rank_scores(
@@ -5966,9 +6032,19 @@ def _build_oprisk_rise_rankings(latest: str) -> OpriskRiseRankingsResponse:
     except Exception:
         logger.warning("oprisk score ranking: HK scores unavailable", exc_info=True)
     _attach_oprisk_rank_scores(boards_out, a_scores, hk_scores, a_components, hk_components)
-    score_ranking = _oprisk_pick_score_ranking(
-        boards_out, a_scores, hk_scores, a_components, hk_components,
+    candidates = _oprisk_score_candidates(boards_out)
+    a_previous = _oprisk_previous_scores("A", candidates, a_scores, score_date_a)
+    hk_previous = _oprisk_previous_scores("HK", candidates, hk_scores, score_date_hk)
+    score_ranking_all = _oprisk_score_ranking_items(
+        candidates,
+        a_scores,
+        hk_scores,
+        a_components,
+        hk_components,
+        a_previous,
+        hk_previous,
     )
+    score_ranking = _oprisk_top_score_ranking(score_ranking_all)
 
     return OpriskRiseRankingsResponse(
         latest_date=latest,
@@ -5977,6 +6053,7 @@ def _build_oprisk_rise_rankings(latest: str) -> OpriskRiseRankingsResponse:
         boards=boards_out,
         snapshot_version=_OPRISK_RANK_SNAPSHOT_VERSION,
         score_ranking=score_ranking,
+        score_ranking_all=score_ranking_all,
         score_date_a=score_date_a,
         score_date_hk=score_date_hk,
     )

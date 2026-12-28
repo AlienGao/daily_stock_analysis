@@ -1,4 +1,4 @@
-import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { KdjBreadthPoint, KdjBreadthResponse } from '../../../api/publicFund';
 
@@ -272,7 +272,7 @@ describe('上升段累计收益排行 收益/胜率榜单与排序', () => {
       latest_date: DATES[DATES.length - 1],
       limit_a: 10,
       limit_hk: 5,
-      snapshot_version: 6,
+      snapshot_version: 7,
       boards: [{
         board: 'all',
         label: '全市场',
@@ -347,16 +347,25 @@ describe('机会风险综合评价高分提示', () => {
 });
 
 describe('机会风险个股评分排行抽屉', () => {
-  it('汇总收益榜+胜率榜个股，按 A股/港股 评分取前5/前3，点击跳转对应页面', async () => {
+  it('全量候选按较上一交易日评分升降分表，默认评分降序，点击可叠加或跳转', async () => {
     const item = (code: string, name: string, market: 'A' | 'HK', pct: number) => ({
       code, name, market, pct, days: 1, segs_total: 1, win_rate: 80, segments: [],
+    });
+    const scoreItem = (
+      code: string, name: string, market: 'A' | 'HK', score: number, previous: number,
+      trend: number, opportunity: number, overheat: number,
+    ) => ({
+      code, name, market, score,
+      previous_score: previous, score_change: score - previous,
+      trend_score: trend, opportunity_score: opportunity, overheat_score: overheat,
+      return_rank: true, win_rate_rank: false,
     });
     apiMocks.fetchKdjBreadth.mockResolvedValue(allResponse);
     apiMocks.fetchOpriskRiseRankings.mockResolvedValue({
       latest_date: DATES[DATES.length - 1],
       limit_a: 10,
       limit_hk: 5,
-      snapshot_version: 6,
+      snapshot_version: 7,
       boards: [{
         board: 'all',
         label: '全市场',
@@ -396,8 +405,17 @@ describe('机会风险个股评分排行抽屉', () => {
           return_rank: true, win_rate_rank: false,
         },
       ],
+      score_ranking_all: [
+        scoreItem('00700', '腾讯控股', 'HK', 85, 90, 20, 70, 50),
+        scoreItem('600519', '贵州茅台', 'A', 95, 92, 100, 92, 0),
+        scoreItem('00005', '汇丰控股', 'HK', 70, 80, 0, 60, 0),
+        scoreItem('000003', '宁德时代', 'A', 96, 90, 50, 96, 0),
+        scoreItem('000002', '万科A', 'A', 88, 88, 0, 0, 0),
+        scoreItem('09988', '阿里巴巴', 'HK', 91, 89, 60, 0, 30),
+        scoreItem('000001', '平安银行', 'A', 93, 95, 0, 88, 20),
+      ],
       score_date_a: '2026-12-25',
-      score_date_hk: '20261224',
+      score_date_hk: '20261228',
     });
     apiMocks.fetchStockPeriodSeries.mockImplementation(async (code: string, _start: string, _end: string, market: 'A' | 'HK') => ({
       code,
@@ -414,60 +432,72 @@ describe('机会风险个股评分排行抽屉', () => {
     render(<OpportunityRiskPanel onJumpToStock={onJumpToStock} onJumpToHk={onJumpToHk} />);
 
     await screen.findByText('全榜出现次数 TOP5：');
-    // 评分榜入选用股在排行区提前显示奖杯标记（无需先打开评分抽屉）
+    // 评分榜入选用股在排行区提前显示奖杯标记（奖杯仍按 A 股前 5 + 港股前 3）
     expect(await screen.findAllByTitle('评分榜上榜')).toHaveLength(3);
-    fireEvent.click(screen.getByTitle('个股评分排行'));
+    expect(apiMocks.fetchStockPeriodSeries).not.toHaveBeenCalled();
 
-    const rowButtons = await screen.findAllByTitle('点击叠加该个股并定位到机会风险曲线');
-    expect(rowButtons).toHaveLength(5);
+    fireEvent.click(screen.getByTitle('个股评分排行'));
+    const drawer = (await screen.findByText('个股评分排行（较上一交易日）')).closest('.ant-drawer') as HTMLElement | null;
+    expect(drawer).not.toBeNull();
+    const view = within(drawer!);
+    expect(view.getByText('相比上一交易日，评分上升排行')).toBeInTheDocument();
+    expect(view.getByText('相比上一交易日，评分下降排行')).toBeInTheDocument();
+    expect(drawer!.querySelectorAll('.ant-table')).toHaveLength(2);
+    expect(view.getAllByText('3 只')).toHaveLength(2);
+    expect(view.getAllByText('趋势/机会/过热').length).toBeGreaterThanOrEqual(2);
+    expect(view.getAllByText('上一交易日评分').length).toBeGreaterThanOrEqual(2);
+    expect(view.getAllByText('评分变化').length).toBeGreaterThanOrEqual(2);
+    expect(view.queryByText('全市场')).not.toBeInTheDocument();
+    expect(view.queryByText('亏损时段')).not.toBeInTheDocument();
+    expect(view.queryByText('万科A')).not.toBeInTheDocument();
+    expect(view.getAllByText(/A 股 2026-12-25 .* 港股 2026-12-28/)).toHaveLength(1);
+
+    const rowButtons = view.getAllByTitle('点击叠加该个股并定位到机会风险曲线');
+    expect(rowButtons).toHaveLength(6);
     expect(rowButtons.map((b) => (b.textContent ?? '').replace(/\s+/g, ' '))).toEqual([
-      expect.stringContaining('600519'),
-      expect.stringContaining('000001'),
-      expect.stringContaining('09988'),
-      expect.stringContaining('000002'),
-      expect.stringContaining('00700'),
+      expect.stringContaining('宁德时代'), expect.stringContaining('贵州茅台'), expect.stringContaining('阿里巴巴'),
+      expect.stringContaining('平安银行'), expect.stringContaining('腾讯控股'), expect.stringContaining('汇丰控股'),
     ]);
-    expect(screen.queryByText('来源榜单')).not.toBeInTheDocument();
-    expect(screen.getByText('趋势/机会/过热')).toBeInTheDocument();
-    const rowTexts = rowButtons.map((b) => b.closest('tr')?.textContent ?? '');
-    expect(rowTexts[0]).toContain('趋势 100');
-    expect(rowTexts[0]).toContain('机会 92');
-    expect(rowTexts[0]).not.toContain('过热');
-    expect(rowTexts[1]).not.toContain('趋势');
-    expect(rowTexts[1]).toContain('机会 88');
-    expect(rowTexts[1]).toContain('过热 20');
-    expect(rowTexts[2]).toContain('趋势 60');
-    expect(rowTexts[2]).not.toContain('机会');
-    expect(rowTexts[2]).toContain('过热 30');
-    expect(rowTexts[3]).not.toContain('趋势');
-    expect(rowTexts[3]).not.toContain('机会');
-    expect(rowTexts[3]).not.toContain('过热');
-    expect(rowTexts[4]).toContain('趋势 20');
-    expect(rowTexts[4]).toContain('机会 70');
-    expect(rowTexts[4]).toContain('过热 50');
-    rowTexts.forEach((text) => {
-      expect(text).not.toContain('收益榜');
-      expect(text).not.toContain('胜率榜');
-    });
+    const rowOf = (name: string) => {
+      const button = rowButtons.find((b) => (b.textContent ?? '').includes(name));
+      expect(button).toBeTruthy();
+      return button!.closest('tr') as HTMLElement;
+    };
+    const cellOf = (name: string, idx: number) => within(rowOf(name)).getAllByRole('cell')[idx];
+    expect(cellOf('宁德时代', 2)).toHaveTextContent('90');
+    expect(cellOf('宁德时代', 3)).toHaveTextContent('+6');
+    expect(cellOf('宁德时代', 4)).toHaveTextContent('96');
+    expect(cellOf('宁德时代', 1)).toHaveTextContent('趋势 50');
+    expect(cellOf('宁德时代', 1)).toHaveTextContent('机会 96');
+    expect(cellOf('宁德时代', 1)).not.toHaveTextContent('过热');
+    expect(cellOf('贵州茅台', 3)).toHaveTextContent('+3');
+    expect(cellOf('平安银行', 3)).toHaveTextContent('-2');
+    expect(cellOf('平安银行', 1)).not.toHaveTextContent('趋势');
+    expect(cellOf('腾讯控股', 1)).toHaveTextContent('过热 50');
+    expect(cellOf('阿里巴巴', 1)).not.toHaveTextContent('机会');
+    expect(cellOf('汇丰控股', 1)).toHaveTextContent('机会 60');
+    expect(cellOf('汇丰控股', 1)).not.toHaveTextContent('趋势');
+    expect(cellOf('汇丰控股', 1)).not.toHaveTextContent('过热');
 
     const seriesCallsBefore = apiMocks.fetchStockPeriodSeries.mock.calls.length;
-    fireEvent.click(rowButtons[0]);
+    fireEvent.click(rowButtons.find((b) => (b.textContent ?? '').includes('贵州茅台'))!);
     expect(onJumpToStock).not.toHaveBeenCalled();
     expect(apiMocks.fetchStockPeriodSeries.mock.calls.length).toBeGreaterThan(seriesCallsBefore);
     expect(apiMocks.fetchStockPeriodSeries).toHaveBeenLastCalledWith('600519', DATES[0], DATES[DATES.length - 1], 'A', true);
     expect(Element.prototype.scrollIntoView).toHaveBeenCalledWith({ behavior: 'smooth', block: 'center' });
 
     fireEvent.click(screen.getByTitle('个股评分排行'));
-    const reopened = await screen.findAllByTitle('点击叠加该个股并定位到机会风险曲线');
-    expect(reopened).toHaveLength(5);
-    fireEvent.click(screen.getAllByLabelText('点击前往个股全量')[0]);
+    const reopened = within((await screen.findByText('个股评分排行（较上一交易日）')).closest('.ant-drawer') as HTMLElement);
+    const maotaiRow = reopened.getAllByTitle('点击叠加该个股并定位到机会风险曲线')
+      .find((b) => (b.textContent ?? '').includes('贵州茅台'))!.closest('tr') as HTMLElement;
+    fireEvent.click(within(maotaiRow).getByLabelText('点击前往个股全量'));
     expect(onJumpToStock).toHaveBeenCalledWith('600519');
 
     fireEvent.click(screen.getByTitle('个股评分排行'));
-    await screen.findAllByTitle('点击叠加该个股并定位到机会风险曲线');
-    const hkScore = screen.getAllByLabelText('点击前往港股通监控')
-      .find((b) => (b.closest('tr')?.textContent ?? '').includes('09988'));
-    fireEvent.click(hkScore!);
+    const reopenedHk = within((await screen.findByText('个股评分排行（较上一交易日）')).closest('.ant-drawer') as HTMLElement);
+    const aliRow = reopenedHk.getAllByTitle('点击叠加该个股并定位到机会风险曲线')
+      .find((b) => (b.textContent ?? '').includes('阿里巴巴'))!.closest('tr') as HTMLElement;
+    fireEvent.click(within(aliRow).getByLabelText('点击前往港股通监控'));
     expect(onJumpToHk).toHaveBeenCalledWith('09988');
   });
 });
@@ -574,7 +604,7 @@ describe('上升段累计收益排行个股 tooltip', () => {
       latest_date: DATES[DATES.length - 1],
       limit_a: 10,
       limit_hk: 5,
-      snapshot_version: 6,
+      snapshot_version: 7,
       boards: [{
         board: 'all',
         label: '全市场',
@@ -759,7 +789,7 @@ describe('机会风险主图上升段标签叠加个股区间涨跌幅', () => {
       latest_date: DATES[DATES.length - 1],
       limit_a: 10,
       limit_hk: 5,
-      snapshot_version: 6,
+      snapshot_version: 7,
       boards: [{
         board: 'all',
         label: '全市场',

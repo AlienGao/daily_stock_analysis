@@ -7,7 +7,18 @@ import type { ColumnsType } from 'antd/es/table';
 import { pinyin } from 'pinyin-pro';
 import { Brush, Legend, Line, LineChart, ReferenceDot, ReferenceLine, ResponsiveContainer, Tooltip, XAxis, YAxis } from 'recharts';
 import { Landmark, Loader2, RefreshCw, Search } from 'lucide-react';
-import { AppPage, Button, Card, EmptyState, IndicatorSignalIcons, INDICATOR_COLUMN_TITLE, TECH_SCORE_TOOLTIP, TechnicalScoreBadge, TechnicalScorePartsInline } from '../components/common';
+import {
+  AppPage,
+  Button,
+  Card,
+  EmptyState,
+  IndicatorSignalIcons,
+  INDICATOR_COLUMN_TITLE,
+  TECH_SCORE_TOOLTIP,
+  TechnicalScoreBadge,
+  TechnicalScorePartsInline,
+  TechnicalScorePartsTags,
+} from '../components/common';
 import { CandlestickMiniChart } from '../components/charts/CandlestickMiniChart';
 import OpportunityRiskPanel from '../components/charts/OpportunityRiskPanel';
 import MarketRiskCurve from '../components/charts/MarketRiskCurve';
@@ -427,6 +438,21 @@ const stockColumns = (marginDate?: string | null, onRiskClick?: (row: PublicFund
     ),
   },
   {
+    title: <span className="whitespace-nowrap" title={TECH_SCORE_TOOLTIP}>评分标签</span>,
+    key: 'score_parts',
+    width: 138,
+    align: 'center',
+    render: (_v, row) => (
+      <TechnicalScorePartsTags
+        parts={{
+          trend_score: row.trend_score,
+          opportunity_score: row.opportunity_score,
+          overheat_score: row.overheat_score,
+        }}
+      />
+    ),
+  },
+  {
     title: INDICATOR_COLUMN_TITLE,
     dataIndex: 'symbol',
     key: 'indicator_signals',
@@ -560,16 +586,16 @@ const stockColumns = (marginDate?: string | null, onRiskClick?: (row: PublicFund
     sortDirections: ['descend', 'ascend'] as ('descend' | 'ascend')[],
     render: (v?: number | null) => <ChangeText value={v} />,
   },
-  {
-    title: '占比环比',
-    dataIndex: 'share_change_pp',
-    key: 'share_change_pp',
-    width: 90,
-    align: 'center',
-    sorter: () => 0,
-    sortDirections: ['descend', 'ascend'] as ('descend' | 'ascend')[],
-    render: (v?: number | null) => <ChangeText value={v} unit="pp" />,
-  },
+  // {
+  //   title: '占比环比',
+  //   dataIndex: 'share_change_pp',
+  //   key: 'share_change_pp',
+  //   width: 90,
+  //   align: 'center',
+  //   sorter: () => 0,
+  //   sortDirections: ['descend', 'ascend'] as ('descend' | 'ascend')[],
+  //   render: (v?: number | null) => <ChangeText value={v} unit="pp" />,
+  // },
   {
     title: (
       <div className="flex flex-col items-end leading-tight">
@@ -666,7 +692,7 @@ const industryColumns: ColumnsType<PublicFundIndustryItem> = [
     title: '仓位占比',
     dataIndex: 'share_pct',
     key: 'share_pct',
-    width: 170,
+    width: 150,
     align: 'right',
     sorter: (a, b) => a.share_pct - b.share_pct,
     render: (v: number) => (
@@ -701,15 +727,15 @@ const industryColumns: ColumnsType<PublicFundIndustryItem> = [
     sorter: (a, b) => (a.mkv_change_pct ?? -9999) - (b.mkv_change_pct ?? -9999),
     render: (v?: number | null) => <ChangeText value={v} />,
   },
-  {
-    title: '占比环比',
-    dataIndex: 'share_change_pp',
-    key: 'share_change_pp',
-    width: 76,
-    align: 'right',
-    sorter: (a, b) => (a.share_change_pp ?? -9999) - (b.share_change_pp ?? -9999),
-    render: (v?: number | null) => <ChangeText value={v} unit="pp" />,
-  },
+  // {
+  //   title: '占比环比',
+  //   dataIndex: 'share_change_pp',
+  //   key: 'share_change_pp',
+  //   width: 76,
+  //   align: 'right',
+  //   sorter: (a, b) => (a.share_change_pp ?? -9999) - (b.share_change_pp ?? -9999),
+  //   render: (v?: number | null) => <ChangeText value={v} unit="pp" />,
+  // },
   {
     title: '持仓个股数',
     dataIndex: 'stock_count',
@@ -5600,7 +5626,7 @@ const PublicFundPage: React.FC = () => {
     return () => clearTimeout(t);
   }, [stockJump, data]);
 
-  // 行业 → KDJ 评分数据映射；列表加「评分/评级」两列（批量数据就绪前显示 --）
+  // 行业 → KDJ 评分数据映射；列表加「评分标签/技术评分/评分环比/评级」列（批量数据就绪前显示 --）
   const industryKdjMap = useMemo(() => {
     const m = new Map<string, IndustryKdjResponse>();
     industryKdjAll?.items.forEach((i) => m.set(i.industry, i));
@@ -5617,6 +5643,24 @@ const PublicFundPage: React.FC = () => {
       render: (_v, record) => (
         <IndicatorSignalIcons signals={industryKdjMap.get(record.industry)?.indicator_signals} />
       ),
+    };
+    const scorePartsCol: ColumnsType<PublicFundIndustryItem>[number] = {
+      title: <span className="whitespace-nowrap" title={TECH_SCORE_TOOLTIP}>评分标签</span>,
+      key: 'score_parts',
+      width: 138,
+      align: 'center',
+      render: (_v, record) => {
+        const it = industryKdjMap.get(record.industry);
+        return (
+          <TechnicalScorePartsTags
+            parts={{
+              trend_score: it?.trend_score,
+              opportunity_score: it?.opportunity_score,
+              overheat_score: it?.overheat_score,
+            }}
+          />
+        );
+      },
     };
     const scoreCol: ColumnsType<PublicFundIndustryItem>[number] = {
       title: (
@@ -5663,7 +5707,7 @@ const PublicFundPage: React.FC = () => {
       title: '评分环比',
       dataIndex: 'industry',
       key: 'kdj_score_chg',
-      width: 72,
+      width: 80,
       align: 'right',
       sorter: (a, b) => (scoreChgOf(a.industry) ?? -1e9) - (scoreChgOf(b.industry) ?? -1e9),
       render: (_v, record) => {
@@ -5691,10 +5735,11 @@ const PublicFundPage: React.FC = () => {
         return <span className="text-xs font-medium" style={{ color: c }}>{it.rating}</span>;
       },
     };
-    // 插在「行业」列之后、仓位占比之前；技术指标位于 KDJ 评分之前
+    // 插在「行业」列之后、仓位占比之前；评分标签位于技术指标之前
     return [
       industryColumns[0],
       industryColumns[1],
+      scorePartsCol,
       indicatorCol,
       scoreCol,
       scoreChgCol,
@@ -6320,7 +6365,7 @@ const PublicFundPage: React.FC = () => {
                 loading={isLoading}
                 pagination={false}
                 sticky
-                scroll={{ x: 1088, y: 'calc(100vh - 260px)' }}
+                scroll={{ x: 1226, y: 'calc(100vh - 260px)' }}
                 expandable={{
                   defaultExpandAllRows: false,
                   expandedRowKeys: expandedIndustries,

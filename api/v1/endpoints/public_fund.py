@@ -16,6 +16,7 @@ from pydantic import BaseModel
 from sqlalchemy import bindparam, case, func, or_, text
 
 from api.v1.schemas.market import StockIndicatorSignals
+from data_provider.base import _is_hk_market
 from src.data.stock_index_loader import get_index_stock_name
 from src.storage import (
     DatabaseManager,
@@ -134,8 +135,8 @@ class PublicFundPortfolioTopResponse(BaseModel):
     report_date: str
     prev_report_date: Optional[str] = None  # 环比对比的上期报告期
     margin_date: Optional[str] = None  # 融资余额数据日（最新交易日）
-    total_rows: int  # 报告期持仓明细总行数
-    total_symbols: int  # 报告期个股总数（分页 total）
+    total_rows: int  # 报告期 A 股持仓明细总行数（不含港股）
+    total_symbols: int  # 报告期 A 股个股总数（分页 total，不含港股）
     page: int = 1
     page_size: int = 100
     sort_by: Optional[str] = None  # 当前排序字段
@@ -245,6 +246,17 @@ def _latest_stock_kdj_map() -> dict[str, dict[str, Any]]:
     except Exception as exc:  # noqa: BLE001
         logger.warning("个股技术评分读取失败（不影响持仓列表）: %s", exc)
         return {}
+
+
+def _is_hk_stock_symbol(symbol: Any) -> bool:
+    """是否为港股代码：兼容 .HK 后缀、HK 前缀及 4-5 位裸码。"""
+    return _is_hk_market(str(symbol or "").strip())
+
+
+def _exclude_hk_holdings_clause():
+    """持仓表 SQL 过滤：排除港股（公募持仓 symbol 为带交易所后缀的 ts_code）。"""
+    upper_symbol = func.upper(PublicFundPortfolio.symbol)
+    return ~or_(upper_symbol.like("HK%"), upper_symbol.like("%.HK"))
 
 
 # ── 个股风险标签（stock_risk_tag 落库表，10 分钟缓存） ──────────────────────
@@ -383,9 +395,10 @@ def _board_correlation_map() -> dict[str, tuple[float, str]]:
 
 
 def _build_portfolio_top_meta(db: DatabaseManager, report_day: date) -> dict:
-    """聚合指定报告期的全量个股持仓 records（重查询，约 2-3 秒，按报告期缓存）。
+    """聚合指定报告期的全量 A 股持仓 records（重查询，约 2-3 秒，按报告期缓存）。
 
     排序/搜索/分页在缓存列表上进行，翻页与搜索不再重复聚合上百万行持仓。
+    港股不进入展示列表；持仓占比分母仍使用全部公募持仓（含港股）。
     """
     # 源数据存在异常 ratio（>100% 甚至百万级），聚合时只取有效区间
     valid_ratio = case(
@@ -397,7 +410,7 @@ def _build_portfolio_top_meta(db: DatabaseManager, report_day: date) -> dict:
     )
     with db.get_session() as session:
         # 全量个股聚合（~3.5k 行；环比排序需与上期对比后排序，故不在此分页）
-        rows = (
+        all_rows = (
             session.query(
                 PublicFundPortfolio.symbol,
                 func.sum(PublicFundPortfolio.mkv).label("total_mkv"),
@@ -408,16 +421,18 @@ def _build_portfolio_top_meta(db: DatabaseManager, report_day: date) -> dict:
             .group_by(PublicFundPortfolio.symbol)
             .all()
         )
+        # 列表只展示 A 股；持仓占比的分母继续沿用全部公募持仓（含港股）
+        rows = [r for r in all_rows if not _is_hk_stock_symbol(r.symbol)]
 
         total_rows = (
             session.query(func.count())
             .select_from(PublicFundPortfolio)
-            .filter(PublicFundPortfolio.report_date == report_day)
+            .filter(PublicFundPortfolio.report_date == report_day, _exclude_hk_holdings_clause())
             .scalar() or 0
         )
         total_symbols = (
             session.query(func.count(func.distinct(PublicFundPortfolio.symbol)))
-            .filter(PublicFundPortfolio.report_date == report_day)
+            .filter(PublicFundPortfolio.report_date == report_day, _exclude_hk_holdings_clause())
             .scalar() or 0
         )
 
@@ -428,8 +443,9 @@ def _build_portfolio_top_meta(db: DatabaseManager, report_day: date) -> dict:
             .scalar()
         )
         prev_agg: dict[str, dict] = {}
+        prev_total_mkv_all = 0.0
         if prev_day is not None:
-            prev_rows = (
+            prev_rows_all = (
                 session.query(
                     PublicFundPortfolio.symbol,
                     func.sum(PublicFundPortfolio.mkv).label("total_mkv"),
@@ -439,12 +455,14 @@ def _build_portfolio_top_meta(db: DatabaseManager, report_day: date) -> dict:
                 .group_by(PublicFundPortfolio.symbol)
                 .all()
             )
+            prev_total_mkv_all = sum(float(r.total_mkv or 0) for r in prev_rows_all)
             prev_agg = {
                 str(r.symbol or "").strip(): {
                     "mkv": float(r.total_mkv or 0),
                     "fund_count": int(r.fund_count or 0),
                 }
-                for r in prev_rows
+                for r in prev_rows_all
+                if not _is_hk_stock_symbol(r.symbol)
             }
 
         industry_map: dict[str, str] = {
@@ -460,8 +478,7 @@ def _build_portfolio_top_meta(db: DatabaseManager, report_day: date) -> dict:
         prev_date_str = prev_day.strftime("%Y-%m-%d")
 
     # 全量记录 + 环比 → 服务端排序 → 切页
-    total_mkv_all = sum(float(r.total_mkv or 0) for r in rows)
-    prev_total_mkv_all = sum(p["mkv"] for p in prev_agg.values())
+    total_mkv_all = sum(float(r.total_mkv or 0) for r in all_rows)
     records: List[dict] = []
     for row in rows:
         symbol = str(row.symbol or "").strip()
@@ -532,7 +549,10 @@ def get_portfolio_top(
     universe: str = Query("holdings", pattern="^(holdings|all)$", description="holdings=基金持仓视角；all=全市场视角（全量 A 股，含非持仓股）"),
     risk_level: Optional[str] = Query(None, pattern="^(high|mid|low)$", description="风险等级筛选：high=高危 / mid=中危 / low=提示，缺省不过滤"),
 ):
-    """全量个股持仓（服务端分页 + 服务端排序，含环比）。universe=all 时扩展为全量 A 股。"""
+    """全量 A 股持仓（服务端分页 + 服务端排序，含环比）；港股不在该列表展示。
+
+    universe=all 时扩展为全量 A 股，并继续排除 KDJ 数据中的港股代码。
+    """
     _SORT_FIELDS = {
         "total_mkv",
         "mkv_change_pct",
@@ -612,6 +632,8 @@ def get_portfolio_top(
             }
         extra = 0
         for bare_code, kdj in kdj_map.items():
+            if _is_hk_stock_symbol(bare_code):
+                continue
             if bare_code in seen_codes:
                 continue
             risk = risk_map.get(bare_code)

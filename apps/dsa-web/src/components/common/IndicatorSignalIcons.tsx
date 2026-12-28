@@ -33,6 +33,41 @@ export const TechnicalScorePartsInline: React.FC<{
   </div>
 );
 
+const SCORE_PART_TAG_DEFS = [
+  { key: 'trend_score', label: '趋势', color: '96,165,250' },
+  { key: 'opportunity_score', label: '机会', color: '34,197,94' },
+  { key: 'overheat_score', label: '过热', color: '249,115,22' },
+] as const;
+
+export const TechnicalScorePartsTags: React.FC<{
+  parts?: TechnicalScoreParts | null;
+  className?: string;
+}> = ({ parts, className = '' }) => {
+  if (SCORE_PART_TAG_DEFS.every((part) => parts?.[part.key] == null)) {
+    return <span className="text-tertiary-text">--</span>;
+  }
+  const items = SCORE_PART_TAG_DEFS
+    .map((part) => ({ ...part, value: parts?.[part.key] }))
+    .filter((part) => part.value !== 0);
+  return (
+    <span className={`inline-flex flex-wrap gap-1 ${className}`}>
+      {items.map((part) => (
+        <span
+          key={part.label}
+          className="whitespace-nowrap rounded border px-1 text-[10px] leading-4"
+          style={{
+            color: `rgb(${part.color})`,
+            borderColor: `rgba(${part.color},0.35)`,
+            background: `rgba(${part.color},0.12)`,
+          }}
+        >
+          {part.label} <span className="font-mono font-semibold">{part.value ?? '--'}</span>
+        </span>
+      ))}
+    </span>
+  );
+};
+
 export const TechnicalScoreTooltipContent: React.FC<{
   score?: number | null;
   parts?: TechnicalScoreParts | null;

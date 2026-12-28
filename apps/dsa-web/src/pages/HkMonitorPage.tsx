@@ -5,7 +5,16 @@ import { Table, Tabs } from 'antd';
 import type { ColumnsType, SorterResult, SortOrder } from 'antd/es/table/interface';
 import { Loader2, RefreshCw, Search } from 'lucide-react';
 import { useSearchParams } from 'react-router-dom';
-import { AppPage, Button, EmptyState, IndicatorSignalIcons, INDICATOR_COLUMN_TITLE, TECH_SCORE_TOOLTIP, TechnicalScoreBadge } from '../components/common';
+import {
+  AppPage,
+  Button,
+  EmptyState,
+  IndicatorSignalIcons,
+  INDICATOR_COLUMN_TITLE,
+  TECH_SCORE_TOOLTIP,
+  TechnicalScoreBadge,
+  TechnicalScorePartsTags,
+} from '../components/common';
 import { CandlestickMiniChart } from '../components/charts/CandlestickMiniChart';
 import {
   hkStockApi,
@@ -818,7 +827,7 @@ const HkMonitorPage: React.FC = () => {
       title: <span className="whitespace-nowrap">名称 / 代码</span>,
       dataIndex: 'name',
       key: 'name',
-      width: 95,
+      width: 105,
       render: (v: string | null, record) => (
         <span className="block min-w-0">
           <span className="block max-w-full truncate whitespace-nowrap text-sm font-medium text-foreground" title={v || undefined}>{v || '--'}</span>
@@ -833,6 +842,21 @@ const HkMonitorPage: React.FC = () => {
       width: 88,
       render: (v: number | null) => (
         <span className="font-mono tabular-nums">{fmtPrice(v)}</span>
+      ),
+    },
+    {
+      title: <span className="whitespace-nowrap" title={TECH_SCORE_TOOLTIP}>评分标签</span>,
+      key: 'score_parts',
+      // align: 'center',
+      width: 120,
+      render: (_v, record) => (
+        <TechnicalScorePartsTags
+          parts={{
+            trend_score: record.trend_score,
+            opportunity_score: record.opportunity_score,
+            overheat_score: record.overheat_score,
+          }}
+        />
       ),
     },
     {
@@ -881,35 +905,35 @@ const HkMonitorPage: React.FC = () => {
       width: 98,
       render: (_v, record) => <IndicatorSignalIcons signals={record.indicator_signals} />,
     },
-    {
-      title: (
-        <span
-          className="whitespace-nowrap"
-          title="近 120 个港股/A 股共同交易日日收益与 16 个主要 A 股宽基/风格指数的 Pearson 相关系数，取最相关的指数"
-        >
-          A股相关
-        </span>
-      ),
-      key: 'top_a_index',
-      align: 'center',
-      width: 75,
-      render: (_v, record) => {
-        if (!record.top_a_index) return <span className="text-xs text-tertiary-text">--</span>;
-        return (
-          <span
-            className="block min-w-0"
-            title={`${record.top_a_index}${record.top_a_index_code ? `（${record.top_a_index_code}）` : ''} · 相关系数 ${record.top_a_index_corr?.toFixed(3) ?? '--'}（近 120 个共同交易日）`}
-          >
-            <span className="block truncate whitespace-nowrap text-xs text-sky-300">{record.top_a_index}</span>
-            {record.top_a_index_corr != null && (
-              <span className="mt-0.5 block font-mono text-[10px] leading-none tabular-nums text-tertiary-text">
-                r={record.top_a_index_corr.toFixed(2)}
-              </span>
-            )}
-          </span>
-        );
-      },
-    },
+    // {
+    //   title: (
+    //     <span
+    //       className="whitespace-nowrap"
+    //       title="近 120 个港股/A 股共同交易日日收益与 16 个主要 A 股宽基/风格指数的 Pearson 相关系数，取最相关的指数"
+    //     >
+    //       A股相关
+    //     </span>
+    //   ),
+    //   key: 'top_a_index',
+    //   align: 'center',
+    //   width: 75,
+    //   render: (_v, record) => {
+    //     if (!record.top_a_index) return <span className="text-xs text-tertiary-text">--</span>;
+    //     return (
+    //       <span
+    //         className="block min-w-0"
+    //         title={`${record.top_a_index}${record.top_a_index_code ? `（${record.top_a_index_code}）` : ''} · 相关系数 ${record.top_a_index_corr?.toFixed(3) ?? '--'}（近 120 个共同交易日）`}
+    //       >
+    //         <span className="block truncate whitespace-nowrap text-xs text-sky-300">{record.top_a_index}</span>
+    //         {record.top_a_index_corr != null && (
+    //           <span className="mt-0.5 block font-mono text-[10px] leading-none tabular-nums text-tertiary-text">
+    //             r={record.top_a_index_corr.toFixed(2)}
+    //           </span>
+    //         )}
+    //       </span>
+    //     );
+    //   },
+    // },
     // {
     //   title: <span className="whitespace-nowrap">距上轨</span>,
     //   dataIndex: 'boll_upper_dist_pct',
@@ -962,23 +986,23 @@ const HkMonitorPage: React.FC = () => {
     //     );
     //   },
     // },
-    {
-      title: <span className="whitespace-nowrap">最高回撤</span>,
-      dataIndex: 'drawdown_pct',
-      key: 'drawdown_pct',
-      align: 'right',
-      width: 85,
-      sorter: (a, b) => (a.drawdown_pct ?? Number.NEGATIVE_INFINITY) - (b.drawdown_pct ?? Number.NEGATIVE_INFINITY),
-      sortOrder: tableSort.columnKey === 'drawdown_pct' ? tableSort.order : null,
-      render: (v: number | null | undefined, record) => (
-        <span
-          className={`font-mono text-xs tabular-nums ${v != null ? 'text-amber-400' : 'text-tertiary-text'}`}
-          title={record.high_n_price != null ? `数据库历史最高价 ${fmtPrice(record.high_n_price)}` : undefined}
-        >
-          {v != null ? `${v.toFixed(2)}%` : '--'}
-        </span>
-      ),
-    },
+    // {
+    //   title: <span className="whitespace-nowrap">最高回撤</span>,
+    //   dataIndex: 'drawdown_pct',
+    //   key: 'drawdown_pct',
+    //   align: 'right',
+    //   width: 85,
+    //   sorter: (a, b) => (a.drawdown_pct ?? Number.NEGATIVE_INFINITY) - (b.drawdown_pct ?? Number.NEGATIVE_INFINITY),
+    //   sortOrder: tableSort.columnKey === 'drawdown_pct' ? tableSort.order : null,
+    //   render: (v: number | null | undefined, record) => (
+    //     <span
+    //       className={`font-mono text-xs tabular-nums ${v != null ? 'text-amber-400' : 'text-tertiary-text'}`}
+    //       title={record.high_n_price != null ? `数据库历史最高价 ${fmtPrice(record.high_n_price)}` : undefined}
+    //     >
+    //       {v != null ? `${v.toFixed(2)}%` : '--'}
+    //     </span>
+    //   ),
+    // },
     {
       title: <span className="whitespace-nowrap">连续回撤</span>,
       dataIndex: 'latest_consecutive_drawdown_pct',

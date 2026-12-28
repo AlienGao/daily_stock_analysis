@@ -750,6 +750,7 @@ export type OpriskRiseRankingsResponse = {
   boards: OpriskRankBoard[];
   snapshot_version?: number;
   score_ranking?: OpriskScoreRankItem[];
+  score_ranking_all?: OpriskScoreRankItem[];
   score_date_a?: string | null;
   score_date_hk?: string | null;
 };
@@ -762,6 +763,8 @@ export type OpriskScoreRankItem = {
   trend_score?: number | null;
   opportunity_score?: number | null;
   overheat_score?: number | null;
+  previous_score?: number | null;
+  score_change?: number | null;
   return_rank: boolean;
   win_rate_rank: boolean;
 };

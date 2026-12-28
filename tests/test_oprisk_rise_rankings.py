@@ -137,12 +137,12 @@ def test_rank_snapshot_roundtrip_and_replaces_old_snapshot(monkeypatch):
     db = DatabaseManager(db_url="sqlite:///:memory:")
     try:
         monkeypatch.setattr(storage, "DatabaseManager", lambda: db)
-        resp = OpriskRiseRankingsResponse(latest_date="2026-12-25", snapshot_version=6)
+        resp = OpriskRiseRankingsResponse(latest_date="2026-12-25", snapshot_version=7)
         market_endpoint._save_oprisk_rise_rank_snapshot(resp)
         assert market_endpoint._load_oprisk_rise_rank_snapshot("2026-12-25") == resp
         assert market_endpoint._load_oprisk_rise_rank_snapshot("2026-12-24") is None
 
-        newer = OpriskRiseRankingsResponse(latest_date="2026-12-26", snapshot_version=6)
+        newer = OpriskRiseRankingsResponse(latest_date="2026-12-26", snapshot_version=7)
         market_endpoint._save_oprisk_rise_rank_snapshot(newer)
         assert market_endpoint._load_oprisk_rise_rank_snapshot("2026-12-25") is None
         assert market_endpoint._load_oprisk_rise_rank_snapshot("2026-12-26") == newer
@@ -248,6 +248,49 @@ def test_score_ranking_candidate_union_takes_top5_a_and_top3_hk_with_sources():
         by_code["HK3"].opportunity_score,
         by_code["HK3"].overheat_score,
     ) == (31, 80, 40)
+
+
+def test_score_ranking_all_contains_previous_score_and_change():
+    from api.v1.schemas.market import OpriskRankBoard, OpriskRankItem, OpriskRankWindow
+
+    def item(code: str, market: str) -> OpriskRankItem:
+        return OpriskRankItem(code=code, name=code, market=market, pct=0.0, win_rate=0.0)
+
+    boards = [OpriskRankBoard(board="all", label="全市场", windows=[OpriskRankWindow(
+        key="1y", label="1年", start="2025-01-01", end="2026-01-01",
+        items=[item("A1", "A"), item("A2", "A")],
+        win_rate_items=[item("A2", "A"), item("HK1", "HK")],
+    )])]
+    candidates = market_endpoint._oprisk_score_candidates(boards)
+    items = market_endpoint._oprisk_score_ranking_items(
+        candidates,
+        {"A1": 80.0, "A2": 80.0},
+        {"HK1": 70.0},
+        a_previous_scores={"A1": 75, "A2": 80},
+        hk_previous_scores={"HK1": 72},
+    )
+    assert [x.code for x in items] == ["A1", "A2", "HK1"]
+    assert [(x.previous_score, x.score_change) for x in items] == [(75, 5), (80, 0), (72, -2)]
+    assert all(x.return_rank and x.win_rate_rank for x in items if x.code == "A2")
+
+
+def test_previous_scores_use_second_last_daily_score(monkeypatch):
+    candidates = {
+        "A:A1": {"code": "A1", "market": "A"},
+        "HK:HK1": {"code": "HK1", "market": "HK"},
+    }
+    monkeypatch.setattr(
+        market_endpoint,
+        "_stock_score_periods",
+        lambda market, code, end: (
+            {"2026-12-23": 60, "2026-12-24": 70, "2026-12-25": 80}
+            if code == "A1" else {"2026-12-24": 50, "2026-12-28": 55}
+        ),
+    )
+    a_prev = market_endpoint._oprisk_previous_scores("A", candidates, {"A1": 80.0}, "2026-12-25")
+    hk_prev = market_endpoint._oprisk_previous_scores("HK", candidates, {"HK1": 55.0}, "20261228")
+    assert a_prev == {"A1": 70}
+    assert hk_prev == {"HK1": 50}
 
 
 def test_attach_rank_scores_sets_current_score_for_all_rank_items():

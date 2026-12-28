@@ -2,6 +2,7 @@ import { render } from '@testing-library/react';
 import { describe, expect, it } from 'vitest';
 import {
   TECH_SCORE_TOOLTIP,
+  TechnicalScorePartsTags,
   TechnicalScoreTooltipContent,
 } from '../IndicatorSignalIcons';
 
@@ -20,5 +21,30 @@ describe('TechnicalScoreTooltipContent', () => {
     expect(text).toContain('技术评分 = 机会 ×80% + 趋势确认 ×20% - 过热 ×10%');
     expect(TECH_SCORE_TOOLTIP).toContain('80%');
     expect(TECH_SCORE_TOOLTIP).toContain('过热分');
+  });
+});
+
+describe('TechnicalScorePartsTags', () => {
+  it('只渲染非零评分标签', () => {
+    const { container } = render(
+      <TechnicalScorePartsTags
+        parts={{ trend_score: 0, opportunity_score: 88, overheat_score: 12 }}
+      />,
+    );
+    expect(container.textContent).toContain('机会 88');
+    expect(container.textContent).toContain('过热 12');
+    expect(container.textContent).not.toContain('趋势');
+  });
+
+  it('三项均为 0 时不渲染标签', () => {
+    const { container } = render(
+      <TechnicalScorePartsTags parts={{ trend_score: 0, opportunity_score: 0, overheat_score: 0 }} />,
+    );
+    expect(container.textContent).toBe('');
+  });
+
+  it('三项均缺失时显示占位符', () => {
+    const { container } = render(<TechnicalScorePartsTags parts={{}} />);
+    expect(container.textContent).toBe('--');
   });
 });
