@@ -15,16 +15,56 @@
 """
 
 import logging
+import threading
 import time
 from collections import deque
+from contextlib import contextmanager
 from typing import Dict, List, Optional
 
 import pandas as pd
+from requests.exceptions import Timeout as RequestsTimeout
 
 from data_provider.base import is_bse_code, is_kc_cy_stock, is_st_stock
 from src.discovery.factors.base import BaseFactor, ts_code_to_bare, ts_codes_to_bare
 
 logger = logging.getLogger(__name__)
+
+_THS_REQUEST_TIMEOUT = (3.05, 10.0)
+_THS_REQUESTS_LOCK = threading.Lock()
+
+
+class _TimeoutRequestsProxy:
+    """Forward requests calls with a default timeout for the THS module only."""
+
+    def __init__(self, requests_module, timeout):
+        self._requests = requests_module
+        self._timeout = timeout
+
+    def __getattr__(self, name):
+        return getattr(self._requests, name)
+
+    def get(self, *args, **kwargs):
+        kwargs.setdefault("timeout", self._timeout)
+        return self._requests.get(*args, **kwargs)
+
+
+@contextmanager
+def _ths_requests_timeout(timeout=_THS_REQUEST_TIMEOUT):
+    """Bound each THS HTTP request without changing requests for other modules.
+
+    akshare's stock_board_industry_summary_ths() calls requests.get() without a
+    timeout. Replacing only that module's requests reference makes its page
+    requests fail with requests.Timeout so the existing fallback can run.
+    """
+    from akshare.stock_feature import stock_board_industry_ths as ths_module
+
+    with _THS_REQUESTS_LOCK:
+        original = ths_module.requests
+        ths_module.requests = _TimeoutRequestsProxy(original, timeout)
+        try:
+            yield
+        finally:
+            ths_module.requests = original
 
 
 class SectorFactor(BaseFactor):
@@ -359,7 +399,7 @@ class SectorFactor(BaseFactor):
         保留轮次间 delta 调整与跨板块共振逻辑，与个股聚合版完全相同。
         """
         try:
-            import akshare as ak
+            from akshare.stock_feature import stock_board_industry_ths as ths_module
             from src.storage import DatabaseManager
 
             db = DatabaseManager()
@@ -376,7 +416,8 @@ class SectorFactor(BaseFactor):
                 self._momentum_trade_date = trade_date
 
             # ── 1. 拉取同花顺行业板块排行 ──
-            summary = ak.stock_board_industry_summary_ths()
+            with _ths_requests_timeout():
+                summary = ths_module.stock_board_industry_summary_ths()
             if summary is None or summary.empty:
                 logger.warning("[SectorFactor] stock_board_industry_summary_ths 返回空")
                 return pd.Series(dtype=float)
@@ -482,6 +523,13 @@ class SectorFactor(BaseFactor):
             )
             return stock_momentum
 
+        except RequestsTimeout as e:
+            logger.warning(
+                "[SectorFactor] THS industry board request timed out, "
+                "falling back to stock aggregation: %s",
+                e,
+            )
+            return pd.Series(dtype=float)
         except Exception as e:
             logger.debug("[SectorFactor] THS 板块动量接口异常（降级到个股聚合）: %s", e)
             return pd.Series(dtype=float)

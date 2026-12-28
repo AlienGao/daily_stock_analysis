@@ -662,6 +662,50 @@ class TestSectorFactor:
         scores = factor.score(pd.DataFrame())
         assert len(scores) == 0
 
+    def test_ths_request_timeout_falls_back_to_stock_aggregation(self, factor, monkeypatch):
+        """THS 分页请求注入超时；请求超时时立即走现有个股聚合降级，不阻塞扫描。"""
+        from akshare.stock_feature import stock_board_industry_ths as ths_module
+
+        import src.discovery.factors.sector_factor as sector_module
+        import src.storage as storage_module
+
+        class _FakeDB:
+            def get_ths_industry_map(self):
+                return {"600519": "白酒"}
+
+        class _FakeRequests:
+            def __init__(self):
+                self.timeouts = []
+
+            def get(self, url, **kwargs):
+                self.timeouts.append(kwargs.get("timeout"))
+                raise rq_lib.Timeout("simulated THS timeout")
+
+        fake_requests = _FakeRequests()
+        monkeypatch.setattr(storage_module, "DatabaseManager", _FakeDB)
+        monkeypatch.setattr(ths_module, "requests", fake_requests)
+        monkeypatch.setattr(
+            ths_module,
+            "stock_board_industry_summary_ths",
+            lambda: ths_module.requests.get("http://q.10jqka.com.cn/thshy/", headers={}),
+        )
+
+        fallback = pd.Series({"600519": 42.0})
+        fallback_calls = []
+        monkeypatch.setattr(
+            factor,
+            "_compute_intraday_momentum_from_stocks",
+            lambda trade_date: fallback_calls.append(trade_date) or fallback,
+        )
+
+        result = factor._compute_intraday_momentum("20261228")
+
+        assert result.equals(fallback)
+        assert fake_requests.timeouts == [sector_module._THS_REQUEST_TIMEOUT]
+        assert fallback_calls == ["20261228"]
+        # 临时替换只作用于 THS 模块，退出后恢复原 requests 引用
+        assert ths_module.requests is fake_requests
+
 
 # ============================================================
 #  MaEntryFactor
