@@ -242,35 +242,96 @@ def closed_agent_bars(stock_code: str, df: pd.DataFrame) -> pd.DataFrame:
         build_market_phase_context, resolve_pattern_closed_through,
     )
 
+    attrs_backup = dict(getattr(df, "attrs", {}))
     market = resolve_agent_tool_market(stock_code)
     if not market or "date" not in df.columns:
-        return df.iloc[:0]
+        empty = df.iloc[:0].copy()
+        empty.attrs = dict(attrs_backup)
+        return empty
     cutoff = resolve_pattern_closed_through(
         build_market_phase_context(market=market), frozen_target=get_frozen_target_date(),
     )
     if cutoff is None:
-        return df.iloc[:0]
+        empty = df.iloc[:0].copy()
+        empty.attrs = dict(attrs_backup)
+        return empty
     keep = [
         (day := parse_date(row.get("date"))) is not None
         and day <= cutoff and not _is_explicitly_unclosed_row(row, df.columns)
         for row in df.to_dict(orient="records")
     ]
-    closed = df if all(keep) else df.loc[keep]
-    if "missing_close_dates" in df.attrs:
-        closed = closed.copy()
+    keep_all = all(keep)
+    if keep_all and "missing_close_dates" not in attrs_backup:
+        return df
+    closed = df.copy() if keep_all else df.loc[keep].copy()
+    closed.attrs = attrs_backup
+    if "missing_close_dates" in attrs_backup:
         closed.attrs["missing_close_dates"] = frozenset(
-            day for day in df.attrs["missing_close_dates"] if day <= cutoff
+            day for day in attrs_backup["missing_close_dates"] if day <= cutoff
         )
     return closed
 
 
 def cached_daily_frame(bars: list) -> pd.DataFrame:
     """Preserve gaps in legacy history instead of treating early writes as final closes."""
+    from data_provider.base import (
+        OHLC_PROVENANCE_IMPUTED,
+        OHLC_PROVENANCE_OBSERVED,
+        VOLUME_PROVENANCE_MISSING,
+        VOLUME_PROVENANCE_OBSERVED,
+        normalize_iso_date_str,
+    )
     from src.core.trading_calendar import was_cached_before_close
 
     rows = []
+    vol_missing: set[str] = set()
+    vol_observed: set[str] = set()
+    ohlc_imputed: set[str] = set()
+    ohlc_observed: set[str] = set()
+    all_rows_ohlc_imputed = bool(bars)
+
     for bar in bars:
         row = bar.to_dict()
+        row_date_iso = normalize_iso_date_str(row.get("date"))
+
+        raw_vp = getattr(bar, "volume_provenance", None)
+        vp = raw_vp.strip().lower() if isinstance(raw_vp, str) else None
+        if vp == VOLUME_PROVENANCE_MISSING:
+            row = {**row, "volume": None}
+            if row_date_iso:
+                vol_missing.add(row_date_iso)
+        elif vp == VOLUME_PROVENANCE_OBSERVED:
+            if row_date_iso:
+                vol_observed.add(row_date_iso)
+        elif "volume" in row:
+            # Legacy/unknown provenance: NEVER infer 0.0 as missing,
+            # but NULL/non-finite/negative volume is genuinely missing.
+            raw_vol = row.get("volume")
+            vol_is_missing = False
+            if raw_vol is None or isinstance(raw_vol, bool):
+                vol_is_missing = True
+            else:
+                try:
+                    num_vol = float(raw_vol)
+                    if not math.isfinite(num_vol) or num_vol < 0:
+                        vol_is_missing = True
+                except (TypeError, ValueError, OverflowError):
+                    vol_is_missing = True
+            if vol_is_missing:
+                row = {**row, "volume": None}
+                if row_date_iso:
+                    vol_missing.add(row_date_iso)
+
+        raw_op = getattr(bar, "ohlc_provenance", None)
+        op = raw_op.strip().lower() if isinstance(raw_op, str) else None
+        if op == OHLC_PROVENANCE_IMPUTED:
+            if row_date_iso:
+                ohlc_imputed.add(row_date_iso)
+        else:
+            all_rows_ohlc_imputed = False
+            if op == OHLC_PROVENANCE_OBSERVED and row_date_iso:
+                ohlc_observed.add(row_date_iso)
+
         if isinstance(row.get("code"), str) and was_cached_before_close(
             row["code"], row.get("date"), getattr(bar, "updated_at", None)
         ):
@@ -280,6 +341,16 @@ def cached_daily_frame(bars: list) -> pd.DataFrame:
         rows = [{"is_partial_bar": False, **row} for row in rows]
     frame = pd.DataFrame(rows)
     _restore_unavailable_volume_ratios(frame)
+    if vol_missing:
+        frame.attrs["volume_missing_dates"] = frozenset(vol_missing)
+    if vol_observed:
+        frame.attrs["volume_observed_dates"] = frozenset(vol_observed)
+    if ohlc_imputed:
+        frame.attrs["ohlc_imputed_dates"] = frozenset(ohlc_imputed)
+    if ohlc_observed:
+        frame.attrs["ohlc_observed_dates"] = frozenset(ohlc_observed)
+    if all_rows_ohlc_imputed:
+        frame.attrs["ohlc_synthesized"] = True
     return frame
 
 
@@ -459,21 +530,19 @@ def load_history_df(
         if fetched_df is not None and not fetched_df.empty and "date" in fetched_df.columns:
             parsed_dates = pd.to_datetime(fetched_df["date"], errors="coerce").dt.date
             if range_query:
-                attrs = dict(getattr(fetched_df, "attrs", {}))
+                attrs_backup = dict(getattr(fetched_df, "attrs", {}))
                 fetched_df = fetched_df[
                     parsed_dates.notna()
                     & (parsed_dates >= start)
                     & (parsed_dates <= end)
                 ].reset_index(drop=True)
-                if attrs:
-                    fetched_df.attrs.update(attrs)
+                fetched_df.attrs = attrs_backup
             elif bool((parsed_dates.notna() & (parsed_dates > end)).any()):
-                attrs = dict(getattr(fetched_df, "attrs", {}))
+                attrs_backup = dict(getattr(fetched_df, "attrs", {}))
                 fetched_df = fetched_df[
                     parsed_dates.isna() | (parsed_dates <= end)
                 ].reset_index(drop=True)
-                if attrs:
-                    fetched_df.attrs.update(attrs)
+                fetched_df.attrs = attrs_backup
         return fetched_df, fetched_source
 
     df: Optional[pd.DataFrame] = None
@@ -580,11 +649,13 @@ def load_history_df(
                 # 区间裁剪（dev）：仅 range_query 精确保留 [start, end]；
                 # 非 range 查询不裁剪超出行——盘中未收盘 bar 由下方 is_partial_bar 标记机制处理（main）
                 if range_query:
+                    attrs_backup = dict(getattr(df, "attrs", {}))
                     df = df[
                         norm_dates.notna()
                         & (norm_dates.dt.date >= start)
                         & (norm_dates.dt.date <= end)
                     ].reset_index(drop=True)
+                    df.attrs = attrs_backup
                 # 过滤后行集已变化，重算归一化日期再取最新交易日与盘中未收盘标记
                 if not df.empty:
                     norm_dates = normalize_daily_bar_dates(df["date"])
@@ -604,7 +675,9 @@ def load_history_df(
                                 max_closed = cal_cutoff
                             unclosed_mask = norm_dates.notna() & (norm_dates.dt.date > max_closed)
                             if bool(unclosed_mask.any()):
+                                attrs_backup = dict(getattr(df, "attrs", {}))
                                 df = df.copy()
+                                df.attrs = attrs_backup
                                 existing_partial = (
                                     df["is_partial_bar"].fillna(False).astype(bool)
                                     if "is_partial_bar" in df.columns

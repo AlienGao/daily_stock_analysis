@@ -1753,6 +1753,7 @@ class Config:
     enable_realtime_technical_indicators: bool = True
     # 筹码分布开关（该接口不稳定，云端部署建议关闭）
     enable_chip_distribution: bool = True
+    enable_chip_estimate: bool = False
     # 东财接口补丁开关
     enable_eastmoney_patch: bool = False
     # 东方财富个股新闻（免 API Key，A 股新闻覆盖最佳）
@@ -2904,6 +2905,7 @@ class Config:
             enable_realtime_technical_indicators=os.getenv(
                 'ENABLE_REALTIME_TECHNICAL_INDICATORS', 'true'
             ).lower() == 'true',
+            enable_chip_estimate=os.getenv('ENABLE_CHIP_ESTIMATE', 'false').strip().lower() == 'true',
             enable_chip_distribution=os.getenv('ENABLE_CHIP_DISTRIBUTION', 'true').lower() == 'true',
             # 东财接口补丁开关
             enable_eastmoney_patch=os.getenv('ENABLE_EASTMONEY_PATCH', 'false').lower() == 'true',

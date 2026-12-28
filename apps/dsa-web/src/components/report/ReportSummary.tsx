@@ -6,7 +6,6 @@ import { ReportMatchedSkills } from './ReportMatchedSkills';
 import { ReportNews } from './ReportNews';
 import { ReportDetails } from './ReportDetails';
 import { ReportDiagnostics } from './ReportDiagnostics';
-import { AnalysisContextSummary } from './AnalysisContextSummary';
 import { MarketReviewReportView } from './MarketReviewReportView';
 import { StrategyConsensusStrip } from './StrategyConsensusStrip';
 import { getReportText, normalizeReportLanguage } from '../../utils/reportLanguage';
@@ -90,16 +89,10 @@ export const ReportSummary: React.FC<ReportSummaryProps> = ({
       {/* 资讯区 */}
       <ReportNews recordId={recordId} limit={8} language={reportLanguage} />
 
-      {/* 输入数据块低敏摘要 */}
-      <AnalysisContextSummary
-        overview={details?.analysisContextPackOverview}
-        language={reportLanguage}
-      />
-
-      {/* 运行诊断摘要 */}
       <ReportDiagnostics
         recordId={recordId}
         summary={diagnosticSummary}
+        overview={details?.analysisContextPackOverview}
         language={reportLanguage}
         onOpenRunFlow={onOpenRunFlow}
       />
