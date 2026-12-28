@@ -5,12 +5,15 @@ import type { KdjBreadthPoint, KdjBreadthResponse } from '../../../api/publicFun
 const apiMocks = vi.hoisted(() => ({
   fetchKdjBreadth: vi.fn(),
   fetchOpriskRiseRankings: vi.fn(),
+  fetchStockKdjScoresLatest: vi.fn(),
   fetchStockPeriodSeries: vi.fn(),
   fetchTopMovers: vi.fn(),
   searchOverlaySymbols: vi.fn(),
 }));
+const hkStockApiMocks = vi.hoisted(() => ({ list: vi.fn() }));
 
 vi.mock('../../../api/publicFund', () => apiMocks);
+vi.mock('../../../api/hkMonitor', () => ({ hkStockApi: hkStockApiMocks }));
 
 const echartsMocks = vi.hoisted(() => {
   const chart = {
@@ -113,6 +116,17 @@ beforeEach(() => {
     limit_hk: 5,
     boards: [],
   });
+  apiMocks.fetchStockKdjScoresLatest.mockResolvedValue({
+    latest_date: '2026-12-25',
+    total: 0,
+    items: [],
+  });
+  hkStockApiMocks.list.mockResolvedValue({
+    trade_date: '20261228',
+    total: 0,
+    items: [],
+  });
+  apiMocks.fetchTopMovers.mockResolvedValue({ items: [], hkItems: [] });
 });
 
 describe('机会风险面板板块切换', () => {
@@ -212,7 +226,7 @@ describe('上升段累计收益排行点击叠加', () => {
     await act(async () => {
       fireEvent.click(maotaiButton);
     });
-    expect(apiMocks.fetchStockPeriodSeries).toHaveBeenLastCalledWith('600519', DATES[0], DATES[DATES.length - 1], 'A');
+    expect(apiMocks.fetchStockPeriodSeries).toHaveBeenLastCalledWith('600519', DATES[0], DATES[DATES.length - 1], 'A', true);
     expect(Element.prototype.scrollIntoView).toHaveBeenCalledWith({ behavior: 'smooth', block: 'center' });
     expect(await screen.findByDisplayValue('贵州茅台')).toBeInTheDocument();
 
@@ -220,7 +234,7 @@ describe('上升段累计收益排行点击叠加', () => {
     await act(async () => {
       fireEvent.click(pinganButton);
     });
-    expect(apiMocks.fetchStockPeriodSeries).toHaveBeenLastCalledWith('000001', DATES[0], DATES[DATES.length - 1], 'A');
+    expect(apiMocks.fetchStockPeriodSeries).toHaveBeenLastCalledWith('000001', DATES[0], DATES[DATES.length - 1], 'A', true);
     expect(await screen.findByDisplayValue('平安银行')).toBeInTheDocument();
   });
 });
@@ -258,7 +272,7 @@ describe('上升段累计收益排行 收益/胜率榜单与排序', () => {
       latest_date: DATES[DATES.length - 1],
       limit_a: 10,
       limit_hk: 5,
-      snapshot_version: 5,
+      snapshot_version: 6,
       boards: [{
         board: 'all',
         label: '全市场',
@@ -342,7 +356,7 @@ describe('机会风险个股评分排行抽屉', () => {
       latest_date: DATES[DATES.length - 1],
       limit_a: 10,
       limit_hk: 5,
-      snapshot_version: 5,
+      snapshot_version: 6,
       boards: [{
         board: 'all',
         label: '全市场',
@@ -356,11 +370,31 @@ describe('机会风险个股评分排行抽屉', () => {
         }],
       }],
       score_ranking: [
-        { code: '600519', name: '贵州茅台', market: 'A', score: 95, return_rank: true, win_rate_rank: true },
-        { code: '000001', name: '平安银行', market: 'A', score: 93, return_rank: true, win_rate_rank: false },
-        { code: '09988', name: '阿里巴巴', market: 'HK', score: 91, return_rank: false, win_rate_rank: true },
-        { code: '000002', name: '万科A', market: 'A', score: 88, return_rank: false, win_rate_rank: true },
-        { code: '00700', name: '腾讯控股', market: 'HK', score: 85, return_rank: true, win_rate_rank: false },
+        {
+          code: '600519', name: '贵州茅台', market: 'A', score: 95,
+          trend_score: 100, opportunity_score: 92, overheat_score: 0,
+          return_rank: true, win_rate_rank: true,
+        },
+        {
+          code: '000001', name: '平安银行', market: 'A', score: 93,
+          trend_score: 0, opportunity_score: 88, overheat_score: 20,
+          return_rank: true, win_rate_rank: false,
+        },
+        {
+          code: '09988', name: '阿里巴巴', market: 'HK', score: 91,
+          trend_score: 60, opportunity_score: 0, overheat_score: 30,
+          return_rank: false, win_rate_rank: true,
+        },
+        {
+          code: '000002', name: '万科A', market: 'A', score: 88,
+          trend_score: 0, opportunity_score: 0, overheat_score: 0,
+          return_rank: false, win_rate_rank: true,
+        },
+        {
+          code: '00700', name: '腾讯控股', market: 'HK', score: 85,
+          trend_score: 20, opportunity_score: 70, overheat_score: 50,
+          return_rank: true, win_rate_rank: false,
+        },
       ],
       score_date_a: '2026-12-25',
       score_date_hk: '20261224',
@@ -393,34 +427,143 @@ describe('机会风险个股评分排行抽屉', () => {
       expect.stringContaining('000002'),
       expect.stringContaining('00700'),
     ]);
-    expect(screen.getByText('来源榜单')).toBeInTheDocument();
+    expect(screen.queryByText('来源榜单')).not.toBeInTheDocument();
+    expect(screen.getByText('趋势/机会/过热')).toBeInTheDocument();
     const rowTexts = rowButtons.map((b) => b.closest('tr')?.textContent ?? '');
-    expect(rowTexts[0]).toContain('收益榜');
-    expect(rowTexts[0]).toContain('胜率榜');
-    expect(rowTexts[1]).toContain('收益榜');
-    expect(rowTexts[1]).not.toContain('胜率榜');
-    expect(rowTexts[2]).toContain('胜率榜');
-    expect(rowTexts[2]).not.toContain('收益榜');
+    expect(rowTexts[0]).toContain('趋势 100');
+    expect(rowTexts[0]).toContain('机会 92');
+    expect(rowTexts[0]).not.toContain('过热');
+    expect(rowTexts[1]).not.toContain('趋势');
+    expect(rowTexts[1]).toContain('机会 88');
+    expect(rowTexts[1]).toContain('过热 20');
+    expect(rowTexts[2]).toContain('趋势 60');
+    expect(rowTexts[2]).not.toContain('机会');
+    expect(rowTexts[2]).toContain('过热 30');
+    expect(rowTexts[3]).not.toContain('趋势');
+    expect(rowTexts[3]).not.toContain('机会');
+    expect(rowTexts[3]).not.toContain('过热');
+    expect(rowTexts[4]).toContain('趋势 20');
+    expect(rowTexts[4]).toContain('机会 70');
+    expect(rowTexts[4]).toContain('过热 50');
+    rowTexts.forEach((text) => {
+      expect(text).not.toContain('收益榜');
+      expect(text).not.toContain('胜率榜');
+    });
 
     const seriesCallsBefore = apiMocks.fetchStockPeriodSeries.mock.calls.length;
     fireEvent.click(rowButtons[0]);
     expect(onJumpToStock).not.toHaveBeenCalled();
     expect(apiMocks.fetchStockPeriodSeries.mock.calls.length).toBeGreaterThan(seriesCallsBefore);
-    expect(apiMocks.fetchStockPeriodSeries).toHaveBeenLastCalledWith('600519', DATES[0], DATES[DATES.length - 1], 'A');
+    expect(apiMocks.fetchStockPeriodSeries).toHaveBeenLastCalledWith('600519', DATES[0], DATES[DATES.length - 1], 'A', true);
     expect(Element.prototype.scrollIntoView).toHaveBeenCalledWith({ behavior: 'smooth', block: 'center' });
 
     fireEvent.click(screen.getByTitle('个股评分排行'));
     const reopened = await screen.findAllByTitle('点击叠加该个股并定位到机会风险曲线');
     expect(reopened).toHaveLength(5);
-    fireEvent.click(screen.getAllByTitle('点击前往个股全量')[0]);
+    fireEvent.click(screen.getAllByLabelText('点击前往个股全量')[0]);
     expect(onJumpToStock).toHaveBeenCalledWith('600519');
 
     fireEvent.click(screen.getByTitle('个股评分排行'));
     await screen.findAllByTitle('点击叠加该个股并定位到机会风险曲线');
-    const hkScore = screen.getAllByTitle('点击前往港股通监控')
+    const hkScore = screen.getAllByLabelText('点击前往港股通监控')
       .find((b) => (b.closest('tr')?.textContent ?? '').includes('09988'));
     fireEvent.click(hkScore!);
     expect(onJumpToHk).toHaveBeenCalledWith('09988');
+  });
+});
+
+describe('收藏抽屉两个表格评分标签', () => {
+  it('收藏标的与上升段累计涨幅榜均展示最新评分标签，0 分项不展示', async () => {
+    localStorage.setItem('dsa-oprisk-favorite-stocks', JSON.stringify([
+      { code: '600519', market: 'A', name: '贵州茅台', addedAt: 1 },
+      { code: '00700', market: 'HK', name: '腾讯控股', addedAt: 2 },
+    ]));
+    apiMocks.fetchKdjBreadth.mockResolvedValue(allResponse);
+    apiMocks.fetchStockKdjScoresLatest.mockResolvedValue({
+      latest_date: '2026-12-25',
+      total: 3,
+      items: [
+        {
+          code: '600519', score: 90, rating: '积极参与',
+          trend_score: 100, opportunity_score: 92, overheat_score: 0,
+        },
+        {
+          code: '000001', score: 75, rating: '积极参与',
+          trend_score: 0, opportunity_score: 88, overheat_score: 20,
+        },
+        {
+          code: '002578', score: 70, rating: '积极参与',
+          trend_score: 0, opportunity_score: 0, overheat_score: 0,
+        },
+      ],
+    });
+    hkStockApiMocks.list.mockResolvedValue({
+      trade_date: '20261228',
+      total: 2,
+      items: [
+        {
+          hk_code: '00700', name: '腾讯控股', kdj_score: 80, kdj_rating: '积极参与',
+          trend_score: 40, opportunity_score: 0, overheat_score: 30,
+        },
+        {
+          hk_code: '09988', name: '阿里巴巴', kdj_score: 70, kdj_rating: '积极参与',
+          trend_score: 0, opportunity_score: 70, overheat_score: 0,
+        },
+      ],
+    });
+    apiMocks.fetchTopMovers.mockResolvedValue({
+      items: [
+        { code: '000001', name: '平安银行', pct: 5, days: 1, segs_total: 1 },
+        { code: '002578', name: '闽发铝业', pct: 4, days: 1, segs_total: 1 },
+      ],
+      hkItems: [{ code: '09988', name: '阿里巴巴', pct: 8, days: 1, segs_total: 1 }],
+    });
+    apiMocks.fetchStockPeriodSeries.mockImplementation(
+      async (code: string, _start: string, _end: string, market: 'A' | 'HK') => ({
+        code,
+        name: code,
+        market,
+        points: [
+          { date: DATES[0], close: 1 },
+          { date: DATES[DATES.length - 1], close: 2 },
+        ],
+      }),
+    );
+
+    render(<OpportunityRiskPanel />);
+    await screen.findByText('上升段指数累计涨幅');
+    fireEvent.click(screen.getByTitle('收藏标的'));
+    expect(await screen.findAllByText('趋势/机会/过热')).toHaveLength(2);
+    await waitFor(() => {
+      expect(screen.getByText(/评分标签取最新交易日技术评分分项/)).toHaveTextContent(
+        'A 股 2026-12-25 · 港股 2026-12-28',
+      );
+    }, { timeout: 3000 });
+
+    const rowOf = (name: string) => {
+      const row = screen.getByText(name).closest('tr');
+      expect(row).not.toBeNull();
+      return row as HTMLElement;
+    };
+    await waitFor(() => {
+      expect(rowOf('贵州茅台')).toHaveTextContent('趋势 100');
+      expect(rowOf('贵州茅台')).toHaveTextContent('机会 92');
+      expect(rowOf('贵州茅台')).not.toHaveTextContent('过热');
+      expect(rowOf('腾讯控股')).toHaveTextContent('趋势 40');
+      expect(rowOf('腾讯控股')).not.toHaveTextContent('机会');
+      expect(rowOf('腾讯控股')).toHaveTextContent('过热 30');
+    });
+    await waitFor(() => {
+      expect(rowOf('平安银行')).toHaveTextContent('机会 88');
+      expect(rowOf('平安银行')).toHaveTextContent('过热 20');
+      expect(rowOf('平安银行')).not.toHaveTextContent('趋势');
+      expect(rowOf('阿里巴巴')).toHaveTextContent('机会 70');
+      expect(rowOf('阿里巴巴')).not.toHaveTextContent('趋势');
+      expect(rowOf('阿里巴巴')).not.toHaveTextContent('过热');
+      expect(rowOf('闽发铝业')).not.toHaveTextContent('趋势');
+      expect(rowOf('闽发铝业')).not.toHaveTextContent('机会');
+      expect(rowOf('闽发铝业')).not.toHaveTextContent('过热');
+    }, { timeout: 3000 });
   });
 });
 
@@ -431,7 +574,7 @@ describe('上升段累计收益排行个股 tooltip', () => {
       latest_date: DATES[DATES.length - 1],
       limit_a: 10,
       limit_hk: 5,
-      snapshot_version: 5,
+      snapshot_version: 6,
       boards: [{
         board: 'all',
         label: '全市场',
@@ -442,6 +585,7 @@ describe('上升段累计收益排行个股 tooltip', () => {
           end: DATES[DATES.length - 1],
           items: [{
             code: '600519', name: '贵州茅台', market: 'A', score: 86,
+            trend_score: 62, opportunity_score: 75, overheat_score: 12,
             pct: 50, days: 1, segs_total: 1, win_rate: 50, segments: [],
           }],
           win_rate_items: [],
@@ -458,6 +602,144 @@ describe('上升段累计收益排行个股 tooltip', () => {
 
     const scoreLabel = await screen.findByText('当前评分');
     expect(scoreLabel.parentElement).toHaveTextContent('86');
+    const tooltip = scoreLabel.closest('.ant-tooltip') as HTMLElement | null;
+    expect(tooltip).not.toBeNull();
+    expect(tooltip).toHaveTextContent('趋势确认 62');
+    expect(tooltip).toHaveTextContent('机会 75');
+    expect(tooltip).toHaveTextContent('过热 12');
+  });
+});
+
+describe('机会风险主图 tooltip 当日评分', () => {
+  type TooltipFormatter = (params: { axisValueLabel?: string }[]) => string;
+  const lastTooltipFormatter = (): TooltipFormatter | undefined => {
+    const calls = echartsMocks.chart.setOption.mock.calls;
+    const option = calls[calls.length - 1]?.[0] as {
+      tooltip?: { formatter?: TooltipFormatter };
+    } | undefined;
+    return option?.tooltip?.formatter;
+  };
+
+  it('显示指数综合评分；叠加个股后显示技术评分，隐藏曲线后同步隐藏对应信息', async () => {
+    apiMocks.fetchKdjBreadth.mockResolvedValue({
+      ...allResponse,
+      score: 80,
+      points: allResponse.points.map((p) => ({
+        ...p,
+        over_pctile_1y: 20,
+        under_pctile_1y: 80,
+      })),
+    });
+    apiMocks.fetchOpriskRiseRankings.mockResolvedValue({
+      latest_date: DATES[DATES.length - 1],
+      limit_a: 10,
+      limit_hk: 5,
+      boards: [{
+        board: 'all',
+        label: '全市场',
+        windows: [{
+          key: '1y',
+          label: '1年',
+          start: DATES[0],
+          end: DATES[DATES.length - 1],
+          items: [{
+            code: '600519', name: '贵州茅台', market: 'A',
+            pct: 10, days: 1, segs_total: 1, segments: [],
+          }],
+          win_rate_items: [],
+        }],
+      }],
+    });
+    apiMocks.fetchStockPeriodSeries.mockResolvedValue({
+      code: '600519',
+      name: '贵州茅台',
+      market: 'A' as const,
+      points: DATES.map((date, i) => ({
+        date,
+        close: 10 + i,
+        score: date === '2026-12-21' ? 67 : null,
+      })),
+    });
+
+    render(<OpportunityRiskPanel />);
+    await waitFor(() => expect(lastTooltipFormatter()).toBeTypeOf('function'));
+
+    const before = lastTooltipFormatter()?.([{ axisValueLabel: '2026-12-21' }]) ?? '';
+    expect(before).toContain('指数综合评分');
+    expect(before).toContain('>80<');
+    expect(before).not.toContain('个股技术评分');
+
+    const chip = await screen.findByRole('button', { name: /贵州茅台/ });
+    await act(async () => {
+      fireEvent.click(chip);
+    });
+    expect(await screen.findByDisplayValue('贵州茅台')).toBeInTheDocument();
+
+    await waitFor(() => {
+      const html = lastTooltipFormatter()?.([{ axisValueLabel: '2026-12-21' }]) ?? '';
+      expect(html).toContain('个股技术评分');
+      expect(html).toContain('>67<');
+    });
+    expect(apiMocks.fetchStockPeriodSeries).toHaveBeenLastCalledWith(
+      '600519', DATES[0], DATES[DATES.length - 1], 'A', true,
+    );
+
+    const after = lastTooltipFormatter()?.([{ axisValueLabel: '2026-12-21' }]) ?? '';
+    expect(after).toContain('指数综合评分');
+    expect(after).toContain('>80<');
+    expect(after).toContain('个股技术评分');
+    expect(after).toContain('>67<');
+
+    const noStockScore = lastTooltipFormatter()?.([{ axisValueLabel: '2026-12-22' }]) ?? '';
+    expect(noStockScore).toContain('个股技术评分');
+    expect(noStockScore).toContain('--');
+
+    const legendHandler = echartsMocks.chart.on.mock.calls
+      .find((call) => call[0] === 'legendselectchanged')?.[1] as
+      | ((payload: { selected: Record<string, boolean> }) => void)
+      | undefined;
+    expect(legendHandler).toBeTypeOf('function');
+
+    await act(async () => {
+      legendHandler?.({ selected: { 上证指数: false } });
+    });
+    await waitFor(() => {
+      const html = lastTooltipFormatter()?.([{ axisValueLabel: '2026-12-21' }]) ?? '';
+      expect(html).not.toContain('指数综合评分');
+      expect(html).not.toContain('上证指数');
+      expect(html).toContain('个股技术评分');
+      expect(html).toContain('600519 贵州茅台 期间涨跌');
+    });
+
+    await act(async () => {
+      legendHandler?.({
+        selected: {
+          '600519 贵州茅台 期间涨跌': false,
+        },
+      });
+    });
+    await waitFor(() => {
+      const html = lastTooltipFormatter()?.([{ axisValueLabel: '2026-12-21' }]) ?? '';
+      expect(html).toContain('指数综合评分');
+      expect(html).not.toContain('个股技术评分');
+      expect(html).not.toContain('贵州茅台');
+    });
+
+    await act(async () => {
+      legendHandler?.({
+        selected: {
+          上证指数: false,
+          '600519 贵州茅台 期间涨跌': false,
+        },
+      });
+    });
+    await waitFor(() => {
+      const html = lastTooltipFormatter()?.([{ axisValueLabel: '2026-12-21' }]) ?? '';
+      expect(html).not.toContain('个股技术评分');
+      expect(html).not.toContain('贵州茅台');
+      expect(html).toContain('风险值（超买占比）');
+      expect(html).toContain('机会值（超卖占比）');
+    });
   });
 });
 
@@ -477,7 +759,7 @@ describe('机会风险主图上升段标签叠加个股区间涨跌幅', () => {
       latest_date: DATES[DATES.length - 1],
       limit_a: 10,
       limit_hk: 5,
-      snapshot_version: 5,
+      snapshot_version: 6,
       boards: [{
         board: 'all',
         label: '全市场',

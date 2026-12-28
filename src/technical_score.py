@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""技术评分：KDJ 多信号评分与四项趋势确认按权重合成。
+"""技术评分：机会、趋势确认与过热三分项合成（v2）。
 
 指标口径复用资金看板指标信号（MACD 12/26/9、OBV 与 20 日均线、RSI(14)、MA5/MA20）：
 - MACD：DIF、DEA 均 > 0
@@ -7,9 +7,14 @@
 - RSI：RSI(14) > 50
 - MA：MA5 > MA20
 
-权重：MACD 25%、RSI(14) 25%、KDJ 20%、OBV 15%、MA 15%。
-MACD/RSI/OBV/MA 满足记 100 分、不满足或数据不足记 0 分，KDJ 取其 0-100 分，
-加权结果四舍五入并限制在 0-100。
+评分结构：
+- opportunity_score：KDJ 多信号机会分（0-100），保持原 KDJ 基础分口径；
+- trend_score：MACD/RSI/OBV/MA 四项趋势条件按 25/25/15/15 归一化为 0-100；
+- overheat_score：RSI 高位、20 日涨幅、MA20 乖离三个过热信号的最大值映射为 0-100；
+- 技术评分 = 80% × opportunity_score + 20% × trend_score - 10% × overheat_score。
+
+历史样本显示趋势条件对未来 20 日收益贡献偏负、KDJ 机会分为正，因此 v2 将
+KDJ 机会分作为主项，趋势仅作少量确认，过热作为扣分项。结果四舍五入并限制在 0-100。
 """
 from __future__ import annotations
 
@@ -22,38 +27,44 @@ import pandas as pd
 from src.utils.rsi import wilder_rsi
 
 SCORE_INDICATOR_KEYS: tuple[str, ...] = ("macd", "obv", "rsi", "ma")
-# 技术评分权重：MACD 25% + RSI 25% + KDJ 20% + OBV 15% + MA 15%
-# 通过的条件按 100 分计入，未通过或数据不足按 0 分计入。
+# v2 评分权重：KDJ 机会分 80% + 趋势确认 20%，过热单独扣分最多 10 分。
 SCORE_WEIGHTS: dict[str, float] = {
-    "macd": 0.25,
-    "rsi": 0.25,
-    "kdj": 0.20,
-    "obv": 0.15,
-    "ma": 0.15,
+    "opportunity": 0.80,
+    "trend": 0.20,
 }
+SCORE_OVERHEAT_WEIGHT = 0.10
+# 四项趋势条件内部相对权重（归一化到 1，原比例为 25/25/15/15）。
+SCORE_TREND_WEIGHTS: dict[str, float] = {
+    "macd": 0.3125,
+    "rsi": 0.3125,
+    "obv": 0.1875,
+    "ma": 0.1875,
+}
+SCORE_VERSION = 2
 SCORE_MIN_BARS = 20
 _SCORE_MACD_BARS = 26
+# 过热映射阈值：达到 START 开始计分，达到 FULL 计满分。
+_OVERHEAT_RSI_START, _OVERHEAT_RSI_FULL = 65.0, 85.0
+_OVERHEAT_RET20_START, _OVERHEAT_RET20_FULL = 10.0, 35.0
+_OVERHEAT_MA20_START, _OVERHEAT_MA20_FULL = 8.0, 25.0
 
 
-def _empty_flags(has_date: bool) -> pd.DataFrame:
+def _empty_metrics(has_date: bool) -> pd.DataFrame:
     data: dict[str, Any] = {}
     if has_date:
         data["date"] = []
     for key in SCORE_INDICATOR_KEYS:
         data[key] = []
+    data["trend_score"] = []
+    data["overheat_score"] = []
     return pd.DataFrame(data)
 
 
-def compute_indicator_flags(df: pd.DataFrame | None) -> pd.DataFrame:
-    """计算单只标的逐日技术确认布尔信号。
-
-    仅需 close（必需）与 volume（OBV 用），存在 date 列时按日期升序并原样返回。
-    返回列为 date（如有）+ macd/obv/rsi/ma，值均为 bool；数据不足时对应项为 False。
-    与 ``compute_etf_flow_indicator_signals`` 使用同一指标口径。
-    """
+def _indicator_metrics(df: pd.DataFrame | None) -> pd.DataFrame:
+    """计算单只标的逐日技术确认信号、趋势确认分与过热分。"""
     has_date = bool(df is not None and "date" in getattr(df, "columns", []))
     if df is None or df.empty or "close" not in df.columns:
-        return _empty_flags(has_date)
+        return _empty_metrics(has_date)
 
     work = df.copy()
     if "date" in work.columns:
@@ -63,7 +74,7 @@ def compute_indicator_flags(df: pd.DataFrame | None) -> pd.DataFrame:
     valid = np.isfinite(close_arr) & (close_arr > 0)
     work = work.loc[valid].reset_index(drop=True)
     if work.empty:
-        return _empty_flags(has_date)
+        return _empty_metrics(has_date)
     n = len(work)
     if has_date:
         dates = work["date"]
@@ -71,6 +82,8 @@ def compute_indicator_flags(df: pd.DataFrame | None) -> pd.DataFrame:
         out = pd.DataFrame({key: np.zeros(n, dtype=bool) for key in SCORE_INDICATOR_KEYS})
         if has_date:
             out.insert(0, "date", dates.to_numpy())
+        out["trend_score"] = np.zeros(n, dtype=int)
+        out["overheat_score"] = np.zeros(n, dtype=int)
         return out
 
     close_s = pd.Series(pd.to_numeric(work["close"], errors="coerce").to_numpy(dtype=float))
@@ -108,15 +121,68 @@ def compute_indicator_flags(df: pd.DataFrame | None) -> pd.DataFrame:
     ma20 = close_s.rolling(20, min_periods=20).mean()
     ma_ok = ((ma5 > ma20).to_numpy(dtype=bool)) & (bars >= SCORE_MIN_BARS)
 
+    trend_arr = (
+        macd_ok.astype(float) * SCORE_TREND_WEIGHTS["macd"]
+        + rsi_ok.astype(float) * SCORE_TREND_WEIGHTS["rsi"]
+        + obv_ok.astype(float) * SCORE_TREND_WEIGHTS["obv"]
+        + ma_ok.astype(float) * SCORE_TREND_WEIGHTS["ma"]
+    )
+    trend = np.rint(np.clip(trend_arr, 0.0, 1.0) * 100.0).astype(int)
+
+    # 过热：RSI 高位、20 日涨幅、MA20 乖离的最大值映射，数据不足按 0。
+    ret20_pct = (close_s / close_s.shift(20) - 1.0) * 100.0
+    ma20_ext_pct = (close_s / ma20 - 1.0) * 100.0
+    heat_rsi = np.clip(
+        (rsi.to_numpy(dtype=float) - _OVERHEAT_RSI_START)
+        / (_OVERHEAT_RSI_FULL - _OVERHEAT_RSI_START),
+        0.0, 1.0,
+    )
+    heat_ret20 = np.clip(
+        (ret20_pct.to_numpy(dtype=float) - _OVERHEAT_RET20_START)
+        / (_OVERHEAT_RET20_FULL - _OVERHEAT_RET20_START),
+        0.0, 1.0,
+    )
+    heat_ma20 = np.clip(
+        (ma20_ext_pct.to_numpy(dtype=float) - _OVERHEAT_MA20_START)
+        / (_OVERHEAT_MA20_FULL - _OVERHEAT_MA20_START),
+        0.0, 1.0,
+    )
+    heat = np.maximum.reduce([
+        np.nan_to_num(heat_rsi, nan=0.0),
+        np.nan_to_num(heat_ret20, nan=0.0),
+        np.nan_to_num(heat_ma20, nan=0.0),
+    ])
+    heat = np.where(bars >= SCORE_MIN_BARS, heat, 0.0)
+    overheat = np.rint(np.clip(heat, 0.0, 1.0) * 100.0).astype(int)
+
     out = pd.DataFrame({
         "macd": macd_ok,
         "obv": obv_ok,
         "rsi": rsi_ok,
         "ma": ma_ok,
+        "trend_score": trend,
+        "overheat_score": overheat,
     })
     if has_date:
         out.insert(0, "date", dates.to_numpy())
     return out
+
+
+def compute_indicator_flags(df: pd.DataFrame | None) -> pd.DataFrame:
+    """计算单只标的逐日技术确认布尔信号。
+
+    仅需 close（必需）与 volume（OBV 用），存在 date 列时按日期升序并原样返回。
+    返回列为 date（如有）+ macd/obv/rsi/ma，值均为 bool；数据不足时对应项为 False。
+    与 ``compute_etf_flow_indicator_signals`` 使用同一指标口径。
+    """
+    metrics = _indicator_metrics(df)
+    cols = (["date"] if "date" in metrics.columns else []) + list(SCORE_INDICATOR_KEYS)
+    return metrics[cols]
+
+
+def compute_technical_metrics(df: pd.DataFrame | None) -> pd.DataFrame:
+    """逐日指标、趋势确认分与过热分（供评分/分项展示使用）。"""
+    return _indicator_metrics(df)
 
 
 def latest_indicator_flags(df: pd.DataFrame | None) -> dict[str, bool]:
@@ -128,13 +194,13 @@ def latest_indicator_flags(df: pd.DataFrame | None) -> dict[str, bool]:
     return {key: bool(last[key]) for key in SCORE_INDICATOR_KEYS}
 
 
-def latest_indicator_flags_batch(
+def _latest_technical_inputs_batch(
     df: pd.DataFrame | None,
     *,
     code_col: str = "code",
     rsi_exact_margin: float = 0.01,
-) -> dict[str, dict[str, bool]]:
-    """批量计算每只标的最新一行技术确认信号（向量化，供全市场评分使用）。
+) -> dict[str, dict[str, Any]]:
+    """批量计算每只标的最新一行信号与趋势/过热分（向量化，供全市场评分使用）。
 
     EMA/OBV/均线按代码分组向量化计算；RSI 使用同口径的 Wilder 平滑近似，并对
     距 50 阈值 ``rsi_exact_margin`` 以内的标的用精确算法复核，避免阈值边界漂移。
@@ -222,6 +288,20 @@ def latest_indicator_flags_batch(
     ma20 = _grp_rolling(close_s, 20, 20)
     ma_ok = ((ma5 > ma20).to_numpy(dtype=bool)) & (bars >= SCORE_MIN_BARS)
 
+    prev20 = close_s.groupby(codes, sort=False).shift(20)
+    ret20_pct = (close_s / prev20 - 1.0) * 100.0
+    ma20_ext_pct = (close_s / ma20 - 1.0) * 100.0
+    heat_rsi = ((rsi - _OVERHEAT_RSI_START) / (_OVERHEAT_RSI_FULL - _OVERHEAT_RSI_START)).clip(0.0, 1.0)
+    heat_ret20 = ((ret20_pct - _OVERHEAT_RET20_START) / (_OVERHEAT_RET20_FULL - _OVERHEAT_RET20_START)).clip(0.0, 1.0)
+    heat_ma20 = ((ma20_ext_pct - _OVERHEAT_MA20_START) / (_OVERHEAT_MA20_FULL - _OVERHEAT_MA20_START)).clip(0.0, 1.0)
+    heat = np.maximum.reduce([
+        heat_rsi.fillna(0.0).to_numpy(dtype=float),
+        heat_ret20.fillna(0.0).to_numpy(dtype=float),
+        heat_ma20.fillna(0.0).to_numpy(dtype=float),
+    ])
+    heat = np.where(bars >= SCORE_MIN_BARS, heat, 0.0)
+    overheat = np.rint(np.clip(heat, 0.0, 1.0) * 100.0).astype(int)
+
     flags = pd.DataFrame({
         code_col: work[code_col].to_numpy(),
         "macd": macd_ok,
@@ -248,9 +328,48 @@ def latest_indicator_flags_batch(
                 flags.at[pos, key] = bool(last[key])
 
     latest = flags.groupby(code_col, sort=False).tail(1)
+    result: dict[str, dict[str, Any]] = {}
+    for _, row in latest.iterrows():
+        row_flags = {key: bool(row[key]) for key in SCORE_INDICATOR_KEYS}
+        trend = round(
+            sum(
+                SCORE_TREND_WEIGHTS[key]
+                for key, passed in row_flags.items()
+                if passed
+            ) * 100.0
+        )
+        result[str(row[code_col])] = {
+            "flags": row_flags,
+            "trend_score": int(trend),
+            "overheat_score": int(overheat[int(row["_pos"])]),
+        }
+    return result
+
+
+def latest_technical_score_inputs_batch(
+    df: pd.DataFrame | None,
+    *,
+    code_col: str = "code",
+    rsi_exact_margin: float = 0.01,
+) -> dict[str, dict[str, Any]]:
+    """批量返回 code → {flags, trend_score, overheat_score}，供加权评分使用。"""
+    return _latest_technical_inputs_batch(
+        df, code_col=code_col, rsi_exact_margin=rsi_exact_margin,
+    )
+
+
+def latest_indicator_flags_batch(
+    df: pd.DataFrame | None,
+    *,
+    code_col: str = "code",
+    rsi_exact_margin: float = 0.01,
+) -> dict[str, dict[str, bool]]:
+    """批量计算每只标的最新一行技术确认布尔信号。"""
     return {
-        str(row[code_col]): {key: bool(row[key]) for key in SCORE_INDICATOR_KEYS}
-        for _, row in latest.iterrows()
+        code: row["flags"]
+        for code, row in _latest_technical_inputs_batch(
+            df, code_col=code_col, rsi_exact_margin=rsi_exact_margin,
+        ).items()
     }
 
 
@@ -274,30 +393,57 @@ def _passed(value: Any) -> bool:
         return False
 
 
+def _signal_value(signals: Any, key: str) -> Any:
+    if signals is None:
+        return None
+    try:
+        return signals.get(key) if hasattr(signals, "get") else getattr(signals, key, None)
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def trend_confirmation_score(
+    signals: Mapping[str, Any] | pd.Series | Any | None,
+) -> int:
+    """四项趋势条件按归一化权重合成 0-100 趋势确认分。"""
+    if isinstance(signals, Mapping) and isinstance(signals.get("flags"), Mapping):
+        signals = signals["flags"]
+    total = 0.0
+    for key, weight in SCORE_TREND_WEIGHTS.items():
+        if _passed(_signal_value(signals, key)):
+            total += weight
+    return max(0, min(100, int(round(total * 100.0))))
+
+
 def weighted_technical_score(
     base_score: Any,
     signals: Mapping[str, Any] | pd.Series | Any | None,
+    *,
+    overheat_score: Any = None,
 ) -> int:
-    """按权重合成 KDJ 基础分与四项技术条件，返回 0-100 的整数评分。
+    """合成 v2 技术评分，返回 0-100 整数。
 
-    ``signals`` 可为：
-    - ``{"macd": {"passed": True}}`` 形式的原始信号字典
-    - ``{"macd": True}`` 形式的最新布尔信号
-    - pandas Series / namedtuple 行
-    - None（四项条件均按 0 分计，仅保留 KDJ 的 20% 权重）
+    公式：``0.8 × 机会分 + 0.2 × 趋势确认分 - 0.1 × 过热分``。
+    ``signals`` 可为四项布尔/原始信号映射，也可直接传
+    ``latest_technical_score_inputs_batch`` 返回的 ``{flags, trend_score, overheat_score}``；
+    后者会自动读取过热分。缺省或非法的过热分按 0 处理。
     """
+    if isinstance(signals, Mapping) and isinstance(signals.get("flags"), Mapping):
+        if overheat_score is None:
+            overheat_score = signals.get("overheat_score")
+        signals = signals["flags"]
     try:
-        kdj = max(0.0, min(100.0, float(base_score)))
+        opportunity = max(0.0, min(100.0, float(base_score)))
     except (TypeError, ValueError):
-        kdj = 0.0
-    total = kdj * SCORE_WEIGHTS["kdj"]
-    for key in SCORE_INDICATOR_KEYS:
-        value = None
-        if signals is not None:
-            try:
-                value = signals.get(key) if hasattr(signals, "get") else getattr(signals, key, None)
-            except Exception:  # noqa: BLE001
-                value = None
-        if _passed(value):
-            total += SCORE_WEIGHTS[key] * 100.0
+        opportunity = 0.0
+    trend = trend_confirmation_score(signals)
+    try:
+        heat = max(0.0, min(100.0, float(overheat_score)))
+    except (TypeError, ValueError):
+        heat = 0.0
+    total = (
+        opportunity * SCORE_WEIGHTS["opportunity"]
+        + trend * SCORE_WEIGHTS["trend"]
+        - heat * SCORE_OVERHEAT_WEIGHT
+    )
     return max(0, min(100, int(round(total))))

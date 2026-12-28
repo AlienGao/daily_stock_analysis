@@ -6,7 +6,78 @@ import type { StockIndicatorSignals } from '../../api/publicFund';
 // ── 技术指标信号（个股全量 / 行业仓位 / 港股通列表共用 · 红勾绿叉，悬浮展示 5 项详情） ──
 
 export const TECH_SCORE_TOOLTIP =
-  '技术评分（0-100）= MACD DIF/DEA>0 ×25% + RSI(14)>50 ×25% + KDJ 多信号分位评分 ×20% + OBV>MA20 ×15% + MA5>MA20 ×15%；条件满足记 100 分，不满足或数据不足记 0 分';
+  '技术评分 v2（0-100）= 机会分 ×80% + 趋势确认分 ×20% - 过热分 ×10%。'
+  + '机会分为 KDJ 多信号机会分（0-100）；趋势确认分为 MACD DIF/DEA>0、RSI(14)>50、OBV>MA20、MA5>MA20 四项条件按 25/25/15/15 归一化到 0-100；'
+  + '过热分由 RSI 高位、20 日涨幅、MA20 乖离三者的最大值映射到 0-100。数据不足的指标按 0 分计。';
+
+export type TechnicalScoreParts = {
+  trend_score?: number | null;
+  opportunity_score?: number | null;
+  overheat_score?: number | null;
+};
+
+export const TechnicalScorePartsInline: React.FC<{
+  parts?: TechnicalScoreParts | null;
+  className?: string;
+}> = ({ parts, className = '' }) => (
+  <div className={`flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[11px] ${className}`}>
+    <span className="whitespace-nowrap text-tertiary-text">
+      趋势确认 <span className="font-mono font-semibold" style={{ color: '#60a5fa' }}>{parts?.trend_score ?? '--'}</span>
+    </span>
+    <span className="whitespace-nowrap text-tertiary-text">
+      机会 <span className="font-mono font-semibold" style={{ color: '#22c55e' }}>{parts?.opportunity_score ?? '--'}</span>
+    </span>
+    <span className="whitespace-nowrap text-tertiary-text">
+      过热 <span className="font-mono font-semibold" style={{ color: '#f97316' }}>{parts?.overheat_score ?? '--'}</span>
+    </span>
+  </div>
+);
+
+export const TechnicalScoreTooltipContent: React.FC<{
+  score?: number | null;
+  parts?: TechnicalScoreParts | null;
+}> = ({ score, parts }) => (
+  <div className="w-[228px] space-y-1 text-xs">
+    <div className="flex items-center justify-between border-b border-white/10 pb-1">
+      <span className="font-medium">评分构成</span>
+      <span className="font-mono font-semibold">{score ?? '--'}</span>
+    </div>
+    <div className="grid grid-cols-[1fr_auto] gap-x-3 gap-y-1">
+      <span className="opacity-70">趋势确认（20%）</span>
+      <span className="font-mono text-right" style={{ color: '#60a5fa' }}>{parts?.trend_score ?? '--'}</span>
+      <span className="opacity-70">机会（80%）</span>
+      <span className="font-mono text-right" style={{ color: '#22c55e' }}>{parts?.opportunity_score ?? '--'}</span>
+      <span className="opacity-70">过热扣分（10%）</span>
+      <span className="font-mono text-right" style={{ color: '#f97316' }}>{parts?.overheat_score ?? '--'}</span>
+    </div>
+    <div className="border-t border-white/10 pt-1 text-[10px] leading-4 opacity-55">
+      技术评分 = 机会 ×80% + 趋势确认 ×20% - 过热 ×10%
+    </div>
+  </div>
+);
+
+export const TechnicalScoreBadge: React.FC<{
+  score?: number | null;
+  parts?: TechnicalScoreParts | null;
+  color: string;
+  className?: string;
+}> = ({ score, parts, color, className }) => {
+  if (score == null) return <span className="text-xs text-tertiary-text">--</span>;
+  return (
+    <AntTooltip
+      title={<TechnicalScoreTooltipContent score={score} parts={parts} />}
+      mouseEnterDelay={0.05}
+      styles={{ root: { maxWidth: 'none' } }}
+    >
+      <span
+        className={`cursor-help rounded px-1.5 py-0.5 font-mono text-sm font-semibold ${className ?? ''}`}
+        style={{ color, background: 'rgba(255,255,255,0.06)' }}
+      >
+        {score}
+      </span>
+    </AntTooltip>
+  );
+};
 
 export const INDICATOR_COLUMN_TITLE = (
   <div className="flex flex-col items-center leading-tight">

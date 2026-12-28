@@ -17,8 +17,11 @@ export type PublicFundPortfolioTopItem = {
   fund_count_change?: number | null; // 基金数环比变化
   rzye?: number | null; // 融资余额（元，最新交易日）
   rzye_change_pct?: number | null; // 融资余额较上一交易日涨跌 %
-  kdj_score?: number | null; // 个股技术评分（MACD/RSI/KDJ/OBV/MA 加权 25/25/20/15/15）
+  kdj_score?: number | null; // 个股技术评分（80% KDJ机会分 + 20% 趋势确认 - 10% 过热）
   kdj_rating?: string | null; // 操作评级
+  trend_score?: number | null; // 趋势确认分 0-100
+  opportunity_score?: number | null; // KDJ 机会分 0-100
+  overheat_score?: number | null; // 过热风险分 0-100
   indicator_signals?: StockIndicatorSignals | null; // 5 指标信号（MACD/OBV/KDJ/RSI/MA）
   board_corr?: number | null; // 与所处板块指数近 120 日日收益相关系数
   board_index?: string | null; // 对应板块指数名称
@@ -642,12 +645,12 @@ export async function fetchKdjBreadth(board: KdjBoard = 'all'): Promise<KdjBread
   return resp.data;
 }
 
-/** A 股（后复权）/ 港股（不复权）日线（按上证交易日历对齐），用于机会与风险分析叠加 */
+/** A 股（后复权）/ 港股（不复权）日线（按上证交易日历对齐），用于机会与风险分析叠加；includeScore 时附带当日 v2 技术评分 */
 export type StockPeriodSeriesResponse = {
   code: string;
   name?: string | null;
   market?: 'A' | 'HK';
-  points: { date: string; close: number | null }[];
+  points: { date: string; close: number | null; score?: number | null }[];
 };
 
 export async function fetchStockPeriodSeries(
@@ -655,9 +658,16 @@ export async function fetchStockPeriodSeries(
   start: string,
   end: string,
   market?: 'A' | 'HK',
+  includeScore = false,
 ): Promise<StockPeriodSeriesResponse> {
   const resp = await apiClient.get<StockPeriodSeriesResponse>('/api/v1/market/stock-period-series', {
-    params: { code, start, end, ...(market ? { market } : {}) },
+    params: {
+      code,
+      start,
+      end,
+      ...(market ? { market } : {}),
+      ...(includeScore ? { include_score: true } : {}),
+    },
     timeout: 60_000,
   });
   return resp.data;
@@ -708,6 +718,9 @@ export type OpriskRankItem = {
   name?: string | null;
   market: 'A' | 'HK';
   score?: number | null; // 个股当前技术评分（随排行快照每日更新）
+  trend_score?: number | null; // 趋势确认分
+  opportunity_score?: number | null; // KDJ 机会分
+  overheat_score?: number | null; // 过热风险分
   pct: number;
   days: number;
   segs_total: number;
@@ -746,6 +759,9 @@ export type OpriskScoreRankItem = {
   name?: string | null;
   market: 'A' | 'HK';
   score: number;
+  trend_score?: number | null;
+  opportunity_score?: number | null;
+  overheat_score?: number | null;
   return_rank: boolean;
   win_rate_rank: boolean;
 };
@@ -766,6 +782,9 @@ export type IndustryKdjPoint = {
   over_pctile_1y: number | null;
   under_pctile_1y: number | null;
   score: number | null; // 当日综合评分 0-100
+  trend_score?: number | null; // 趋势确认分
+  opportunity_score?: number | null; // KDJ 机会分
+  overheat_score?: number | null; // 过热风险分
   stock_n: number | null;
   index_close: number | null; // 同花顺行业指数收盘（881xxx）
   index_pct_chg: number | null; // 行业指数当日涨跌幅 %
@@ -776,6 +795,9 @@ export type IndustryKdjResponse = {
   latest_date: string;
   stock_n: number;
   score: number;
+  trend_score?: number | null;
+  opportunity_score?: number | null;
+  overheat_score?: number | null;
   market_state: string;
   rating: string;
   points: IndustryKdjPoint[];
@@ -809,6 +831,9 @@ export type StockKdjPoint = {
   date: string;
   close: number | null; // 当日收盘价（个股走势线用）
   score: number | null; // 综合评分 0-100
+  trend_score?: number | null; // 趋势确认分
+  opportunity_score?: number | null; // KDJ 机会分
+  overheat_score?: number | null; // 过热风险分
   risk_pct: number | null; // 风险分位（个股自身近1年）
   opp_pct: number | null; // 机会分位
   k: number | null;
@@ -838,6 +863,9 @@ export type StockKdjResponse = {
   code: string;
   latest_date: string;
   score: number;
+  trend_score?: number | null;
+  opportunity_score?: number | null;
+  overheat_score?: number | null;
   risk_pct: number | null;
   opp_pct: number | null;
   market_state: string;
@@ -859,6 +887,9 @@ export type StockKdjLatestItem = {
   code: string; // 6 位裸代码
   score: number | null;
   rating: string | null;
+  trend_score?: number | null;
+  opportunity_score?: number | null;
+  overheat_score?: number | null;
 };
 
 export type StockKdjLatestResponse = {
@@ -874,13 +905,16 @@ export async function fetchStockKdjScoresLatest(): Promise<StockKdjLatestRespons
   return resp.data;
 }
 
-// ── 当日个股推荐（行业仓位顶部）：评分≥70 且风险值环比↑、机会值环比↓；支持历史日期回看效果 ──
+// ── 当日个股推荐（行业仓位顶部）：新评分三分项筛选 + 风险值环比↑、机会值环比↓；支持历史回看 ──
 export type StockKdjRecommendItem = {
   code: string; // 6 位裸代码
   name: string | null;
   industry: string | null; // 同花顺行业（未映射为 null）
   score: number;
   rating: string;
+  trend_score?: number | null;
+  opportunity_score?: number | null;
+  overheat_score?: number | null;
   risk_pct: number;
   opp_pct: number;
   risk_chg: number;
@@ -902,6 +936,7 @@ export type StockKdjRecommendResponse = {
   total: number;
   items: StockKdjRecommendItem[];
   from_snapshot: boolean; // true=读取当日冻结快照；false=实时计算（并已落快照）
+  rule_version?: number; // 1=旧推荐规则快照；2=机会/趋势/过热三维规则
 };
 
 export async function fetchStockKdjRecommend(date?: string): Promise<StockKdjRecommendResponse> {

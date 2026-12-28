@@ -137,12 +137,12 @@ def test_rank_snapshot_roundtrip_and_replaces_old_snapshot(monkeypatch):
     db = DatabaseManager(db_url="sqlite:///:memory:")
     try:
         monkeypatch.setattr(storage, "DatabaseManager", lambda: db)
-        resp = OpriskRiseRankingsResponse(latest_date="2026-12-25", snapshot_version=5)
+        resp = OpriskRiseRankingsResponse(latest_date="2026-12-25", snapshot_version=6)
         market_endpoint._save_oprisk_rise_rank_snapshot(resp)
         assert market_endpoint._load_oprisk_rise_rank_snapshot("2026-12-25") == resp
         assert market_endpoint._load_oprisk_rise_rank_snapshot("2026-12-24") is None
 
-        newer = OpriskRiseRankingsResponse(latest_date="2026-12-26", snapshot_version=5)
+        newer = OpriskRiseRankingsResponse(latest_date="2026-12-26", snapshot_version=6)
         market_endpoint._save_oprisk_rise_rank_snapshot(newer)
         assert market_endpoint._load_oprisk_rise_rank_snapshot("2026-12-25") is None
         assert market_endpoint._load_oprisk_rise_rank_snapshot("2026-12-26") == newer
@@ -228,6 +228,8 @@ def test_score_ranking_candidate_union_takes_top5_a_and_top3_hk_with_sources():
         boards,
         {"A1": 90, "A2": 80, "A3": 95, "A4": 85, "A5": 70, "A6": 60},
         {"HK1": 80, "HK2": 70, "HK3": 90, "HK4": 85},
+        {"A3": {"trend_score": 62, "opportunity_score": 74, "overheat_score": 10}},
+        {"HK3": {"trend_score": 31, "opportunity_score": 80, "overheat_score": 40}},
     )
     assert [x.code for x in got] == ["A3", "A1", "HK3", "A4", "HK4", "A2", "HK1", "A5"]
     assert [(x.code, x.return_rank, x.win_rate_rank) for x in got if x.code in ("A1", "A3")] == [
@@ -235,6 +237,17 @@ def test_score_ranking_candidate_union_takes_top5_a_and_top3_hk_with_sources():
     ]
     assert all(x.code != "A6" for x in got)  # 第6名 A 股被截断
     assert all(x.code != "HK2" for x in got)  # 第4名港股被截断
+    by_code = {x.code: x for x in got}
+    assert (
+        by_code["A3"].trend_score,
+        by_code["A3"].opportunity_score,
+        by_code["A3"].overheat_score,
+    ) == (62, 74, 10)
+    assert (
+        by_code["HK3"].trend_score,
+        by_code["HK3"].opportunity_score,
+        by_code["HK3"].overheat_score,
+    ) == (31, 80, 40)
 
 
 def test_attach_rank_scores_sets_current_score_for_all_rank_items():
@@ -252,7 +265,12 @@ def test_attach_rank_scores_sets_current_score_for_all_rank_items():
         boards,
         {"A1": 86, "A2": 42, "A3": 59},
         {"HK1": 47},
+        {"A1": {"trend_score": 62, "opportunity_score": 80, "overheat_score": 10}},
+        {"HK1": {"trend_score": 31, "opportunity_score": 65, "overheat_score": 20}},
     )
     window = boards[0].windows[0]
     scores = {x.code: x.score for x in (*window.items, *window.win_rate_items)}
     assert scores == {"A1": 86.0, "A2": 42.0, "HK1": 47.0, "A3": 59.0, "MISSING": None}
+    first, hk = window.items[0], window.items[2]
+    assert (first.trend_score, first.opportunity_score, first.overheat_score) == (62, 80, 10)
+    assert (hk.trend_score, hk.opportunity_score, hk.overheat_score) == (31, 65, 20)

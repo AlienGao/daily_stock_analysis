@@ -207,10 +207,16 @@ def test_list_components_includes_latest_kdj_score_and_rating():
     result = HkStockService(db=db).list_components()
 
     by_code = {item["hk_code"]: item for item in result["items"]}
-    assert by_code["00700"]["kdj_score"] == 62
-    assert by_code["00700"]["kdj_rating"] == "逢低布局"
+    assert by_code["00700"]["kdj_score"] == 43
+    assert by_code["00700"]["kdj_rating"] == "观望"
+    assert by_code["00700"]["trend_score"] == 69
+    assert by_code["00700"]["opportunity_score"] == 36
+    assert by_code["00700"]["overheat_score"] == 0
     assert by_code["09988"]["kdj_score"] is None
     assert by_code["09988"]["kdj_rating"] is None
+    assert by_code["09988"]["trend_score"] is None
+    assert by_code["09988"]["opportunity_score"] is None
+    assert by_code["09988"]["overheat_score"] is None
     assert by_code["00005"]["kdj_score"] is None
     assert by_code["00005"]["kdj_rating"] is None
     db.list_hk_stock_daily_bars_batch.assert_called_once_with(

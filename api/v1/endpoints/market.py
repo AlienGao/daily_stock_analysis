@@ -1764,7 +1764,7 @@ def get_kdj_breadth(
     return resp
 
 
-# ---------- 行业级技术评分（行业仓位 tab 展开行用，KDJ 分位分与行业指数 MACD/RSI/OBV/MA 加权） ----------
+# ---------- 行业级技术评分（行业仓位 tab 展开行用：KDJ 机会 80% + 行业趋势 20% - 过热） ----------
 
 _INDUSTRY_KDJ_CACHE: dict = {}  # key: (industry, days, 最新交易日) → (时间戳, IndustryKdjResponse)
 _INDUSTRY_KDJ_CACHE_TTL = 1800
@@ -1943,25 +1943,27 @@ def _build_industry_indicator_signals(idx_ind: dict) -> StockIndicatorSignals:
     )
 
 
-def _industry_indicator_flags_by_date(idx_ind: dict) -> dict[str, dict[str, bool]]:
-    """行业指数逐日技术条件（MACD/OBV/RSI/MA）。"""
+def _industry_score_inputs_by_date(idx_ind: dict) -> dict[str, dict]:
+    """行业指数逐日技术条件、趋势确认分与过热分。"""
     from src.market_kdj import build_industry_index_frame
     from src.technical_score import (
         SCORE_INDICATOR_KEYS,
-        compute_indicator_flags,
+        compute_technical_metrics,
     )
 
     frame = build_industry_index_frame(idx_ind)
     if frame.empty:
         return {}
-    flags = compute_indicator_flags(frame)
-    if flags.empty:
+    metrics = compute_technical_metrics(frame)
+    if metrics.empty:
         return {}
     return {
         str(row.date)[:10]: {
-            key: bool(getattr(row, key)) for key in SCORE_INDICATOR_KEYS
+            "flags": {key: bool(getattr(row, key)) for key in SCORE_INDICATOR_KEYS},
+            "trend_score": int(row.trend_score),
+            "overheat_score": int(row.overheat_score),
         }
-        for row in flags.itertuples(index=False)
+        for row in metrics.itertuples(index=False)
     }
 
 
@@ -2047,7 +2049,7 @@ def get_industry_kdj_breadth(
         idx_map = load_industry_index_daily(session.connection(), win_start, latest_str)
         session.commit()
     idx_ind = idx_map.get(industry, {})
-    flags_by_date = _industry_indicator_flags_by_date(idx_ind)
+    score_inputs_by_date = _industry_score_inputs_by_date(idx_ind)
     idx_close_seq: list[float | None] = []
     idx_pct_seq: list[float | None] = []
     _last_close: float | None = None
@@ -2065,13 +2067,18 @@ def get_industry_kdj_breadth(
         o, u = over_seq[i], under_seq[i]
         op = _pctile(over_by, d)
         up = _pctile(under_by, d)
+        base_score = round(50 + (up - op) / 2) if (op is not None and up is not None) else None
+        score_inputs = score_inputs_by_date.get(d)
         s = None
-        if op is not None and up is not None:
-            s = weighted_technical_score(round(50 + (up - op) / 2), flags_by_date.get(d))
+        if base_score is not None:
+            s = weighted_technical_score(base_score, score_inputs)
         points.append(IndustryKdjPoint(
             date=d, over_pct=round(o, 2) if o is not None else None,
             under_pct=round(u, 2) if u is not None else None,
             over_pctile_1y=op, under_pctile_1y=up, score=s,
+            trend_score=score_inputs["trend_score"] if score_inputs and base_score is not None else None,
+            opportunity_score=base_score,
+            overheat_score=score_inputs["overheat_score"] if score_inputs and base_score is not None else None,
             stock_n=int(stock_seq[i]),
             index_close=idx_close_seq[i],
             index_pct_chg=idx_pct_seq[i],
@@ -2096,6 +2103,9 @@ def get_industry_kdj_breadth(
         latest_date=last.date,
         stock_n=len(codes),
         score=score,
+        trend_score=last.trend_score,
+        opportunity_score=last.opportunity_score,
+        overheat_score=last.overheat_score,
         market_state=market_state,
         rating=rating,
         points=points,
@@ -2159,7 +2169,7 @@ def get_industry_kdj_all(
             dates_iso[-keep:], over_seq[-keep:], under_seq[-keep:], stock_seq[-keep:])
         over_by, under_by = dict(zip(dates_iso, over_seq)), dict(zip(dates_iso, under_seq))
         idx_ind = idx_map.get(industry, {})
-        flags_by_date = _industry_indicator_flags_by_date(idx_ind)
+        score_inputs_by_date = _industry_score_inputs_by_date(idx_ind)
         # 缺失交易日指数收盘前向填充（同步日错位），涨跌幅缺失日为 None
         idx_close_filled: list[float | None] = []
         idx_pct_seq: list[float | None] = []
@@ -2188,14 +2198,16 @@ def get_industry_kdj_all(
                 return round(((lo + hi) / 2) / len(win) * 100, 1)
 
             op, up = _pct(over_by), _pct(under_by)
-            s = (
-                weighted_technical_score(round(50 + (up - op) / 2), flags_by_date.get(d))
-                if (op is not None and up is not None) else None
-            )
+            base_score = round(50 + (up - op) / 2) if (op is not None and up is not None) else None
+            score_inputs = score_inputs_by_date.get(d)
+            s = weighted_technical_score(base_score, score_inputs) if base_score is not None else None
             points.append(IndustryKdjPoint(
                 date=d, over_pct=round(o, 2) if o is not None else None,
                 under_pct=round(u, 2) if u is not None else None,
                 over_pctile_1y=op, under_pctile_1y=up, score=s,
+                trend_score=score_inputs["trend_score"] if score_inputs and base_score is not None else None,
+                opportunity_score=base_score,
+                overheat_score=score_inputs["overheat_score"] if score_inputs and base_score is not None else None,
                 stock_n=int(stock_seq[i]),
                 index_close=idx_close_filled[i],
                 index_pct_chg=idx_pct_seq[i],
@@ -2215,7 +2227,8 @@ def get_industry_kdj_all(
             rating = "谨慎防御"
         return IndustryKdjResponse(
             industry=industry, latest_date=last.date, stock_n=int(last.stock_n or 0),
-            score=score, market_state=market_state, rating=rating, points=points,
+            score=score, trend_score=last.trend_score, opportunity_score=last.opportunity_score,
+            overheat_score=last.overheat_score, market_state=market_state, rating=rating, points=points,
             indicator_signals=_build_industry_indicator_signals(idx_ind),
         )
 
@@ -2234,33 +2247,38 @@ def get_industry_kdj_all(
     return resp
 
 
-# ---------- 个股级技术评分（KDJ 多信号持久化于 stock_kdj_daily，与 MACD/RSI/OBV/MA 加权） ----------
+# ---------- 个股级技术评分（KDJ 机会分 + MACD/RSI/OBV/MA 趋势确认 - 过热扣分） ----------
 
 _STOCK_KDJ_CACHE: dict = {}  # key: (code, days, latest) → (时间戳, StockKdjResponse)
 _STOCK_KDJ_LATEST_CACHE: dict = {}  # key: latest → (时间戳, StockKdjLatestResponse)
 _STOCK_KDJ_CACHE_TTL = 1800
 _STOCK_KDJ_PCT_WINDOW = 250  # 分位窗口（交易日，近1年）
-_STOCK_SCORE_FLAGS_CACHE: dict = {}  # key: end_date → (时间戳, code → 技术确认信号)
-_STOCK_SCORE_FLAGS_TTL = 1800
-_STOCK_SCORE_FLAGS_LOCK = threading.Lock()
+_RECOMMEND_RULE_VERSION = 2
+_RECOMMEND_MIN_SCORE = 60
+_RECOMMEND_MIN_TREND_SCORE = 62
+_RECOMMEND_MIN_OPPORTUNITY_SCORE = 50
+_RECOMMEND_OVERHEAT_LIMIT = 50  # overheat_score 必须严格小于该值
+_STOCK_SCORE_INPUTS_CACHE: dict = {}  # key: end_date → (时间戳, code → 评分输入/分项)
+_STOCK_SCORE_INPUTS_TTL = 1800
+_STOCK_SCORE_INPUTS_LOCK = threading.Lock()
 
 
-def _load_stock_score_flags(db, end_date: str) -> dict[str, dict[str, bool]]:
-    """批量读取每只 A 股截至 end_date 的最新技术确认信号（MACD/OBV/RSI/MA）。"""
+def _load_stock_score_inputs(db, end_date: str) -> dict[str, dict]:
+    """批量读取每只 A 股截至 end_date 的趋势信号、趋势确认分与过热分。"""
     import time as _time
     from datetime import date as _dt_date
     from datetime import timedelta as _timedelta
 
     import pandas as _pd
 
-    from src.technical_score import latest_indicator_flags_batch
+    from src.technical_score import latest_technical_score_inputs_batch
 
-    cached = _STOCK_SCORE_FLAGS_CACHE.get(end_date)
-    if cached is not None and _time.time() - cached[0] < _STOCK_SCORE_FLAGS_TTL:
+    cached = _STOCK_SCORE_INPUTS_CACHE.get(end_date)
+    if cached is not None and _time.time() - cached[0] < _STOCK_SCORE_INPUTS_TTL:
         return cached[1]
-    with _STOCK_SCORE_FLAGS_LOCK:
-        cached = _STOCK_SCORE_FLAGS_CACHE.get(end_date)
-        if cached is not None and _time.time() - cached[0] < _STOCK_SCORE_FLAGS_TTL:
+    with _STOCK_SCORE_INPUTS_LOCK:
+        cached = _STOCK_SCORE_INPUTS_CACHE.get(end_date)
+        if cached is not None and _time.time() - cached[0] < _STOCK_SCORE_INPUTS_TTL:
             return cached[1]
         try:
             start = (_dt_date.fromisoformat(str(end_date)) - _timedelta(days=300)).isoformat()
@@ -2283,18 +2301,18 @@ def _load_stock_score_flags(db, end_date: str) -> dict[str, dict[str, bool]]:
                 params={"start": start, "end": str(end_date)},
             )
             session.commit()
-        flags = latest_indicator_flags_batch(df)
-        if len(_STOCK_SCORE_FLAGS_CACHE) > 12:
-            _STOCK_SCORE_FLAGS_CACHE.clear()
-        _STOCK_SCORE_FLAGS_CACHE[end_date] = (_time.time(), flags)
-        return flags
+        inputs = latest_technical_score_inputs_batch(df)
+        if len(_STOCK_SCORE_INPUTS_CACHE) > 12:
+            _STOCK_SCORE_INPUTS_CACHE.clear()
+        _STOCK_SCORE_INPUTS_CACHE[end_date] = (_time.time(), inputs)
+        return inputs
 
 
-def _load_stock_score_flags_history(db, code: str, end_date: str):
-    """读取单只个股截至 end_date 的逐日技术确认信号（供评分历史序列使用）。"""
+def _load_stock_score_metrics_history(db, code: str, end_date: str):
+    """读取单只个股截至 end_date 的逐日技术指标、趋势分与过热分。"""
     import pandas as _pd
 
-    from src.technical_score import compute_indicator_flags
+    from src.technical_score import compute_technical_metrics
 
     with db.get_session() as session:
         conn = session.connection()
@@ -2305,7 +2323,145 @@ def _load_stock_score_flags_history(db, code: str, end_date: str):
             params={"c": code, "e": str(end_date)},
         )
         session.commit()
-    return compute_indicator_flags(df)
+    return compute_technical_metrics(df)
+
+
+def _technical_score_inputs_by_date(metrics_df) -> dict[str, dict]:
+    """把逐日技术指标转为 ``weighted_technical_score`` 所需的分项输入。"""
+    from src.technical_score import SCORE_INDICATOR_KEYS
+
+    if metrics_df is None or metrics_df.empty:
+        return {}
+    return {
+        str(row.date)[:10]: {
+            "flags": {key: bool(getattr(row, key)) for key in SCORE_INDICATOR_KEYS},
+            "trend_score": int(row.trend_score),
+            "overheat_score": int(row.overheat_score),
+        }
+        for row in metrics_df.itertuples(index=False)
+    }
+
+
+def _a_stock_score_periods(code: str, end_date: str) -> dict[str, int]:
+    """A 股逐日 v2 技术评分（读 stock_kdj_daily 与日线行情，不落库）。"""
+    import pandas as _pd
+
+    from src.stock_kdj import add_pctiles_and_score
+    from src.storage import DatabaseManager
+    from src.technical_score import weighted_technical_score
+
+    db = DatabaseManager()
+    with db.get_session() as session:
+        conn = session.connection()
+        kdj = _pd.read_sql(
+            text(
+                "SELECT date, k, bias20, dist_high60, up_streak, dist_low60, down_streak "
+                "FROM stock_kdj_daily WHERE code = :c AND date <= :e ORDER BY date"
+            ),
+            conn,
+            params={"c": code, "e": str(end_date)},
+        )
+        session.commit()
+    if kdj.empty:
+        return {}
+    scored = add_pctiles_and_score(kdj, window=_STOCK_KDJ_PCT_WINDOW)
+    inputs_by_date = _technical_score_inputs_by_date(
+        _load_stock_score_metrics_history(db, code, end_date)
+    )
+    out: dict[str, int] = {}
+    for base, dt in zip(scored["score"], scored["date"]):
+        if base is None or _pd.isna(base):
+            continue
+        day = str(dt)[:10]
+        out[day] = weighted_technical_score(base, inputs_by_date.get(day))
+    return out
+
+
+def _hk_stock_score_periods(code: str, end_date: str) -> dict[str, int]:
+    """港股逐日 v2 技术评分（与港股通监控最新评分同源，按日线现算）。"""
+    import pandas as _pd
+
+    from src.stock_kdj import add_pctiles_and_score, compute_stock_kdj_signals_from_frame
+    from src.storage import DatabaseManager
+    from src.technical_score import compute_technical_metrics, weighted_technical_score
+
+    db = DatabaseManager()
+    with db.get_session() as session:
+        conn = session.connection()
+        rows = conn.execute(
+            text(
+                "SELECT trade_date, close, high, low, volume FROM hk_stock_daily "
+                "WHERE hk_code = :c AND trade_date <= :e ORDER BY trade_date"
+            ),
+            {"c": code, "e": str(end_date).replace("-", "")},
+        ).fetchall()
+        session.commit()
+    if not rows:
+        return {}
+
+    raw = _pd.DataFrame(
+        [tuple(r) for r in rows],
+        columns=["trade_date", "close", "high", "low", "volume"],
+    )
+    raw["date"] = _pd.to_datetime(
+        raw["trade_date"].astype(str).str.replace("-", "", regex=False),
+        format="%Y%m%d",
+        errors="coerce",
+    )
+    for col in ("close", "high", "low", "volume"):
+        raw[col] = _pd.to_numeric(raw[col], errors="coerce")
+    raw = raw.dropna(subset=["date", "close", "high", "low"])
+    raw = raw[(raw["close"] > 0) & (raw["high"] > 0) & (raw["low"] > 0)]
+    raw = raw.drop_duplicates("date", keep="last").sort_values("date").reset_index(drop=True)
+    if raw.empty:
+        return {}
+    raw["date"] = raw["date"].dt.strftime("%Y-%m-%d")
+    raw["volume"] = raw["volume"].fillna(0.0)
+
+    price_frame = raw[["date", "close", "high", "low"]].copy()
+    price_frame["code"] = "HK"
+    signals = compute_stock_kdj_signals_from_frame(price_frame)
+    if signals.empty:
+        return {}
+    scored = add_pctiles_and_score(signals, window=_STOCK_KDJ_PCT_WINDOW)
+    inputs_by_date = _technical_score_inputs_by_date(
+        compute_technical_metrics(raw[["date", "close", "volume"]])
+    )
+    out: dict[str, int] = {}
+    for base, dt in zip(scored["score"], scored["date"]):
+        if base is None or _pd.isna(base):
+            continue
+        day = str(dt)[:10]
+        out[day] = weighted_technical_score(base, inputs_by_date.get(day))
+    return out
+
+
+def _stock_score_periods(market: str, code: str, end_date: str) -> dict[str, int]:
+    """返回个股逐日技术评分；仅用于机会风险叠加 tooltip。"""
+    if market == "HK":
+        return _hk_stock_score_periods(code, end_date)
+    return _a_stock_score_periods(code, end_date)
+
+
+def _recommend_rule_passes(
+    score: int,
+    base_score: int,
+    inputs: Optional[dict],
+    risk_t: float,
+    risk_p: float,
+    opp_t: float,
+    opp_p: float,
+) -> bool:
+    """当日个股推荐规则 v2：机会/趋势确认/过热三分项 + KDJ 风险机会环比方向。"""
+    return (
+        score >= _RECOMMEND_MIN_SCORE
+        and inputs is not None
+        and int(inputs.get("trend_score", 0)) >= _RECOMMEND_MIN_TREND_SCORE
+        and base_score >= _RECOMMEND_MIN_OPPORTUNITY_SCORE
+        and int(inputs.get("overheat_score", 0)) < _RECOMMEND_OVERHEAT_LIMIT
+        and risk_t > risk_p
+        and opp_t < opp_p
+    )
 
 
 def _norm_stock_code(code: str) -> str:
@@ -2499,7 +2655,7 @@ def _stock_kdj_incremental(db) -> str:
     "/stock-kdj-score",
     response_model=StockKdjResponse,
     responses={404: {"model": ErrorResponse}, 500: {"model": ErrorResponse}},
-    summary="个股技术评分（MACD 25% + RSI 25% + KDJ 20% + OBV 15% + MA 15%）",
+    summary="个股技术评分（机会 80% + 趋势确认 20% - 过热扣分）",
 )
 def get_stock_kdj_score(
     code: str = Query(..., min_length=5, max_length=12, description="个股代码，支持 000001 / 000001.SZ"),
@@ -2543,15 +2699,31 @@ def get_stock_kdj_score(
             "message": f"个股「{code}」无评分数据（未上市或窗口内无行情）"})
 
     scored = add_pctiles_and_score(df, window=_STOCK_KDJ_PCT_WINDOW)
-    # 按权重合成技术评分（KDJ 20% + MACD 25% + RSI 25% + OBV 15% + MA 15%）
-    flags_df = _load_stock_score_flags_history(db, code, latest_str)
-    flag_by_date = {
-        str(row.date)[:10]: {key: bool(getattr(row, key)) for key in SCORE_INDICATOR_KEYS}
-        for row in flags_df.itertuples(index=False)
-    } if not flags_df.empty else {}
+    # 按 v2 公式合成：80% 机会分 + 20% 趋势确认分 - 10% 过热分
+    metrics_df = _load_stock_score_metrics_history(db, code, latest_str)
+    inputs_by_date = {
+        str(row.date)[:10]: {
+            "flags": {key: bool(getattr(row, key)) for key in SCORE_INDICATOR_KEYS},
+            "trend_score": int(row.trend_score),
+            "overheat_score": int(row.overheat_score),
+        }
+        for row in metrics_df.itertuples(index=False)
+    } if not metrics_df.empty else {}
+    scored["opportunity_score"] = [
+        None if _pd.isna(base) else int(round(float(base)))
+        for base in scored["score"]
+    ]
+    scored["trend_score"] = [
+        inputs_by_date.get(str(dt)[:10], {}).get("trend_score")
+        for dt in scored["date"]
+    ]
+    scored["overheat_score"] = [
+        inputs_by_date.get(str(dt)[:10], {}).get("overheat_score")
+        for dt in scored["date"]
+    ]
     scored["score"] = [
         base if _pd.isna(base) else weighted_technical_score(
-            base, flag_by_date.get(str(dt)[:10])
+            base, inputs_by_date.get(str(dt)[:10])
         )
         for base, dt in zip(scored["score"], scored["date"])
     ]
@@ -2578,6 +2750,13 @@ def get_stock_kdj_score(
             date=str(row.date)[:10],
             close=_v(row.close),
             score=sc,
+            trend_score=_i(row.trend_score) if row.trend_score == row.trend_score else None,
+            opportunity_score=(
+                _i(row.opportunity_score) if row.opportunity_score == row.opportunity_score else None
+            ),
+            overheat_score=(
+                _i(row.overheat_score) if row.overheat_score == row.overheat_score else None
+            ),
             risk_pct=_v(row.risk_pct),
             opp_pct=_v(row.opp_pct),
             k=_v(row.k), d=_v(row.d), j=_v(row.j),
@@ -2592,6 +2771,9 @@ def get_stock_kdj_score(
         code=code,
         latest_date=last.date,
         score=score,
+        trend_score=last.trend_score,
+        opportunity_score=last.opportunity_score,
+        overheat_score=last.overheat_score,
         risk_pct=last.risk_pct,
         opp_pct=last.opp_pct,
         market_state=market_state_of(last.risk_pct),
@@ -2646,7 +2828,7 @@ def get_stock_kdj_scores_latest() -> StockKdjLatestResponse:
 
     df = df.sort_values(["code", "date"])
     tail = df.groupby("code", sort=False).tail(_STOCK_KDJ_PCT_WINDOW)
-    score_flags = _load_stock_score_flags(db, latest_str)
+    score_inputs = _load_stock_score_inputs(db, latest_str)
 
     # 窗口内组内分位（rank average / n，与 latest_day_pctiles 中点法一致），
     # 再取每股最后一行即为最新日分位
@@ -2672,9 +2854,17 @@ def get_stock_kdj_scores_latest() -> StockKdjLatestResponse:
         risk = round(sum(vals_r) / len(vals_r), 1)
         opp = round(sum(vals_o) / len(vals_o), 1)
         base_score = int(max(0, min(100, round(50 + (opp - risk) / 2))))
-        score = weighted_technical_score(base_score, score_flags.get(str(code)))
+        inputs = score_inputs.get(str(code))
+        score = weighted_technical_score(base_score, inputs)
         items.append(StockKdjLatestItem(
-            code=code, score=score, risk_pct=risk, opp_pct=opp, rating=rating_of(score),
+            code=code,
+            score=score,
+            trend_score=inputs["trend_score"] if inputs else None,
+            opportunity_score=base_score,
+            overheat_score=inputs["overheat_score"] if inputs else None,
+            risk_pct=risk,
+            opp_pct=opp,
+            rating=rating_of(score),
         ))
 
     resp = StockKdjLatestResponse(latest_date=latest_str, total=len(items), items=items)
@@ -2691,7 +2881,8 @@ def _compute_stock_kdj_recommend(db, anchor: str, latest_str: str, name_resolver
 
     - 分位窗口：每股近 _STOCK_KDJ_PCT_WINDOW 交易日自身历史分位
     - 范围：全市场（不再限定基金持仓；是否持仓由接口后处理标记 in_holdings）
-    - 筛选：score ≥70 且 风险环比↑ 机会环比↓；名称含 ST 排除（解析失败保留）
+    - 筛选：评分≥60、趋势确认≥62、机会分≥50、过热<50、风险环比↑ 机会环比↓；
+      名称含 ST 排除（解析失败保留）
     - 效果统计：close_rec / pct_1d / pct_5d / pct_since（anchor=最新交易日时为 None）
     """
     import pandas as _pd
@@ -2732,7 +2923,7 @@ def _compute_stock_kdj_recommend(db, anchor: str, latest_str: str, name_resolver
     if all_dates[0] > anchor:
         raise HTTPException(status_code=400, detail={"error": "bad_request", "message": f"回看日期过早（数据最早 {all_dates[0]}）"})
     anchor_eff = anchor if anchor in set(all_dates) else max(d for d in all_dates if d <= anchor)
-    score_flags = _load_stock_score_flags(db, anchor_eff)
+    score_inputs = _load_stock_score_inputs(db, anchor_eff)
 
     # 推荐筛选基于基准日（截止 anchor_eff），后续效果统计用同一 df 的 anchor_eff 之后数据
     df_hist = df[df["date"] <= anchor_eff].sort_values(["code", "date"])
@@ -2779,8 +2970,9 @@ def _compute_stock_kdj_recommend(db, anchor: str, latest_str: str, name_resolver
         risk_t, opp_t = seq[-1]
         risk_p, opp_p = seq[-2]
         base_score = int(max(0, min(100, round(50 + (opp_t - risk_t) / 2))))
-        score = weighted_technical_score(base_score, score_flags.get(code))
-        if score < 70 or not (risk_t > risk_p and opp_t < opp_p):
+        inputs = score_inputs.get(code)
+        score = weighted_technical_score(base_score, inputs)
+        if not _recommend_rule_passes(score, base_score, inputs, risk_t, risk_p, opp_t, opp_p):
             continue
         # 排除 ST（风险警示）个股：按名称判断，解析失败（None）时保留
         name = name_resolver(code)
@@ -2800,6 +2992,9 @@ def _compute_stock_kdj_recommend(db, anchor: str, latest_str: str, name_resolver
             name=name,
             industry=ind_map.get(code),
             score=score,
+            trend_score=inputs["trend_score"] if inputs else None,
+            opportunity_score=base_score,
+            overheat_score=inputs["overheat_score"] if inputs else None,
             rating=rating_of(score),
             risk_pct=risk_t,
             opp_pct=opp_t,
@@ -2850,6 +3045,9 @@ def _recommend_resp_from_snapshot(db, anchor: str, rows: list[dict], limit: int)
             name=row.get("name"),
             industry=row.get("industry"),
             score=score,
+            trend_score=row.get("trend_score"),
+            opportunity_score=row.get("opportunity_score"),
+            overheat_score=row.get("overheat_score"),
             rating=row.get("rating") or rating_of(score),
             risk_pct=row["risk_pct"],
             opp_pct=row["opp_pct"],
@@ -2863,7 +3061,8 @@ def _recommend_resp_from_snapshot(db, anchor: str, rows: list[dict], limit: int)
     items.sort(key=lambda x: x.score, reverse=True)
     shown = items[:limit]
     return StockKdjRecommendResponse(
-        anchor_date=anchor, latest_date=latest_str, total=len(shown), items=shown, from_snapshot=True,
+        anchor_date=anchor, latest_date=latest_str, total=len(shown), items=shown,
+        from_snapshot=True, rule_version=int(rows[0].get("rule_version") or 1),
     )
 
 
@@ -2938,14 +3137,14 @@ def _volume_ratio_map(db, anchor: str, codes: list[str], window: int = 5) -> dic
     "/stock-kdj-recommend",
     response_model=StockKdjRecommendResponse,
     responses={500: {"model": ErrorResponse}},
-    summary="当日个股推荐：评级积极参与 + 风险值环比上升 + 机会值环比下降；支持历史日期回看效果",
+    summary="当日个股推荐：机会/趋势/过热三分项筛选 + 风险值环比上升 + 机会值环比下降；支持历史回看",
 )
 def get_stock_kdj_recommend(
     date: str | None = Query(None, description="回看基准日 YYYY-MM-DD（默认=最新交易日）"),
     limit: int = Query(50, ge=1, le=200),
 ) -> StockKdjRecommendResponse:
     """行业仓位「个股推荐」：范围=全市场个股（不再限定基金持仓），
-    多信号评分 ≥70（积极参与），且风险值较上一交易日上升、
+    技术评分≥60、趋势确认≥62、机会分≥50、过热<50，且风险值较上一交易日上升、
     机会值较上一交易日下降（超卖修复 + 右侧资金进场特征）。按评分降序，缓存 30 分钟。
     每只个股标记 in_holdings（是否属于最新报告期基金持仓）供前端区分展示。
 
@@ -2988,11 +3187,15 @@ def get_stock_kdj_recommend(
         anchor_eff, latest_str_c, items_full = _compute_stock_kdj_recommend(db, anchor, latest_str, _resolve_stock_name)
         with db.get_session() as session:
             conn = session.connection()
-            save_recommend_snapshot(conn, anchor_eff, [it.model_dump() for it in items_full])
+            save_recommend_snapshot(
+                conn, anchor_eff, [it.model_dump() for it in items_full],
+                rule_version=_RECOMMEND_RULE_VERSION,
+            )
             session.commit()
         items = items_full[:limit]
         resp = StockKdjRecommendResponse(
-            anchor_date=anchor_eff, latest_date=latest_str_c, total=len(items), items=items, from_snapshot=False,
+            anchor_date=anchor_eff, latest_date=latest_str_c, total=len(items), items=items,
+            from_snapshot=False, rule_version=_RECOMMEND_RULE_VERSION,
         )
 
     if len(_STOCK_KDJ_RECOMMEND_CACHE) > 30:
@@ -5036,8 +5239,13 @@ def get_stock_period_series(
     start: str = Query(..., description="开始日期 YYYY-MM-DD"),
     end: str = Query(..., description="结束日期 YYYY-MM-DD"),
     market: Optional[str] = Query(None, description="A / HK，不传自动识别"),
+    include_score: bool = Query(False, description="是否附带逐日 v2 技术评分"),
 ):
-    """返回 A 股（后复权）/ 港股（不复权）在 [start, end] 的收盘序列（按上证交易日历对齐）。"""
+    """返回 A 股（后复权）/ 港股（不复权）在 [start, end] 的收盘序列（按上证交易日历对齐）。
+
+    ``include_score=true`` 时附带当日 v2 技术评分，供机会风险主图悬浮 tooltip 使用；
+    默认不计算，避免收藏/排行批量预取时产生额外开销。
+    """
     try:
         date.fromisoformat(start)
         date.fromisoformat(end)
@@ -5099,6 +5307,13 @@ def get_stock_period_series(
             continue
         close = float(r[1]) * (adj.get(d, 1.0) if mkt == "A" else 1.0)
         pts.append(StockPeriodPoint(date=d, close=round(close, 4)))
+    if include_score and pts:
+        try:
+            score_by_date = _stock_score_periods(mkt, norm, pts[-1].date)
+            for point in pts:
+                point.score = score_by_date.get(point.date)
+        except Exception:  # noqa: BLE001 - 评分失败不应影响叠加行情曲线
+            logger.warning("stock period scores failed for %s %s", mkt, norm, exc_info=True)
     return StockPeriodSeriesResponse(code=norm, name=name, market=mkt, points=pts)
 
 
@@ -5371,7 +5586,7 @@ _OPRISK_RANK_CACHE: dict = {}
 _OPRISK_RANK_CACHE_TTL = 1800
 _OPRISK_RANK_LOCK = threading.Lock()
 _OPRISK_RANK_SNAPSHOT_TABLE = "market_oprisk_rise_rank"
-_OPRISK_RANK_SNAPSHOT_VERSION = 5
+_OPRISK_RANK_SNAPSHOT_VERSION = 6
 _OPRISK_BOARD_SNAPSHOT_TABLE = "market_oprisk_board_snapshot"
 
 
@@ -5519,6 +5734,8 @@ def _oprisk_pick_score_ranking(
     boards: list[OpriskRankBoard],
     a_scores: dict[str, float],
     hk_scores: dict[str, float],
+    a_components: Optional[dict[str, dict]] = None,
+    hk_components: Optional[dict[str, dict]] = None,
 ) -> list[OpriskScoreRankItem]:
     """在收益榜 + 胜率榜候选池内，按个股技术评分取 A 前 5 / 港股前 3。"""
     candidates: dict[str, dict] = {}
@@ -5546,7 +5763,18 @@ def _oprisk_pick_score_ranking(
         score = a_scores.get(cur["code"]) if cur["market"] == "A" else hk_scores.get(cur["code"])
         if score is None:
             continue
-        scored.append(OpriskScoreRankItem(score=score, **cur))
+        component = (
+            (a_components or {}).get(cur["code"])
+            if cur["market"] == "A"
+            else (hk_components or {}).get(cur["code"])
+        ) or {}
+        scored.append(OpriskScoreRankItem(
+            score=score,
+            trend_score=component.get("trend_score"),
+            opportunity_score=component.get("opportunity_score"),
+            overheat_score=component.get("overheat_score"),
+            **cur,
+        ))
 
     def _order(item: OpriskScoreRankItem):
         return -item.score, item.code, item.market
@@ -5560,14 +5788,25 @@ def _attach_oprisk_rank_scores(
     boards: list[OpriskRankBoard],
     a_scores: dict[str, float],
     hk_scores: dict[str, float],
+    a_components: Optional[dict[str, dict]] = None,
+    hk_components: Optional[dict[str, dict]] = None,
 ) -> None:
-    """给排行快照中的每个个股项写入当前技术评分（tooltip 右上角展示用）。"""
+    """给排行快照中的每个个股项写入当前技术评分与三个分项。"""
     for board in boards:
         for window in board.windows:
             for item in (*window.items, *window.win_rate_items):
                 score = a_scores.get(item.code) if item.market == "A" else hk_scores.get(item.code)
+                component = (
+                    (a_components or {}).get(item.code)
+                    if item.market == "A"
+                    else (hk_components or {}).get(item.code)
+                ) or {}
                 if score is not None:
                     item.score = float(score)
+                if component:
+                    item.trend_score = component.get("trend_score")
+                    item.opportunity_score = component.get("opportunity_score")
+                    item.overheat_score = component.get("overheat_score")
 
 
 def _build_oprisk_rise_rankings(latest: str) -> OpriskRiseRankingsResponse:
@@ -5692,15 +5931,21 @@ def _build_oprisk_rise_rankings(latest: str) -> OpriskRiseRankingsResponse:
 
     a_scores: dict[str, float] = {}
     hk_scores: dict[str, float] = {}
+    a_components: dict[str, dict] = {}
+    hk_components: dict[str, dict] = {}
     score_date_a: Optional[str] = None
     score_date_hk: Optional[str] = None
     try:
         a_resp = get_stock_kdj_scores_latest()
-        a_scores = {
-            str(it.code): float(it.score)
-            for it in a_resp.items
-            if it.score is not None
-        }
+        for it in a_resp.items:
+            if it.score is None:
+                continue
+            a_scores[str(it.code)] = float(it.score)
+            a_components[str(it.code)] = {
+                "trend_score": it.trend_score,
+                "opportunity_score": it.opportunity_score,
+                "overheat_score": it.overheat_score,
+            }
         score_date_a = a_resp.latest_date
     except Exception:
         logger.warning("oprisk score ranking: A scores unavailable", exc_info=True)
@@ -5708,16 +5953,22 @@ def _build_oprisk_rise_rankings(latest: str) -> OpriskRiseRankingsResponse:
         from src.services.hk_stock_service import HkStockService
 
         hk_resp = HkStockService().list_components()
-        hk_scores = {
-            str(it.get("hk_code")): float(it["kdj_score"])
-            for it in (hk_resp.get("items") or [])
-            if it.get("kdj_score") is not None and it.get("hk_code")
-        }
+        for it in hk_resp.get("items") or []:
+            if it.get("kdj_score") is None or not it.get("hk_code"):
+                continue
+            hk_scores[str(it.get("hk_code"))] = float(it["kdj_score"])
+            hk_components[str(it.get("hk_code"))] = {
+                "trend_score": it.get("trend_score"),
+                "opportunity_score": it.get("opportunity_score"),
+                "overheat_score": it.get("overheat_score"),
+            }
         score_date_hk = str(hk_resp.get("trade_date") or "") or None
     except Exception:
         logger.warning("oprisk score ranking: HK scores unavailable", exc_info=True)
-    _attach_oprisk_rank_scores(boards_out, a_scores, hk_scores)
-    score_ranking = _oprisk_pick_score_ranking(boards_out, a_scores, hk_scores)
+    _attach_oprisk_rank_scores(boards_out, a_scores, hk_scores, a_components, hk_components)
+    score_ranking = _oprisk_pick_score_ranking(
+        boards_out, a_scores, hk_scores, a_components, hk_components,
+    )
 
     return OpriskRiseRankingsResponse(
         latest_date=latest,

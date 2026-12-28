@@ -284,20 +284,35 @@ CREATE TABLE IF NOT EXISTS stock_kdj_recommend_daily(
     risk_chg REAL,
     opp_chg REAL,
     close_rec REAL,
+    trend_score INTEGER,
+    opportunity_score INTEGER,
+    overheat_score INTEGER,
+    rule_version INTEGER,
     created_at TEXT,
     PRIMARY KEY (trade_date, code)
 )
 """
 
 _RECOMMEND_COLS = ["trade_date", "code", "name", "industry", "score", "rating",
-                   "risk_pct", "opp_pct", "risk_chg", "opp_chg", "close_rec"]
+                   "risk_pct", "opp_pct", "risk_chg", "opp_chg", "close_rec",
+                   "trend_score", "opportunity_score", "overheat_score"]
 
 
 def ensure_recommend_table(connection) -> None:
     connection.execute(text(_RECOMMEND_TABLE_DDL))
+    from sqlalchemy import inspect
+
+    existing = {col["name"] for col in inspect(connection).get_columns("stock_kdj_recommend_daily")}
+    for col in ("trend_score", "opportunity_score", "overheat_score", "rule_version"):
+        if col not in existing:
+            connection.execute(text(
+                f"ALTER TABLE stock_kdj_recommend_daily ADD COLUMN {col} INTEGER"
+            ))
 
 
-def save_recommend_snapshot(connection, trade_date: str, items: list[dict]) -> int:
+def save_recommend_snapshot(
+    connection, trade_date: str, items: list[dict], rule_version: int = 2
+) -> int:
     """写入某基准日的推荐快照（INSERT OR IGNORE，已有快照的日期不会被覆盖）。
 
     items 为字典列表，键对应 _RECOMMEND_COLS 去掉 trade_date。
@@ -309,8 +324,9 @@ def save_recommend_snapshot(connection, trade_date: str, items: list[dict]) -> i
     from datetime import datetime as _dt
     now = _dt.now().strftime("%Y-%m-%d %H:%M:%S")
     sql = text(f"""
-        INSERT OR IGNORE INTO stock_kdj_recommend_daily ({','.join(_RECOMMEND_COLS)}, created_at)
-        VALUES ({','.join('?' for _ in _RECOMMEND_COLS)}, ?)
+        INSERT OR IGNORE INTO stock_kdj_recommend_daily
+            ({','.join(_RECOMMEND_COLS)}, rule_version, created_at)
+        VALUES ({','.join('?' for _ in _RECOMMEND_COLS)}, ?, ?)
     """)
     buf = []
     for it in items:
@@ -318,7 +334,7 @@ def save_recommend_snapshot(connection, trade_date: str, items: list[dict]) -> i
         vals = [trade_date] + [it.get(c) for c in _RECOMMEND_COLS[1:]]
         if vals[4] is not None:  # score → int
             vals[4] = int(vals[4])
-        buf.append(tuple(vals) + (now,))
+        buf.append(tuple(vals) + (int(rule_version), now))
     connection.exec_driver_sql(sql.text, buf)
     return len(buf)
 
@@ -328,9 +344,12 @@ def load_recommend_snapshot(connection, trade_date: str) -> list[dict]:
     ensure_recommend_table(connection)
     rows = connection.execute(text(
         "SELECT code, name, industry, score, rating, risk_pct, opp_pct, "
-        "risk_chg, opp_chg, close_rec FROM stock_kdj_recommend_daily "
+        "risk_chg, opp_chg, close_rec, trend_score, opportunity_score, overheat_score, "
+        "rule_version "
+        "FROM stock_kdj_recommend_daily "
         "WHERE trade_date = :d ORDER BY score DESC, code"
     ), {"d": trade_date}).fetchall()
     keys = ["code", "name", "industry", "score", "rating",
-            "risk_pct", "opp_pct", "risk_chg", "opp_chg", "close_rec"]
+            "risk_pct", "opp_pct", "risk_chg", "opp_chg", "close_rec",
+            "trend_score", "opportunity_score", "overheat_score", "rule_version"]
     return [dict(zip(keys, r)) for r in rows]

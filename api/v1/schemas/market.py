@@ -242,9 +242,12 @@ class HkStockListItem(BaseModel):
     indicator_signals: Optional[StockIndicatorSignals] = None
     kdj_score: Optional[int] = Field(
         None,
-        description="技术评分（0-100，MACD 25% + RSI 25% + KDJ 20% + OBV 15% + MA 15%，与个股全量同口径）",
+        description="技术评分（0-100，80% KDJ机会分 + 20% 趋势确认分 - 10% 过热分，与个股全量同口径）",
     )
     kdj_rating: Optional[str] = Field(None, description="技术评分评级：积极参与/逢低布局/观望/谨慎防御")
+    trend_score: Optional[int] = Field(None, description="趋势确认分 0-100（MACD/RSI/OBV/MA）")
+    opportunity_score: Optional[int] = Field(None, description="KDJ 机会分 0-100")
+    overheat_score: Optional[int] = Field(None, description="过热风险分 0-100，越高越热")
 
 
 class HkStockListResponse(BaseModel):
@@ -761,6 +764,9 @@ class IndustryKdjPoint(BaseModel):
     over_pctile_1y: Optional[float] = None
     under_pctile_1y: Optional[float] = None
     score: Optional[int] = None  # 当日综合评分 0-100
+    trend_score: Optional[int] = None  # 趋势确认分 0-100
+    opportunity_score: Optional[int] = None  # KDJ 机会分 0-100
+    overheat_score: Optional[int] = None  # 过热风险分 0-100
     stock_n: Optional[int] = None
     index_close: Optional[float] = None  # 同花顺行业指数收盘（881xxx，ths_industry_index_daily）
     index_pct_chg: Optional[float] = None  # 行业指数当日涨跌幅 %
@@ -771,6 +777,9 @@ class IndustryKdjResponse(BaseModel):
     latest_date: str
     stock_n: int  # 行业个股数
     score: int  # 最新日综合评分 0-100
+    trend_score: Optional[int] = None
+    opportunity_score: Optional[int] = None
+    overheat_score: Optional[int] = None
     market_state: str
     rating: str
     points: List[IndustryKdjPoint]
@@ -783,12 +792,15 @@ class IndustryKdjAllResponse(BaseModel):
     items: List[IndustryKdjResponse]
 
 
-# ---------- 个股级技术评分（MACD/RSI/KDJ/OBV/MA 加权） ----------
+# ---------- 个股级技术评分（机会/趋势确认/过热三分项） ----------
 
 class StockKdjPoint(BaseModel):
     date: str
     close: Optional[float] = None  # 当日收盘价（个股走势线用）
     score: Optional[int] = None  # 技术评分 0-100
+    trend_score: Optional[int] = None  # 趋势确认分 0-100
+    opportunity_score: Optional[int] = None  # KDJ 机会分 0-100
+    overheat_score: Optional[int] = None  # 过热风险分 0-100
     risk_pct: Optional[float] = None  # 风险分位（个股自身近1年）
     opp_pct: Optional[float] = None  # 机会分位
     k: Optional[float] = None
@@ -805,6 +817,9 @@ class StockKdjResponse(BaseModel):
     code: str
     latest_date: str
     score: int  # 最新日技术评分
+    trend_score: Optional[int] = None
+    opportunity_score: Optional[int] = None
+    overheat_score: Optional[int] = None
     risk_pct: Optional[float] = None
     opp_pct: Optional[float] = None
     market_state: str  # 偏热/中性/偏冷
@@ -816,6 +831,9 @@ class StockKdjResponse(BaseModel):
 class StockKdjLatestItem(BaseModel):
     code: str  # 6 位裸代码
     score: Optional[int] = None
+    trend_score: Optional[int] = None
+    opportunity_score: Optional[int] = None
+    overheat_score: Optional[int] = None
     risk_pct: Optional[float] = None
     opp_pct: Optional[float] = None
     rating: Optional[str] = None
@@ -833,6 +851,9 @@ class StockKdjRecommendItem(BaseModel):
     industry: Optional[str] = None  # 同花顺行业（未映射为 None）
     score: int
     rating: str
+    trend_score: Optional[int] = None
+    opportunity_score: Optional[int] = None
+    overheat_score: Optional[int] = None
     risk_pct: float  # 当日风险值（近一年分位均值）
     opp_pct: float  # 当日机会值
     risk_chg: float  # 风险值环比（当日 - 上一交易日）
@@ -854,6 +875,7 @@ class StockKdjRecommendResponse(BaseModel):
     total: int  # 满足条件的推荐个股数
     items: List[StockKdjRecommendItem]
     from_snapshot: bool = False  # True=读取已冻结的当日快照；False=实时计算（并已落快照）
+    rule_version: int = 1  # 1=旧「评分≥70+风险↑机会↓」快照；2=机会/趋势/过热三维规则
 
 
 class IndexRiskCurvePoint(BaseModel):
@@ -1012,6 +1034,7 @@ class StockPeriodPoint(BaseModel):
     """个股/港股日线点（用于机会风险面板叠加期间涨跌幅）。"""
     date: str  # YYYY-MM-DD
     close: Optional[float] = None  # A 股后复权 close × adj_factor；港股不复权 close
+    score: Optional[int] = None  # 当日 v2 技术评分（include_score=true 且历史足够时返回）
 
 
 class StockPeriodSeriesResponse(BaseModel):
@@ -1062,6 +1085,9 @@ class OpriskRankItem(BaseModel):
     score: Optional[float] = Field(
         None, description="该股当前技术评分（与个股评分排行同口径；评分为空时缺省）"
     )
+    trend_score: Optional[int] = Field(None, description="趋势确认分 0-100")
+    opportunity_score: Optional[int] = Field(None, description="KDJ 机会分 0-100")
+    overheat_score: Optional[int] = Field(None, description="过热风险分 0-100")
     pct: float = Field(..., description="窗口内各上升段段内首末收盘复利 %")
     days: int = Field(0, description="有效覆盖的上升段数")
     segs_total: int = Field(0, description="窗口内上升段总数")
@@ -1092,8 +1118,11 @@ class OpriskScoreRankItem(BaseModel):
     name: Optional[str] = None
     market: str = Field(..., description="A / HK")
     score: float = Field(
-        ..., description="技术评分（0-100，MACD 25% + RSI 25% + KDJ 20% + OBV 15% + MA 15%）"
+        ..., description="技术评分（0-100，80% KDJ机会分 + 20% 趋势确认分 - 10% 过热分）"
     )
+    trend_score: Optional[int] = Field(None, description="趋势确认分 0-100")
+    opportunity_score: Optional[int] = Field(None, description="KDJ 机会分 0-100")
+    overheat_score: Optional[int] = Field(None, description="过热风险分 0-100")
     return_rank: bool = Field(False, description="是否出现在收益榜")
     win_rate_rank: bool = Field(False, description="是否出现在胜率榜")
 
@@ -1103,7 +1132,7 @@ class OpriskRiseRankingsResponse(BaseModel):
     limit_a: int = 10
     limit_hk: int = 5
     boards: List[OpriskRankBoard] = []
-    snapshot_version: int = Field(1, description="快照结构版本；5 起排行项携带个股当前技术评分")
+    snapshot_version: int = Field(1, description="快照结构版本；5 起排行项携带当前技术评分，6 起携带趋势/机会/过热分项")
     score_ranking: List[OpriskScoreRankItem] = Field(
         default=[], description="个股评分排行：候选池为收益榜 + 胜率榜全部个股，A 股前 5 + 港股前 3"
     )

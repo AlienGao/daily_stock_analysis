@@ -5,7 +5,7 @@ import { Table, Tabs } from 'antd';
 import type { ColumnsType, SorterResult, SortOrder } from 'antd/es/table/interface';
 import { Loader2, RefreshCw, Search } from 'lucide-react';
 import { useSearchParams } from 'react-router-dom';
-import { AppPage, Button, EmptyState, IndicatorSignalIcons, INDICATOR_COLUMN_TITLE, TECH_SCORE_TOOLTIP } from '../components/common';
+import { AppPage, Button, EmptyState, IndicatorSignalIcons, INDICATOR_COLUMN_TITLE, TECH_SCORE_TOOLTIP, TechnicalScoreBadge } from '../components/common';
 import { CandlestickMiniChart } from '../components/charts/CandlestickMiniChart';
 import {
   hkStockApi,
@@ -845,15 +845,19 @@ const HkMonitorPage: React.FC = () => {
       width: 104,
       sorter: (a, b, sortOrder) => compareNullableScore(a.kdj_score, b.kdj_score, sortOrder),
       sortOrder: tableSort.columnKey === 'kdj_score' ? tableSort.order : null,
-      render: (v?: number | null) => {
+      render: (_v, record) => {
+        const v = record.kdj_score;
         if (v == null) return <span className="text-xs text-tertiary-text">--</span>;
         return (
-          <span
-            className="rounded px-1.5 py-0.5 font-mono text-sm font-semibold"
-            style={{ color: kdjScoreColor(v), background: 'rgba(255,255,255,0.06)' }}
-          >
-            {v}
-          </span>
+          <TechnicalScoreBadge
+            score={v}
+            parts={{
+              trend_score: record.trend_score,
+              opportunity_score: record.opportunity_score,
+              overheat_score: record.overheat_score,
+            }}
+            color={kdjScoreColor(v)}
+          />
         );
       },
     },

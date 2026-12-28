@@ -59,6 +59,9 @@ export type HkStockListItem = {
   indicator_signals?: StockIndicatorSignals | null;
   kdj_score?: number | null;
   kdj_rating?: string | null;
+  trend_score?: number | null;
+  opportunity_score?: number | null;
+  overheat_score?: number | null;
   top_a_index?: string | null;
   top_a_index_code?: string | null;
   top_a_index_corr?: number | null;

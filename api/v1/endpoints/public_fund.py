@@ -9,7 +9,7 @@ import threading
 import time
 from datetime import date, datetime, timedelta
 from functools import lru_cache
-from typing import Dict, List, Optional
+from typing import Any, Dict, List, Optional
 
 from fastapi import APIRouter, HTTPException, Query
 from pydantic import BaseModel
@@ -114,8 +114,11 @@ class PublicFundPortfolioTopItem(BaseModel):
     fund_count_change: Optional[int] = None  # 持仓基金数环比变化（个）
     rzye: Optional[float] = None  # 融资余额（元，最新交易日）
     rzye_change_pct: Optional[float] = None  # 较上一交易日涨跌（%）
-    kdj_score: Optional[int] = None  # 个股技术评分（MACD/RSI/KDJ/OBV/MA 加权 25/25/20/15/15）
+    kdj_score: Optional[int] = None  # 个股技术评分（80% KDJ机会分 + 20% 趋势确认 - 10% 过热）
     kdj_rating: Optional[str] = None  # 操作评级（积极参与/逢低布局/观望/谨慎防御）
+    trend_score: Optional[int] = None  # 趋势确认分 0-100
+    opportunity_score: Optional[int] = None  # KDJ 机会分 0-100
+    overheat_score: Optional[int] = None  # 过热风险分 0-100
     indicator_signals: Optional[StockIndicatorSignals] = None  # 5 指标信号（MACD/OBV/KDJ/RSI/MA）
     board_corr: Optional[float] = None  # 与所处板块指数近 120 日日收益相关系数
     board_index: Optional[str] = None  # 对应板块指数名称（如 创业板指 / 科创50）
@@ -219,8 +222,8 @@ _TOP_CACHE: dict = {}  # key: 报告期 ISO str → (时间戳, meta dict)
 _TOP_CACHE_TTL = 600  # 秒
 
 
-def _latest_stock_kdj_map() -> dict[str, tuple[int, str]]:
-    """个股最新技术评分/评级：code → (score, rating)。
+def _latest_stock_kdj_map() -> dict[str, dict[str, Any]]:
+    """个股最新技术评分/评级/分项：code → {score, rating, components}。
 
     每次请求现取（底层按 stock_kdj_daily 最新日期缓存，跨日自动失效），
     不写入标的 meta 缓存，避免评分更新后列表仍显示旧值。
@@ -230,7 +233,13 @@ def _latest_stock_kdj_map() -> dict[str, tuple[int, str]]:
         from src.stock_kdj import rating_of as _rating_of
         kdj_resp = get_stock_kdj_scores_latest()
         return {
-            item.code: (item.score, _rating_of(item.score))
+            item.code: {
+                "score": item.score,
+                "rating": _rating_of(item.score),
+                "trend_score": item.trend_score,
+                "opportunity_score": item.opportunity_score,
+                "overheat_score": item.overheat_score,
+            }
             for item in kdj_resp.items if item.score is not None
         }
     except Exception as exc:  # noqa: BLE001
@@ -578,8 +587,11 @@ def get_portfolio_top(
         risk = risk_map.get(bare_code)
         records.append({
             **rec,
-            "kdj_score": kdj[0] if kdj else None,
-            "kdj_rating": kdj[1] if kdj else None,
+            "kdj_score": kdj["score"] if kdj else None,
+            "kdj_rating": kdj["rating"] if kdj else None,
+            "trend_score": kdj["trend_score"] if kdj else None,
+            "opportunity_score": kdj["opportunity_score"] if kdj else None,
+            "overheat_score": kdj["overheat_score"] if kdj else None,
             "board_corr": corr[0] if corr else None,
             "board_index": corr[1] if corr else None,
             "risk_level": risk["level"] if risk else None,
@@ -599,7 +611,7 @@ def get_portfolio_top(
                 for c, n in session.query(ThsIndustryMap.stock_code, ThsIndustryMap.industry_name).all()
             }
         extra = 0
-        for bare_code, (score, rating) in kdj_map.items():
+        for bare_code, kdj in kdj_map.items():
             if bare_code in seen_codes:
                 continue
             risk = risk_map.get(bare_code)
@@ -619,8 +631,11 @@ def get_portfolio_top(
                 "fund_count_change": None,
                 "rzye": None,
                 "rzye_change_pct": None,
-                "kdj_score": score,
-                "kdj_rating": rating,
+                "kdj_score": kdj["score"],
+                "kdj_rating": kdj["rating"],
+                "trend_score": kdj["trend_score"],
+                "opportunity_score": kdj["opportunity_score"],
+                "overheat_score": kdj["overheat_score"],
                 "board_corr": None,
                 "board_index": None,
                 "risk_level": risk["level"] if risk else None,

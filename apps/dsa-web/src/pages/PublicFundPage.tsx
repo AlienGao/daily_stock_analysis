@@ -7,7 +7,7 @@ import type { ColumnsType } from 'antd/es/table';
 import { pinyin } from 'pinyin-pro';
 import { Brush, Legend, Line, LineChart, ReferenceDot, ReferenceLine, ResponsiveContainer, Tooltip, XAxis, YAxis } from 'recharts';
 import { Landmark, Loader2, RefreshCw, Search } from 'lucide-react';
-import { AppPage, Button, Card, EmptyState, IndicatorSignalIcons, INDICATOR_COLUMN_TITLE, TECH_SCORE_TOOLTIP } from '../components/common';
+import { AppPage, Button, Card, EmptyState, IndicatorSignalIcons, INDICATOR_COLUMN_TITLE, TECH_SCORE_TOOLTIP, TechnicalScoreBadge, TechnicalScorePartsInline } from '../components/common';
 import { CandlestickMiniChart } from '../components/charts/CandlestickMiniChart';
 import OpportunityRiskPanel from '../components/charts/OpportunityRiskPanel';
 import MarketRiskCurve from '../components/charts/MarketRiskCurve';
@@ -139,7 +139,7 @@ const marginDateLabel = (marginDate?: string | null) => {
   return s.length >= 8 ? `${s.slice(4, 6)}-${s.slice(6, 8)}` : '';
 };
 
-// ── 个股技术评分卡片（KDJ/MACD/RSI/OBV/MA 加权） ──
+// ── 个股技术评分卡片（机会/趋势确认/过热三分项） ──
 
 const STOCK_KDJ_CACHE_TTL = 5 * 60_000;
 const stockKdjCache = new Map<string, { resp: StockKdjResponse; ts: number }>();
@@ -186,6 +186,9 @@ const StockKdjScoreCard: React.FC<{ code: string; name?: string | null }> = ({ c
     date: p.date.slice(2),
     收盘: p.close,
     评分: p.score,
+    趋势确认: p.trend_score,
+    机会: p.opportunity_score,
+    过热: p.overheat_score,
     风险分位: p.risk_pct,
     机会分位: p.opp_pct,
     K: p.k,
@@ -201,7 +204,7 @@ const StockKdjScoreCard: React.FC<{ code: string; name?: string | null }> = ({ c
     <div className="rounded-lg border border-tertiary-text/20 px-3 py-2">
       <div className="mb-1 flex flex-wrap items-center justify-between gap-2">
         <span className="text-xs font-medium text-foreground" title={TECH_SCORE_TOOLTIP}>
-          个股技术评分{name ? ` · ${name}` : ''}（KDJ 20% + MACD 25% + RSI 25% + OBV 15% + MA 15%）
+          个股技术评分 v2{name ? ` · ${name}` : ''}（机会 80% + 趋势确认 20% − 过热扣分）
         </span>
         <div className="flex items-center gap-3 text-xs">
           <span>
@@ -235,6 +238,14 @@ const StockKdjScoreCard: React.FC<{ code: string; name?: string | null }> = ({ c
           </span>
         </div>
       </div>
+      <TechnicalScorePartsInline
+        parts={{
+          trend_score: data.trend_score ?? last?.trend_score,
+          opportunity_score: data.opportunity_score ?? last?.opportunity_score,
+          overheat_score: data.overheat_score ?? last?.overheat_score,
+        }}
+        className="mb-1"
+      />
       <ResponsiveContainer width="100%" height={150}>
         <LineChart data={chartData} margin={{ top: 4, right: 8, bottom: 0, left: 0 }}>
           <XAxis dataKey="date" tick={{ fontSize: 10 }} interval="preserveStartEnd" minTickGap={40} />
@@ -251,16 +262,19 @@ const StockKdjScoreCard: React.FC<{ code: string; name?: string | null }> = ({ c
                   <div style={{ fontWeight: 600, marginBottom: 4 }}>{label}</div>
                   {row['收盘'] != null && (
                     <div>收盘 <span style={{ color: '#38bdf8', fontWeight: 600 }}>{num(row['收盘'])}</span>
-                      {row['评分'] != null && <span style={{ color: '#94a3b8', fontSize: 11 }}>　评分 <span style={{ color: '#eab308' }}>{row['评分']}</span></span>}
+                      {row['评分'] != null && <span style={{ color: '#94a3b8', fontSize: 11 }}>{' '}评分 <span style={{ color: '#eab308' }}>{row['评分']}</span></span>}
                     </div>
                   )}
                   <div>风险分位 <span style={{ color: '#ef4444', fontWeight: 600 }}>{num(row['风险分位'], '', 1)}%</span>
-                    　机会分位 <span style={{ color: '#22c55e', fontWeight: 600 }}>{num(row['机会分位'], '', 1)}%</span></div>
+                    {' '}机会分位 <span style={{ color: '#22c55e', fontWeight: 600 }}>{num(row['机会分位'], '', 1)}%</span></div>
+                  <div>趋势确认 <span style={{ color: '#60a5fa', fontWeight: 600 }}>{row['趋势确认'] ?? '--'}</span>
+                    {' '}机会 <span style={{ color: '#22c55e', fontWeight: 600 }}>{row['机会'] ?? '--'}</span>
+                    {' '}过热 <span style={{ color: '#f97316', fontWeight: 600 }}>{row['过热'] ?? '--'}</span></div>
                   <div>K/D <span style={{ fontFamily: 'monospace' }}>{num(row.K, '', 1)} / {num(row.D, '', 1)}</span></div>
                   <div>乖离20 <span style={{ fontFamily: 'monospace' }}>{num(row.bias20, '%')}</span>
-                    　距60日高点 <span style={{ fontFamily: 'monospace' }}>{num(row.dist_high60, '%')}</span></div>
+                    {' '}距60日高点 <span style={{ fontFamily: 'monospace' }}>{num(row.dist_high60, '%')}</span></div>
                   <div>距60日低点 <span style={{ fontFamily: 'monospace' }}>{num(row.dist_low60, '%')}</span>
-                    　连涨/连跌 <span style={{ fontFamily: 'monospace' }}>{row.up_streak ?? 0} / {row.down_streak ?? 0}</span></div>
+                    {' '}连涨/连跌 <span style={{ fontFamily: 'monospace' }}>{row.up_streak ?? 0} / {row.down_streak ?? 0}</span></div>
                 </div>
               );
             }}
@@ -276,7 +290,7 @@ const StockKdjScoreCard: React.FC<{ code: string; name?: string | null }> = ({ c
         最新（{last?.date}）：评分 {data.score}（{data.rating}）· 风险分位 {last?.risk_pct?.toFixed(1) ?? '--'}% · 机会分位 {last?.opp_pct?.toFixed(1) ?? '--'}% ·
         {' '}K {last?.k?.toFixed(1) ?? '--'} / D {last?.d?.toFixed(1) ?? '--'} · 乖离20 {last?.bias20?.toFixed(2) ?? '--'}%
         {last?.down_streak ? ` · 连跌 ${last.down_streak} 天` : last?.up_streak ? ` · 连涨 ${last.up_streak} 天` : ''}
-        {' '}· 评分 = [50 +（机会分位 − 风险分位）÷ 2] × 20% + MACD条件×25% + RSI条件×25% + OBV条件×15% + MA条件×15%（条件满足记 100，否则 0）
+        {' '}· 评分 = 机会 {data.opportunity_score ?? '--'} ×80% + 趋势确认 {data.trend_score ?? '--'} ×20% − 过热 {data.overheat_score ?? '--'} ×10%
       </div>
     </div>
   );
@@ -428,16 +442,20 @@ const stockColumns = (marginDate?: string | null, onRiskClick?: (row: PublicFund
     align: 'center',
     sorter: () => 0, // 服务端排序（见 Table onChange）
     sortDirections: ['descend', 'ascend'] as ('descend' | 'ascend')[],
-    render: (v?: number | null) => {
+    render: (_v, row) => {
+      const v = row.kdj_score;
       if (v == null) return <span className="text-xs text-tertiary-text">--</span>;
       const color = v >= 70 ? '#22c55e' : v >= 50 ? '#eab308' : v >= 30 ? '#f97316' : '#ef4444';
       return (
-        <span
-          className="rounded px-1.5 py-0.5 font-mono text-sm font-semibold"
-          style={{ color, background: 'rgba(255,255,255,0.06)' }}
-        >
-          {v}
-        </span>
+        <TechnicalScoreBadge
+          score={v}
+          parts={{
+            trend_score: row.trend_score,
+            opportunity_score: row.opportunity_score,
+            overheat_score: row.overheat_score,
+          }}
+          color={color}
+        />
       );
     },
   },
@@ -1224,7 +1242,7 @@ const IndustryTrendChart: React.FC<{ industry: string }> = ({ industry }) => {
   );
 };
 
-// ── 行业技术评分卡片（KDJ 分位分与行业指数 MACD/RSI/OBV/MA 加权） ──
+// ── 行业技术评分卡片（KDJ 机会与行业指数趋势/过热三分项） ──
 
 const industryKdjCache = new Map<string, IndustryKdjResponse>();
 const industryKdjFullCache = new Map<string, IndustryKdjResponse>(); // days=750（近3年）
@@ -1315,6 +1333,9 @@ const IndustryKdjScoreCard: React.FC<{ industry: string; preloaded?: IndustryKdj
   const chartData = visible.map((p, i) => ({
     date: p.date.slice(2),
     评分: p.score,
+    趋势确认: p.trend_score,
+    机会: p.opportunity_score,
+    过热: p.overheat_score,
     风险值: allOver[startIdx + i],
     机会值: allUnder[startIdx + i],
     风险分位: p.over_pctile_1y,
@@ -1326,7 +1347,7 @@ const IndustryKdjScoreCard: React.FC<{ industry: string; preloaded?: IndustryKdj
     <div className="rounded-lg border border-tertiary-text/20 px-3 py-2">
       <div className="mb-1 flex flex-wrap items-center justify-between gap-2">
         <span className="text-xs font-medium text-foreground" title={TECH_SCORE_TOOLTIP}>
-          行业技术评分（成分股 {data.stock_n} 只 · KDJ 20% + MACD 25% + RSI 25% + OBV 15% + MA 15%）
+          行业技术评分 v2（成分股 {data.stock_n} 只 · 机会 80% + 趋势确认 20% − 过热扣分）
         </span>
         <div className="flex items-center gap-3 text-xs">
           <span>
@@ -1360,6 +1381,14 @@ const IndustryKdjScoreCard: React.FC<{ industry: string; preloaded?: IndustryKdj
           </span>
         </div>
       </div>
+      <TechnicalScorePartsInline
+        parts={{
+          trend_score: data.trend_score ?? last?.trend_score,
+          opportunity_score: data.opportunity_score ?? last?.opportunity_score,
+          overheat_score: data.overheat_score ?? last?.overheat_score,
+        }}
+        className="mb-1"
+      />
       <ResponsiveContainer width="100%" height={150}>
         <LineChart data={chartData} margin={{ top: 4, right: hasIdx ? 8 : 12, bottom: 0, left: 0 }}>
           <XAxis dataKey="date" tick={{ fontSize: 10 }} interval="preserveStartEnd" minTickGap={40} />
@@ -1396,6 +1425,9 @@ const IndustryKdjScoreCard: React.FC<{ industry: string; preloaded?: IndustryKdj
                   {row['机会值'] != null && (
                     <div>机会值 <span style={{ color: '#22c55e', fontWeight: 600 }}>{row['机会值'].toFixed(2)}%</span>{pctile(row['机会分位'])}</div>
                   )}
+                  <div>趋势确认 <span style={{ color: '#60a5fa', fontWeight: 600 }}>{row['趋势确认'] ?? '--'}</span>
+                    {' '}机会 <span style={{ color: '#22c55e', fontWeight: 600 }}>{row['机会'] ?? '--'}</span>
+                    {' '}过热 <span style={{ color: '#f97316', fontWeight: 600 }}>{row['过热'] ?? '--'}</span></div>
                   {row['行业指数'] != null && (
                     <div>
                       行业指数 <span style={{ color: '#fde68a', fontWeight: 600 }}>{Math.round(row['行业指数']).toLocaleString('zh-CN')}</span>
@@ -1419,7 +1451,7 @@ const IndustryKdjScoreCard: React.FC<{ industry: string; preloaded?: IndustryKdj
         最新（{last?.date}）：超买 {last?.over_pct?.toFixed(2) ?? '--'}%（{range === '3y' ? '近3年' : '近1年'} {last?.over_pctile_1y?.toFixed(1) ?? '--'}% 分位）·
         {' '}超卖 {last?.under_pct?.toFixed(2) ?? '--'}%（{range === '3y' ? '近3年' : '近1年'} {last?.under_pctile_1y?.toFixed(1) ?? '--'}% 分位）
         {last?.index_close != null && <> · 行业指数 {Math.round(last.index_close).toLocaleString('zh-CN')}{last?.index_pct_chg != null && <span style={{ color: (last.index_pct_chg ?? 0) >= 0 ? '#f87171' : '#4ade80' }}>（{(last.index_pct_chg ?? 0) >= 0 ? '+' : ''}{last.index_pct_chg!.toFixed(2)}%）</span>}</>}
-        {' '}· 评分 = [50 +（超卖分位 − 超买分位）÷ 2] × 20% + MACD条件×25% + RSI条件×25% + OBV条件×15% + MA条件×15%（条件满足记 100，否则 0）
+        {' '}· 评分 = 机会 {data.opportunity_score ?? '--'} ×80% + 趋势确认 {data.trend_score ?? '--'} ×20% − 过热 {data.overheat_score ?? '--'} ×10%
       </div>
     </div>
   );
@@ -5298,7 +5330,7 @@ const PublicFundPage: React.FC = () => {
   const industryKdjAllFetchedRef = useRef(false);
   const [stockKdjLatest, setStockKdjLatest] = useState<StockKdjLatestResponse | null>(null);
   const stockKdjLatestFetchedRef = useRef(false);
-  // 行业仓位「今日个股推荐」（评分≥70 且风险值环比↑、机会值环比↓；支持历史日期回看效果）
+  // 行业仓位「今日个股推荐」（机会/趋势/过热三分项 + 风险值环比↑、机会值环比↓；支持历史回看）
   const [stockKdjRecommend, setStockKdjRecommend] = useState<StockKdjRecommendResponse | null>(null);
   const stockKdjRecommendFetchedRef = useRef(false);
   const [recDate, setRecDate] = useState<string | null>(null); // null=今日推荐；否则为回看基准日
@@ -5518,7 +5550,7 @@ const PublicFundPage: React.FC = () => {
       .catch(() => {
         stockKdjLatestFetchedRef.current = false;
       });
-    // 当日个股推荐（评分≥70 且风险值环比↑、机会值环比↓）
+    // 当日个股推荐（新评分规则：评分≥60 + 趋势确认≥62 + 机会分≥50 + 过热<50 + 风险↑机会↓）
     stockKdjRecommendFetchedRef.current = true;
     void loadRecommend(null);
   }, [view, loadRecommend]);
@@ -5606,7 +5638,15 @@ const PublicFundPage: React.FC = () => {
         if (!it) return <span className="text-tertiary-text">--</span>;
         const c = it.score >= 70 ? '#22c55e' : it.score >= 50 ? '#eab308' : it.score >= 30 ? '#f97316' : '#ef4444';
         return (
-          <span className="font-mono text-sm font-bold" style={{ color: c }}>{it.score}</span>
+          <TechnicalScoreBadge
+            score={it.score}
+            parts={{
+              trend_score: it.trend_score,
+              opportunity_score: it.opportunity_score,
+              overheat_score: it.overheat_score,
+            }}
+            color={c}
+          />
         );
       },
     };
@@ -5665,8 +5705,20 @@ const PublicFundPage: React.FC = () => {
 
   // 个股 6 位代码 → 最新评分映射（行业展开个股列表用）
   const stockKdjLatestMap = useMemo(() => {
-    const m = new Map<string, { score: number | null; rating: string | null }>();
-    stockKdjLatest?.items.forEach((it) => m.set(it.code, { score: it.score, rating: it.rating }));
+    const m = new Map<string, {
+      score: number | null;
+      rating: string | null;
+      trend_score?: number | null;
+      opportunity_score?: number | null;
+      overheat_score?: number | null;
+    }>();
+    stockKdjLatest?.items.forEach((it) => m.set(it.code, {
+      score: it.score,
+      rating: it.rating,
+      trend_score: it.trend_score,
+      opportunity_score: it.opportunity_score,
+      overheat_score: it.overheat_score,
+    }));
     return m;
   }, [stockKdjLatest]);
 
@@ -5689,12 +5741,15 @@ const PublicFundPage: React.FC = () => {
         if (!it || it.score == null) return <span className="text-xs text-tertiary-text">--</span>;
         const c = it.score >= 70 ? '#22c55e' : it.score >= 50 ? '#eab308' : it.score >= 30 ? '#f97316' : '#ef4444';
         return (
-          <span
-            className="rounded px-1.5 py-0.5 font-mono text-sm font-semibold"
-            style={{ color: c, background: 'rgba(255,255,255,0.06)' }}
-          >
-            {it.score}
-          </span>
+          <TechnicalScoreBadge
+            score={it.score}
+            parts={{
+              trend_score: it.trend_score,
+              opportunity_score: it.opportunity_score,
+              overheat_score: it.overheat_score,
+            }}
+            color={c}
+          />
         );
       },
     };
@@ -6066,9 +6121,10 @@ const PublicFundPage: React.FC = () => {
             />
           ) : (
             <>
-              {/* 个股推荐：评分≥70 且风险值环比↑、机会值环比↓；支持历史日期回看效果 */}
+              {/* 个股推荐：机会/趋势/过热三分项 + 风险值环比↑、机会值环比↓；支持历史回看 */}
               {stockKdjRecommend && (() => {
                 const isReview = recDate != null; // 用户选择了回看日期
+                const isLegacyRule = (stockKdjRecommend.rule_version ?? 1) < 2;
                 const avgSince = stockKdjRecommend.items.length > 0
                   && stockKdjRecommend.items.every((x) => x.pct_since != null)
                   ? stockKdjRecommend.items.reduce((s, x) => s + (x.pct_since ?? 0), 0) / stockKdjRecommend.items.length
@@ -6079,7 +6135,10 @@ const PublicFundPage: React.FC = () => {
                     <div className="text-sm font-medium text-foreground">
                       {isReview ? `个股推荐回看 · ${stockKdjRecommend.anchor_date}` : '今日个股推荐'}
                       <span className="ml-2 text-[11px] font-normal text-tertiary-text">
-                        评级积极参与（评分≥70）· 风险值较上一交易日上升 · 机会值较上一交易日下降 · 浅红底=非基金持仓（最新报告期）
+                        {isLegacyRule
+                          ? '旧口径快照：评分≥70（旧公式）· 风险值较上一交易日上升 · 机会值较上一交易日下降'
+                          : '评分≥60 · 趋势确认≥62 · 机会分≥50 · 过热<50 · 风险值较上一交易日上升 · 机会值较上一交易日下降'}
+                        {' '}· 浅红底=非基金持仓（最新报告期）
                         {isReview && avgSince != null && (
                           <> · 推荐日 → <span className="font-mono">{stockKdjRecommend.latest_date}</span> 平均{' '}
                             <span className="font-mono font-semibold" style={{ color: avgSince >= 0 ? '#ef4444' : '#22c55e' }}>
@@ -6163,7 +6222,11 @@ const PublicFundPage: React.FC = () => {
                                       className="flex w-full items-center justify-between rounded px-1.5 py-0.5 text-xs transition-colors hover:bg-white/10"
                                       style={it.in_holdings === false ? { background: 'rgba(239,68,68,0.14)' } : undefined}
                                       title={
-                                        `${it.name ?? it.code}（${it.code}）${it.in_holdings === false ? '· 非基金持仓 ' : ''}· 评分 ${it.score} ${it.rating} · 风险值 ${it.risk_pct}（↑${it.risk_chg}）· 机会值 ${it.opp_pct}（↓${it.opp_chg}）`
+                                        `${it.name ?? it.code}（${it.code}）${it.in_holdings === false ? '· 非基金持仓 ' : ''}· 评分 ${it.score} ${it.rating}`
+                                        + (it.trend_score != null || it.opportunity_score != null || it.overheat_score != null
+                                          ? ` · 趋势确认 ${it.trend_score ?? '--'} / 机会 ${it.opportunity_score ?? '--'} / 过热 ${it.overheat_score ?? '--'}`
+                                          : '')
+                                        + ` · 风险值 ${it.risk_pct}（↑${it.risk_chg}）· 机会值 ${it.opp_pct}（↓${it.opp_chg}）`
                                         + (eff
                                           ? `\n推荐日收盘 ${it.close_rec} · 次日 ${it.pct_1d}% · 5日 ${it.pct_5d}% · 至今 ${it.pct_since}%`
                                           : '')

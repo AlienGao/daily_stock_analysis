@@ -545,6 +545,7 @@ class HkStockService:
                         })
                     kdj = kdj_score_by_code.get(_norm_hk_code(code))
                     signals = None
+                    score_inputs = None
                     try:
                         import pandas as _pd
                         from src.etf_flow_indicators import (
@@ -565,20 +566,44 @@ class HkStockService:
                             if _safe_float(getattr(bar, "close", None)) is not None
                         ]
                         if signal_rows:
-                            signals = compute_etf_flow_indicator_signals(_pd.DataFrame(signal_rows))
+                            signal_frame = _pd.DataFrame(signal_rows)
+                            signals = compute_etf_flow_indicator_signals(signal_frame)
                             entry["indicator_signals"] = {
                                 "date": _parse_yyyymmdd(latest_bar.trade_date).isoformat(),
                                 "items": build_indicator_signal_items(signals),
                             }
+                            from src.technical_score import (
+                                SCORE_INDICATOR_KEYS,
+                                compute_technical_metrics,
+                            )
+
+                            metrics = compute_technical_metrics(signal_frame)
+                            if not metrics.empty:
+                                last_metrics = metrics.iloc[-1]
+                                score_inputs = {
+                                    "flags": {
+                                        key: bool(last_metrics[key])
+                                        for key in SCORE_INDICATOR_KEYS
+                                    },
+                                    "trend_score": int(last_metrics["trend_score"]),
+                                    "overheat_score": int(last_metrics["overheat_score"]),
+                                }
                     except Exception as exc:  # noqa: BLE001
                         logger.debug("[HkStock] indicator signals %s failed: %s", code, exc)
                     if kdj:
                         from src.stock_kdj import rating_of as _rating_of
                         from src.technical_score import weighted_technical_score
 
-                        score = weighted_technical_score(kdj["score"], signals)
+                        score = weighted_technical_score(
+                            kdj["score"],
+                            score_inputs if score_inputs is not None else signals,
+                        )
                         entry["kdj_score"] = score
                         entry["kdj_rating"] = _rating_of(score)
+                        entry["opportunity_score"] = int(kdj["score"])
+                        if score_inputs is not None:
+                            entry["trend_score"] = score_inputs["trend_score"]
+                            entry["overheat_score"] = score_inputs["overheat_score"]
                     latest_bars_by_code[code] = entry
 
         corr_map = self._a_index_correlation_map(latest_trade_date or trade_date)
@@ -618,6 +643,9 @@ class HkStockService:
                         "indicator_signals",
                         "kdj_score",
                         "kdj_rating",
+                        "trend_score",
+                        "opportunity_score",
+                        "overheat_score",
                     ):
                         d[key] = bar_entry.get(key)
             elif latest_trade_date:
@@ -644,6 +672,9 @@ class HkStockService:
             d.setdefault("indicator_signals", None)
             d.setdefault("kdj_score", None)
             d.setdefault("kdj_rating", None)
+            d.setdefault("trend_score", None)
+            d.setdefault("opportunity_score", None)
+            d.setdefault("overheat_score", None)
             items.append(d)
 
         self._list_cache = {
