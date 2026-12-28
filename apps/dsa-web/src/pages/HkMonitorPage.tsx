@@ -860,6 +860,13 @@ const HkMonitorPage: React.FC = () => {
       ),
     },
     {
+      title: INDICATOR_COLUMN_TITLE,
+      key: 'indicator_signals',
+      align: 'center',
+      width: 98,
+      render: (_v, record) => <IndicatorSignalIcons signals={record.indicator_signals} />,
+    },
+    {
       title: datedColumnTitle('技术评分', kdjTradeDate, {
         titleAttr: TECH_SCORE_TOOLTIP,
       }),
@@ -897,13 +904,6 @@ const HkMonitorPage: React.FC = () => {
         if (!v) return <span className="text-xs text-tertiary-text">--</span>;
         return <span className="whitespace-nowrap text-xs font-medium" style={{ color: kdjRatingColor(v) }}>{v}</span>;
       },
-    },
-    {
-      title: INDICATOR_COLUMN_TITLE,
-      key: 'indicator_signals',
-      align: 'center',
-      width: 98,
-      render: (_v, record) => <IndicatorSignalIcons signals={record.indicator_signals} />,
     },
     // {
     //   title: (

@@ -135,6 +135,9 @@ class PublicFundPortfolioTopResponse(BaseModel):
     report_date: str
     prev_report_date: Optional[str] = None  # 环比对比的上期报告期
     margin_date: Optional[str] = None  # 融资余额数据日（最新交易日）
+    stock_score_date: Optional[str] = None  # 个股技术评分日（含盘中临时评分）
+    stock_score_intraday: bool = False  # 评分是否为盘中实时行情临时计算
+    stock_score_as_of: Optional[str] = None  # 盘中临时评分的实时行情快照时间
     total_rows: int  # 报告期 A 股持仓明细总行数（不含港股）
     total_symbols: int  # 报告期 A 股个股总数（分页 total，不含港股）
     page: int = 1
@@ -223,29 +226,39 @@ _TOP_CACHE: dict = {}  # key: 报告期 ISO str → (时间戳, meta dict)
 _TOP_CACHE_TTL = 600  # 秒
 
 
-def _latest_stock_kdj_map() -> dict[str, dict[str, Any]]:
-    """个股最新技术评分/评级/分项：code → {score, rating, components}。
+def _latest_stock_kdj_snapshot(
+    include_intraday: bool = False,
+) -> tuple[dict[str, dict[str, Any]], dict[str, Any]]:
+    """个股最新技术评分/评级/分项，以及评分日/盘中快照信息。
 
     每次请求现取（底层按 stock_kdj_daily 最新日期缓存，跨日自动失效），
     不写入标的 meta 缓存，避免评分更新后列表仍显示旧值。
+    include_intraday=true 时优先使用当日实时行情的盘中临时评分；
+    无临时的标的保留代码但清空评分字段，避免全市场股票池缩水。
     """
+    meta: dict[str, Any] = {"date": None, "intraday": False, "as_of": None}
     try:
         from api.v1.endpoints.market import get_stock_kdj_scores_latest
-        from src.stock_kdj import rating_of as _rating_of
-        kdj_resp = get_stock_kdj_scores_latest()
-        return {
+        kdj_resp = get_stock_kdj_scores_latest(include_intraday=include_intraday)
+        score_map = {
             item.code: {
                 "score": item.score,
-                "rating": _rating_of(item.score),
+                "rating": item.rating,
                 "trend_score": item.trend_score,
                 "opportunity_score": item.opportunity_score,
                 "overheat_score": item.overheat_score,
             }
-            for item in kdj_resp.items if item.score is not None
+            for item in kdj_resp.items
         }
+        meta = {
+            "date": kdj_resp.latest_date,
+            "intraday": bool(kdj_resp.is_intraday),
+            "as_of": kdj_resp.as_of,
+        }
+        return score_map, meta
     except Exception as exc:  # noqa: BLE001
         logger.warning("个股技术评分读取失败（不影响持仓列表）: %s", exc)
-        return {}
+        return {}, meta
 
 
 def _is_hk_stock_symbol(symbol: Any) -> bool:
@@ -594,7 +607,7 @@ def get_portfolio_top(
     total_rows = meta["total_rows"]
     total_symbols = meta["total_symbols"]
     # 现取最新技术评分/评级并拷贝记录（排序/过滤不污染 meta 缓存）
-    kdj_map = _latest_stock_kdj_map()
+    kdj_map, stock_score_meta = _latest_stock_kdj_snapshot(include_intraday=True)
     corr_map = _board_correlation_map()
     risk_map = _risk_tag_map()
     records = []
@@ -721,6 +734,9 @@ def get_portfolio_top(
         report_date=report_date_str,
         prev_report_date=prev_date_str,
         margin_date=margin_date,
+        stock_score_date=stock_score_meta["date"],
+        stock_score_intraday=bool(stock_score_meta["intraday"]),
+        stock_score_as_of=stock_score_meta["as_of"],
         total_rows=total_rows,
         # 搜索/风险筛选时以匹配数作为分页 total，避免翻页总页数与实际不符
         total_symbols=matched_symbols if (kw or risk_level) else total_symbols,

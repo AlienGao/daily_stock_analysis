@@ -6,7 +6,7 @@ from __future__ import annotations
 import logging
 from datetime import date
 import threading
-from typing import Any, Optional
+from typing import Any, NamedTuple, Optional
 
 from fastapi import APIRouter, HTTPException, Query
 from sqlalchemy import bindparam, text
@@ -2251,6 +2251,7 @@ def get_industry_kdj_all(
 
 _STOCK_KDJ_CACHE: dict = {}  # key: (code, days, latest) → (时间戳, StockKdjResponse)
 _STOCK_KDJ_LATEST_CACHE: dict = {}  # key: latest → (时间戳, StockKdjLatestResponse)
+_STOCK_KDJ_LATEST_INTRADAY_CACHE: dict = {}  # key: (latest, 实时日期, 快照时间) → (时间戳, StockKdjLatestResponse)
 _STOCK_KDJ_CACHE_TTL = 1800
 _STOCK_KDJ_PCT_WINDOW = 250  # 分位窗口（交易日，近1年）
 _RECOMMEND_RULE_VERSION = 2
@@ -2554,6 +2555,214 @@ def _load_stock_indicator_signals(db, code: str, end_date: str) -> Optional[Stoc
         return None
 
 
+class _AShareIntradaySnapshot(NamedTuple):
+    trade_date: str
+    official_date: str
+    as_of: Optional[str]
+    bars: Any
+
+
+def _a_share_today_iso() -> str:
+    """A 股当前自然日（Asia/Shanghai，YYYY-MM-DD）。"""
+    from src.core.trading_calendar import get_market_now
+
+    return get_market_now("cn").date().isoformat()
+
+
+def _a_share_intraday_snapshot(db) -> Optional[_AShareIntradaySnapshot]:
+    """读取今日 A 股实时快照；仅当实时日线晚于已完成日线时返回。
+
+    实时快照只用于盘中临时评分，不写入 stock_daily / stock_kdj_daily。
+    停牌、无成交（volume<=0）或 OHLC 无效的标的不会进入临时评分。
+    """
+    import pandas as _pd
+
+    today = _a_share_today_iso()
+
+    def _iso_date(value: Any) -> str:
+        digits = "".join(ch for ch in str(value) if ch.isdigit())[:8]
+        if len(digits) == 8:
+            return f"{digits[:4]}-{digits[4:6]}-{digits[6:]}"
+        return str(value)[:10]
+
+    with db.get_session() as session:
+        conn = session.connection()
+        latest_daily_raw = conn.execute(text(
+            "SELECT MAX(date) FROM stock_daily WHERE code NOT LIKE '%.%'"
+        )).scalar()
+        latest_rt_raw = conn.execute(text("SELECT MAX(trade_date) FROM realtime_spot")).scalar()
+        if not latest_daily_raw or not latest_rt_raw:
+            session.commit()
+            return None
+        official_date = _iso_date(latest_daily_raw)
+        rt_date = _iso_date(latest_rt_raw)
+        if rt_date != today or rt_date <= official_date:
+            session.commit()
+            return None
+        bars = _pd.read_sql(
+            text("""
+                SELECT code, open_price AS open, high, low, price AS close, volume
+                FROM realtime_spot
+                WHERE trade_date = :d
+                  AND code NOT LIKE '%.%'
+                  AND open_price > 0 AND high > 0 AND low > 0 AND price > 0
+                  AND volume > 0
+            """),
+            conn,
+            params={"d": latest_rt_raw},
+        )
+        as_of = conn.execute(
+            text("SELECT MAX(updated_at) FROM realtime_spot WHERE trade_date = :d"),
+            {"d": latest_rt_raw},
+        ).scalar()
+        session.commit()
+
+    if bars.empty:
+        return None
+    bars["code"] = bars["code"].astype(str).str.strip()
+    bars = bars[bars["code"].str.fullmatch(r"\d{6}", na=False)].copy()
+    if bars.empty:
+        return None
+    bars["date"] = rt_date
+    return _AShareIntradaySnapshot(
+        trade_date=rt_date,
+        official_date=official_date,
+        as_of=str(as_of) if as_of is not None else None,
+        bars=bars,
+    )
+
+
+def _load_recent_a_daily_bars(
+    db, end_date: str, *, code: Optional[str] = None, limit: int = 180
+):
+    """取截至 end_date 的最近 N 根 A 股日线（供当日临时 KDJ/指标延展）。"""
+    import pandas as _pd
+    from datetime import timedelta as _td
+
+    start = (date.fromisoformat(str(end_date)) - _td(days=420)).isoformat()
+    params: dict[str, Any] = {"start": start, "end": str(end_date), "limit": limit}
+    code_filter = ""
+    if code:
+        params["code"] = str(code)
+        code_filter = "\n              AND code = :code"
+    sql = text(f"""
+        SELECT code, date, close, high, low, volume
+        FROM (
+            SELECT code, date, close, high, low, volume,
+                   ROW_NUMBER() OVER (PARTITION BY code ORDER BY date DESC) AS rn
+            FROM stock_daily
+            WHERE code NOT LIKE '%.%'
+              AND date >= :start AND date <= :end
+              AND close > 0 AND high > 0 AND low > 0
+              {code_filter}
+        ) t
+        WHERE rn <= :limit
+        ORDER BY code, date
+    """)
+    with db.get_session() as session:
+        df = _pd.read_sql(sql, session.connection(), params=params)
+        session.commit()
+    return df
+
+
+def _compute_intraday_signal_inputs(
+    db,
+    snapshot: _AShareIntradaySnapshot,
+    *,
+    code: Optional[str] = None,
+):
+    """用截至上一完整交易日的日线 + 今日实时价，计算今日临时 KDJ 行与趋势输入。"""
+    import pandas as _pd
+
+    from src.stock_kdj import compute_stock_kdj_signals_from_frame
+    from src.technical_score import latest_technical_score_inputs_batch
+
+    bars = snapshot.bars
+    if code is not None:
+        bars = bars[bars["code"].astype(str) == str(code)]
+    if bars.empty:
+        return _pd.DataFrame(), {}
+    raw = _load_recent_a_daily_bars(db, snapshot.official_date, code=str(code) if code else None)
+    if raw.empty:
+        return _pd.DataFrame(), {}
+    raw = raw.copy()
+    raw["code"] = raw["code"].astype(str).str.strip()
+    raw["date"] = raw["date"].astype(str).str[:10]
+    bar_codes = set(bars["code"].astype(str))
+    raw = raw[raw["code"].isin(bar_codes)]
+    if raw.empty:
+        return _pd.DataFrame(), {}
+    today = bars[["code", "date", "close", "high", "low", "volume"]].copy()
+    today["code"] = today["code"].astype(str)
+    today["date"] = snapshot.trade_date
+    full = _pd.concat(
+        [raw[["code", "date", "close", "high", "low", "volume"]], today],
+        ignore_index=True,
+    )
+    full = (
+        full.drop_duplicates(["code", "date"], keep="last")
+        .sort_values(["code", "date"])
+        .reset_index(drop=True)
+    )
+    signals = compute_stock_kdj_signals_from_frame(
+        full[["code", "date", "close", "high", "low"]]
+    )
+    if signals.empty:
+        return _pd.DataFrame(), {}
+    signals["date"] = signals["date"].astype(str).str[:10]
+    today_signals = signals[signals["date"] == snapshot.trade_date].copy()
+    if today_signals.empty:
+        return today_signals, {}
+    inputs = latest_technical_score_inputs_batch(full[["code", "date", "close", "volume"]])
+    today_codes = set(today_signals["code"].astype(str))
+    inputs = {str(k): v for k, v in inputs.items() if str(k) in today_codes}
+    return today_signals, inputs
+
+
+def _stock_kdj_latest_items(tail, score_inputs: dict) -> list[StockKdjLatestItem]:
+    """对每只股票近 250 个交易日窗口取最新分位，组装批量评分行。"""
+    from src.stock_kdj import rating_of
+    from src.technical_score import weighted_technical_score
+
+    if tail.empty:
+        return []
+    work = tail.copy()
+    for col in ("k", "bias20", "dist_high60", "up_streak", "dist_low60", "down_streak"):
+        work[f"_p_{col}"] = work.groupby("code", sort=False)[col].rank(pct=True) * 100
+    last = work.groupby("code", sort=False).tail(1).set_index("code")
+
+    def _ok(v) -> bool:
+        return v is not None and v == v
+
+    items: list[StockKdjLatestItem] = []
+    for code, row in last.iterrows():
+        kp = row["_p_k"]
+        if not _ok(kp):
+            continue
+        bp, dp, up = row["_p_bias20"], row["_p_dist_high60"], row["_p_up_streak"]
+        lp, dsp = row["_p_dist_low60"], row["_p_down_streak"]
+        vals_r = [p for p in (kp, bp, dp, up) if _ok(p)]
+        vals_o = [p for p in ((100 - kp), (100 - lp) if _ok(lp) else None, dsp) if _ok(p)]
+        if not vals_r or not vals_o:
+            continue
+        risk = round(sum(vals_r) / len(vals_r), 1)
+        opp = round(sum(vals_o) / len(vals_o), 1)
+        base_score = int(max(0, min(100, round(50 + (opp - risk) / 2))))
+        inputs = score_inputs.get(str(code))
+        score = weighted_technical_score(base_score, inputs)
+        items.append(StockKdjLatestItem(
+            code=str(code),
+            score=score,
+            trend_score=inputs["trend_score"] if inputs else None,
+            opportunity_score=base_score,
+            overheat_score=inputs["overheat_score"] if inputs else None,
+            risk_pct=risk,
+            opp_pct=opp,
+            rating=rating_of(score),
+        ))
+    return items
+
+
 def _stock_kdj_incremental(db) -> str:
     """确保 stock_kdj_daily 补到 stock_daily 最新交易日，返回表内最新日期。
 
@@ -2648,19 +2857,12 @@ def _stock_kdj_incremental(db) -> str:
     if n:
         _STOCK_KDJ_CACHE.clear()
         _STOCK_KDJ_LATEST_CACHE.clear()
+        _STOCK_KDJ_LATEST_INTRADAY_CACHE.clear()
     return latest_str
 
 
-@router.get(
-    "/stock-kdj-score",
-    response_model=StockKdjResponse,
-    responses={404: {"model": ErrorResponse}, 500: {"model": ErrorResponse}},
-    summary="个股技术评分（机会 80% + 趋势确认 20% - 过热扣分）",
-)
-def get_stock_kdj_score(
-    code: str = Query(..., min_length=5, max_length=12, description="个股代码，支持 000001 / 000001.SZ"),
-    days: int = Query(250, ge=30, le=750, description="返回序列长度（交易日）"),
-) -> StockKdjResponse:
+def _get_stock_kdj_score_official(code: str, days: int) -> StockKdjResponse:
+    """单只个股最新完整交易日评分（官方日线口径，带缓存）。"""
     import math as _math
     import time as _time
 
@@ -2786,36 +2988,154 @@ def get_stock_kdj_score(
     return resp
 
 
-@router.get(
-    "/stock-kdj-scores-latest",
-    response_model=StockKdjLatestResponse,
-    responses={500: {"model": ErrorResponse}},
-    summary="全市场个股技术评分（最新日批量，个股全量列表用）",
-)
-def get_stock_kdj_scores_latest() -> StockKdjLatestResponse:
-    import time as _time
+def _get_stock_kdj_score_intraday(
+    db,
+    official: StockKdjResponse,
+    snapshot: _AShareIntradaySnapshot,
+    days: int,
+) -> Optional[StockKdjResponse]:
+    """给单只个股官方评分序列追加今日盘中临时点。"""
+    import math as _math
 
     import pandas as _pd
 
-    from src.stock_kdj import _PCT_MIN, market_state_of, rating_of
-    from src.storage import DatabaseManager
+    from src.stock_kdj import add_pctiles_and_score, market_state_of, rating_of
     from src.technical_score import weighted_technical_score
 
-    db = DatabaseManager()
-    latest_str = _stock_kdj_incremental(db)
+    code = official.code
+    today_signals, score_inputs = _compute_intraday_signal_inputs(db, snapshot, code=code)
+    if today_signals.empty:
+        return None
+    today_row = today_signals.iloc[-1]
+
+    with db.get_session() as session:
+        conn = session.connection()
+        hist = _pd.read_sql(
+            text("""
+                SELECT date, k, bias20, dist_high60, dist_low60, up_streak, down_streak
+                FROM stock_kdj_daily
+                WHERE code = :c AND date < :e
+                ORDER BY date DESC LIMIT 250
+            """),
+            conn,
+            params={"c": code, "e": snapshot.trade_date},
+        )
+        session.commit()
+    if hist.empty:
+        return None
+    hist["date"] = hist["date"].astype(str).str[:10]
+    cols = ["date", "k", "bias20", "dist_high60", "dist_low60", "up_streak", "down_streak"]
+    today_hist = _pd.DataFrame([{col: today_row[col] for col in cols}])
+    today_hist["date"] = snapshot.trade_date
+    combined = _pd.concat([hist[cols], today_hist], ignore_index=True)
+    combined = combined.drop_duplicates("date", keep="last").sort_values("date")
+    scored = add_pctiles_and_score(combined, window=_STOCK_KDJ_PCT_WINDOW)
+    if scored.empty or _pd.isna(scored.iloc[-1]["score"]):
+        return None
+    last_scored = scored.iloc[-1]
+    risk_pct = round(float(last_scored["risk_pct"]), 1)
+    opp_pct = round(float(last_scored["opp_pct"]), 1)
+    base_score = int(round(float(last_scored["score"])))
+
+    inputs = score_inputs.get(code)
+    score = weighted_technical_score(base_score, inputs)
+
+    def _v(v) -> float | None:
+        try:
+            fv = float(v)
+        except (TypeError, ValueError):
+            return None
+        return round(fv, 2) if _math.isfinite(fv) else None
+
+    def _i(v) -> int | None:
+        try:
+            return int(v)
+        except (TypeError, ValueError):
+            return None
+
+    point = StockKdjPoint(
+        date=snapshot.trade_date,
+        close=_v(today_row["close"]),
+        score=score,
+        trend_score=inputs["trend_score"] if inputs else None,
+        opportunity_score=base_score,
+        overheat_score=inputs["overheat_score"] if inputs else None,
+        risk_pct=risk_pct,
+        opp_pct=opp_pct,
+        k=_v(today_row["k"]),
+        d=_v(today_row["d"]),
+        j=_v(today_row["j"]),
+        bias20=_v(today_row["bias20"]),
+        dist_high60=_v(today_row["dist_high60"]),
+        dist_low60=_v(today_row["dist_low60"]),
+        up_streak=_i(today_row["up_streak"]),
+        down_streak=_i(today_row["down_streak"]),
+    )
+    points = [pt for pt in official.points if pt.date < snapshot.trade_date]
+    points.append(point)
+    if len(points) > days:
+        points = points[-days:]
+    return official.model_copy(update={
+        "latest_date": snapshot.trade_date,
+        "score": score,
+        "trend_score": point.trend_score,
+        "opportunity_score": base_score,
+        "overheat_score": point.overheat_score,
+        "risk_pct": risk_pct,
+        "opp_pct": opp_pct,
+        "market_state": market_state_of(risk_pct),
+        "rating": rating_of(score),
+        "points": points,
+        "is_intraday": True,
+        "as_of": snapshot.as_of,
+    })
+
+
+@router.get(
+    "/stock-kdj-score",
+    response_model=StockKdjResponse,
+    responses={404: {"model": ErrorResponse}, 500: {"model": ErrorResponse}},
+    summary="个股技术评分（机会 80% + 趋势确认 20% - 过热扣分）",
+)
+def get_stock_kdj_score(
+    code: str = Query(..., min_length=5, max_length=12, description="个股代码，支持 000001 / 000001.SZ"),
+    days: int = Query(250, ge=30, le=750, description="返回序列长度（交易日）"),
+    include_intraday: bool = False,
+) -> StockKdjResponse:
+    official = _get_stock_kdj_score_official(code, days)
+    if not include_intraday:
+        return official
+    try:
+        from src.storage import DatabaseManager
+
+        db = DatabaseManager()
+        snapshot = _a_share_intraday_snapshot(db)
+        if snapshot is None:
+            return official
+        intraday = _get_stock_kdj_score_intraday(db, official, snapshot, days)
+        return intraday or official
+    except Exception as exc:
+        logger.warning("Intraday score unavailable for %s, using daily bars: %s", code, exc)
+        return official
+
+
+def _get_stock_kdj_scores_latest_official(db, latest_str: str) -> StockKdjLatestResponse:
+    """全市场最新完整交易日评分（官方日线口径，带缓存）。"""
+    import time as _time
+    from datetime import timedelta as _timedelta
+
+    import pandas as _pd
 
     cached = _STOCK_KDJ_LATEST_CACHE.get(latest_str)
     if cached is not None and _time.time() - cached[0] < _STOCK_KDJ_CACHE_TTL:
         return cached[1]
 
     # 窗口起点：近 250 交易日（约 400 自然日，多取无害）
-    from datetime import timedelta as _timedelta
     cutoff = (date.fromisoformat(latest_str) - _timedelta(days=430)).isoformat()
-
     with db.get_session() as session:
         conn = session.connection()
         df = _pd.read_sql(
-            text(f"""
+            text("""
                 SELECT code, date, k, bias20, dist_high60, dist_low60, up_streak, down_streak
                 FROM stock_kdj_daily WHERE date >= :ws ORDER BY code, date
             """),
@@ -2824,53 +3144,118 @@ def get_stock_kdj_scores_latest() -> StockKdjLatestResponse:
         )
         session.commit()
     if df.empty:
-        raise HTTPException(status_code=500, detail={"error": "internal_error", "message": "stock_kdj_daily 无数据"})
-
+        raise HTTPException(
+            status_code=500,
+            detail={"error": "internal_error", "message": "stock_kdj_daily 无数据"},
+        )
     df = df.sort_values(["code", "date"])
     tail = df.groupby("code", sort=False).tail(_STOCK_KDJ_PCT_WINDOW)
     score_inputs = _load_stock_score_inputs(db, latest_str)
-
-    # 窗口内组内分位（rank average / n，与 latest_day_pctiles 中点法一致），
-    # 再取每股最后一行即为最新日分位
-    for col in ("k", "bias20", "dist_high60", "up_streak", "dist_low60", "down_streak"):
-        tail[f"_p_{col}"] = tail.groupby("code", sort=False)[col].rank(pct=True) * 100
-    last = tail.groupby("code", sort=False).tail(1).set_index("code")
-
-    items: list[StockKdjLatestItem] = []
-    for code, row in last.iterrows():
-        kp = row["_p_k"]
-        if kp is None or kp != kp:
-            continue
-        bp, dp, up = row["_p_bias20"], row["_p_dist_high60"], row["_p_up_streak"]
-        lp, dsp = row["_p_dist_low60"], row["_p_down_streak"]
-
-        def _ok(v) -> bool:
-            return v is not None and v == v
-
-        vals_r = [p for p in (kp, bp, dp, up) if _ok(p)]
-        vals_o = [p for p in ((100 - kp), (100 - lp) if _ok(lp) else None, dsp) if _ok(p)]
-        if not vals_r or not vals_o:
-            continue
-        risk = round(sum(vals_r) / len(vals_r), 1)
-        opp = round(sum(vals_o) / len(vals_o), 1)
-        base_score = int(max(0, min(100, round(50 + (opp - risk) / 2))))
-        inputs = score_inputs.get(str(code))
-        score = weighted_technical_score(base_score, inputs)
-        items.append(StockKdjLatestItem(
-            code=code,
-            score=score,
-            trend_score=inputs["trend_score"] if inputs else None,
-            opportunity_score=base_score,
-            overheat_score=inputs["overheat_score"] if inputs else None,
-            risk_pct=risk,
-            opp_pct=opp,
-            rating=rating_of(score),
-        ))
-
+    items = _stock_kdj_latest_items(tail, score_inputs)
     resp = StockKdjLatestResponse(latest_date=latest_str, total=len(items), items=items)
     _STOCK_KDJ_LATEST_CACHE.clear()
     _STOCK_KDJ_LATEST_CACHE[latest_str] = (_time.time(), resp)
     return resp
+
+
+def _get_stock_kdj_scores_latest_intraday(
+    db,
+    latest_str: str,
+    official: StockKdjLatestResponse,
+    snapshot: _AShareIntradaySnapshot,
+) -> Optional[StockKdjLatestResponse]:
+    """用今日实时快照延展 KDJ，返回临时评分；保留官方评分代码全集避免全市场缺行。"""
+    import time as _time
+    from datetime import timedelta as _timedelta
+
+    import pandas as _pd
+
+    cache_key = (latest_str, snapshot.trade_date, snapshot.as_of or "")
+    cached = _STOCK_KDJ_LATEST_INTRADAY_CACHE.get(cache_key)
+    if cached is not None and _time.time() - cached[0] < _STOCK_KDJ_CACHE_TTL:
+        return cached[1]
+
+    today_signals, score_inputs = _compute_intraday_signal_inputs(db, snapshot)
+    if today_signals.empty:
+        return None
+    today_codes = set(today_signals["code"].astype(str))
+
+    cutoff = (date.fromisoformat(snapshot.official_date) - _timedelta(days=430)).isoformat()
+    with db.get_session() as session:
+        conn = session.connection()
+        hist = _pd.read_sql(
+            text("""
+                SELECT code, date, k, bias20, dist_high60, dist_low60, up_streak, down_streak
+                FROM stock_kdj_daily WHERE date >= :ws ORDER BY code, date
+            """),
+            conn,
+            params={"ws": cutoff},
+        )
+        session.commit()
+    if hist.empty:
+        return None
+    hist = hist[hist["code"].astype(str).isin(today_codes)].copy()
+    if hist.empty:
+        return None
+    hist["date"] = hist["date"].astype(str).str[:10]
+    today_signals["date"] = snapshot.trade_date
+    signal_cols = [
+        "code", "date", "k", "bias20", "dist_high60", "dist_low60", "up_streak", "down_streak"
+    ]
+    combined = _pd.concat([hist[signal_cols], today_signals[signal_cols]], ignore_index=True)
+    combined = (
+        combined.drop_duplicates(["code", "date"], keep="last")
+        .sort_values(["code", "date"])
+        .reset_index(drop=True)
+    )
+    tail = combined.groupby("code", sort=False).tail(_STOCK_KDJ_PCT_WINDOW)
+    items = _stock_kdj_latest_items(tail, score_inputs)
+    if not items:
+        return None
+
+    provisional = {item.code: item for item in items}
+    merged: list[StockKdjLatestItem] = []
+    for item in official.items:
+        merged.append(provisional.pop(item.code, None) or StockKdjLatestItem(code=item.code))
+    merged.extend(provisional.values())
+
+    resp = StockKdjLatestResponse(
+        latest_date=snapshot.trade_date,
+        total=sum(1 for item in merged if item.score is not None),
+        items=merged,
+        is_intraday=True,
+        as_of=snapshot.as_of,
+    )
+    _STOCK_KDJ_LATEST_INTRADAY_CACHE.clear()
+    _STOCK_KDJ_LATEST_INTRADAY_CACHE[cache_key] = (_time.time(), resp)
+    return resp
+
+
+@router.get(
+    "/stock-kdj-scores-latest",
+    response_model=StockKdjLatestResponse,
+    responses={500: {"model": ErrorResponse}},
+    summary="全市场个股技术评分（最新日批量，个股全量列表用）",
+)
+def get_stock_kdj_scores_latest(
+    include_intraday: bool = False,
+) -> StockKdjLatestResponse:
+    from src.storage import DatabaseManager
+
+    db = DatabaseManager()
+    latest_str = _stock_kdj_incremental(db)
+    official = _get_stock_kdj_scores_latest_official(db, latest_str)
+    if not include_intraday:
+        return official
+    try:
+        snapshot = _a_share_intraday_snapshot(db)
+        if snapshot is None:
+            return official
+        intraday = _get_stock_kdj_scores_latest_intraday(db, latest_str, official, snapshot)
+        return intraday or official
+    except Exception as exc:
+        logger.warning("Intraday A-share scores unavailable, using daily bars: %s", exc)
+        return official
 
 
 _STOCK_KDJ_RECOMMEND_CACHE: dict = {}  # key: latest → (时间戳, StockKdjRecommendResponse)

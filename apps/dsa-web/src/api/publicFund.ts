@@ -61,6 +61,9 @@ export type PublicFundPortfolioTopResponse = {
   report_date: string;
   prev_report_date?: string | null;
   margin_date?: string | null; // 融资余额数据日（最新交易日）
+  stock_score_date?: string | null; // 个股技术评分日（含盘中临时评分）
+  stock_score_intraday?: boolean; // 评分是否按盘中实时行情临时计算
+  stock_score_as_of?: string | null; // 盘中临时评分的实时行情快照时间
   total_rows: number;
   total_symbols: number;
   page: number;
@@ -875,11 +878,17 @@ export type StockKdjResponse = {
   rating: string;
   points: StockKdjPoint[];
   indicator_signals?: StockIndicatorSignals | null;
+  is_intraday?: boolean; // 最新点是否为盘中实时行情临时评分
+  as_of?: string | null; // 临时评分对应的行情快照时间
 };
 
-export async function fetchStockKdjScore(code: string, days = 750): Promise<StockKdjResponse> {
+export async function fetchStockKdjScore(
+  code: string,
+  days = 750,
+  includeIntraday = false,
+): Promise<StockKdjResponse> {
   const resp = await apiClient.get<StockKdjResponse>('/api/v1/market/stock-kdj-score', {
-    params: { code, days },
+    params: { code, days, ...(includeIntraday ? { include_intraday: true } : {}) },
     timeout: 120_000,
   });
   return resp.data;
@@ -899,6 +908,8 @@ export type StockKdjLatestResponse = {
   latest_date: string;
   total: number;
   items: StockKdjLatestItem[];
+  is_intraday?: boolean;
+  as_of?: string | null;
 };
 
 export async function fetchStockKdjScoresLatest(): Promise<StockKdjLatestResponse> {

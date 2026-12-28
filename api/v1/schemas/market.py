@@ -826,6 +826,8 @@ class StockKdjResponse(BaseModel):
     rating: str  # 操作评级
     points: List[StockKdjPoint]
     indicator_signals: Optional[StockIndicatorSignals] = None
+    is_intraday: bool = False  # 最新点是否为盘中实时行情临时评分
+    as_of: Optional[str] = None  # 临时评分对应的行情快照时间
 
 
 class StockKdjLatestItem(BaseModel):
@@ -843,6 +845,8 @@ class StockKdjLatestResponse(BaseModel):
     latest_date: str
     total: int  # 参与评分个股数
     items: List[StockKdjLatestItem]
+    is_intraday: bool = False  # 是否为盘中实时行情临时评分
+    as_of: Optional[str] = None  # 临时评分对应的行情快照时间
 
 
 class StockKdjRecommendItem(BaseModel):

@@ -99,7 +99,12 @@ def _setup_db(tmp_path, monkeypatch):
     monkeypatch.setattr(public_fund, "DatabaseManager", lambda: _FakeDB(engine))
     monkeypatch.setattr(public_fund, "_latest_margin_maps", lambda session: (None, {}, {}))
     monkeypatch.setattr(public_fund, "_resolve_stock_name", lambda symbol: names.get(symbol))
-    monkeypatch.setattr(public_fund, "_latest_stock_kdj_map", lambda: kdj)
+    score_meta = {"date": "2026-09-30", "intraday": False, "as_of": None}
+    monkeypatch.setattr(
+        public_fund,
+        "_latest_stock_kdj_snapshot",
+        lambda include_intraday=False: (kdj, score_meta),
+    )
     monkeypatch.setattr(public_fund, "_board_correlation_map", lambda: {})
     monkeypatch.setattr(public_fund, "_risk_tag_map", lambda: {})
     monkeypatch.setattr(market_endpoint, "load_stock_indicator_signals_batch", lambda db, codes: {})
@@ -130,6 +135,8 @@ def test_holdings_view_excludes_hk_but_keeps_counts_consistent(tmp_path, monkeyp
     # 4 条 A 股持仓明细（600519 两只基金）→ 3 只个股；3 条港股记录均不展示。
     assert resp.total_rows == 4
     assert resp.total_symbols == 3
+    assert resp.stock_score_date == "2026-09-30"
+    assert resp.stock_score_intraday is False
     assert [item.symbol for item in resp.items] == ["600519.SH", "000001.SZ", "000700.SZ"]
     assert all(not public_fund._is_hk_stock_symbol(item.symbol) for item in resp.items)
 

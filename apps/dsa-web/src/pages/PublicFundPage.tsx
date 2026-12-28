@@ -150,6 +150,13 @@ const marginDateLabel = (marginDate?: string | null) => {
   return s.length >= 8 ? `${s.slice(4, 6)}-${s.slice(6, 8)}` : '';
 };
 
+// 实时行情快照时间（后端返回的 updated_at 可能是 ISO 或 "YYYY-MM-DD HH:MM:SS"）
+const scoreSnapshotTime = (raw?: string | null): string | null => {
+  if (!raw) return null;
+  const m = /[ T](\d{2}):(\d{2})/.exec(raw);
+  return m ? `${m[1]}:${m[2]}` : null;
+};
+
 // ── 个股技术评分卡片（机会/趋势确认/过热三分项） ──
 
 const STOCK_KDJ_CACHE_TTL = 5 * 60_000;
@@ -163,9 +170,10 @@ const StockKdjScoreCard: React.FC<{ code: string; name?: string | null }> = ({ c
 
   useEffect(() => {
     const hit = stockKdjCache.get(code);
-    if (hit && Date.now() - hit.ts < STOCK_KDJ_CACHE_TTL) return;
+    const cacheTtl = hit?.resp.is_intraday ? 60_000 : STOCK_KDJ_CACHE_TTL;
+    if (hit && Date.now() - hit.ts < cacheTtl) return;
     let alive = true;
-    fetchStockKdjScore(code, 750)
+    fetchStockKdjScore(code, 750, true)
       .then((resp) => {
         if (!alive) return;
         stockKdjCache.set(code, { resp, ts: Date.now() });
@@ -180,6 +188,29 @@ const StockKdjScoreCard: React.FC<{ code: string; name?: string | null }> = ({ c
     };
   }, [code]);
 
+  // 盘中临时评分在评分卡展开期间持续刷新；正式日线入库后响应 is_intraday=false，自动停止
+  useEffect(() => {
+    if (!data?.is_intraday) return;
+    let alive = true;
+    const timer = window.setInterval(() => {
+      if (document.visibilityState !== 'visible') return;
+      fetchStockKdjScore(code, 750, true)
+        .then((resp) => {
+          if (!alive) return;
+          stockKdjCache.set(code, { resp, ts: Date.now() });
+          setError(null);
+          setData(resp);
+        })
+        .catch(() => {
+          // 保留上一快照，避免临时刷新失败把已展示的评分卡清空
+        });
+    }, 60_000);
+    return () => {
+      alive = false;
+      window.clearInterval(timer);
+    };
+  }, [code, data?.is_intraday]);
+
   if (error) return <div className="px-1 py-2 text-xs text-secondary-text">个股技术评分加载失败：{error}</div>;
   if (!data) {
     return (
@@ -192,6 +223,9 @@ const StockKdjScoreCard: React.FC<{ code: string; name?: string | null }> = ({ c
 
   const last = data.points[data.points.length - 1];
   const scoreColor = data.score >= 70 ? '#22c55e' : data.score >= 50 ? '#eab308' : data.score >= 30 ? '#f97316' : '#ef4444';
+  const intradayLabel = data.is_intraday
+    ? ` 盘中临时${data.as_of ? ` · 快照 ${scoreSnapshotTime(data.as_of) ?? data.as_of}` : ''}`
+    : '';
   const visible = data.points.slice(-rangeN);
   const chartData = visible.map((p) => ({
     date: p.date.slice(2),
@@ -216,6 +250,14 @@ const StockKdjScoreCard: React.FC<{ code: string; name?: string | null }> = ({ c
       <div className="mb-1 flex flex-wrap items-center justify-between gap-2">
         <span className="text-xs font-medium text-foreground" title={TECH_SCORE_TOOLTIP}>
           个股技术评分 v2{name ? ` · ${name}` : ''}（机会 80% + 趋势确认 20% − 过热扣分）
+          {data.is_intraday && (
+            <span
+              className="ml-2 rounded border border-amber-400/30 bg-amber-400/10 px-1.5 py-0.5 text-[10px] font-normal text-amber-300"
+              title={`按实时行情临时计算${data.as_of ? `（快照 ${data.as_of}）` : ''}，收盘后切换为正式日线`}
+            >
+              盘中临时
+            </span>
+          )}
         </span>
         <div className="flex items-center gap-3 text-xs">
           <span>
@@ -298,7 +340,7 @@ const StockKdjScoreCard: React.FC<{ code: string; name?: string | null }> = ({ c
         </LineChart>
       </ResponsiveContainer>
       <div className="mt-1 text-[10px] text-tertiary-text">
-        最新（{last?.date}）：评分 {data.score}（{data.rating}）· 风险分位 {last?.risk_pct?.toFixed(1) ?? '--'}% · 机会分位 {last?.opp_pct?.toFixed(1) ?? '--'}% ·
+        最新（{last?.date}{intradayLabel}）：评分 {data.score}（{data.rating}）· 风险分位 {last?.risk_pct?.toFixed(1) ?? '--'}% · 机会分位 {last?.opp_pct?.toFixed(1) ?? '--'}% ·
         {' '}K {last?.k?.toFixed(1) ?? '--'} / D {last?.d?.toFixed(1) ?? '--'} · 乖离20 {last?.bias20?.toFixed(2) ?? '--'}%
         {last?.down_streak ? ` · 连跌 ${last.down_streak} 天` : last?.up_streak ? ` · 连涨 ${last.up_streak} 天` : ''}
         {' '}· 评分 = 机会 {data.opportunity_score ?? '--'} ×80% + 趋势确认 {data.trend_score ?? '--'} ×20% − 过热 {data.overheat_score ?? '--'} ×10%
@@ -415,7 +457,11 @@ function RiskAnnouncementModal({ req, onClose }: { req: { code: string; name?: s
   );
 }
 
-const stockColumns = (marginDate?: string | null, onRiskClick?: (row: PublicFundPortfolioTopItem) => void): ColumnsType<PublicFundPortfolioTopItem> => [
+const stockColumns = (
+  marginDate?: string | null,
+  onRiskClick?: (row: PublicFundPortfolioTopItem) => void,
+  scoreDate?: string | null,
+): ColumnsType<PublicFundPortfolioTopItem> => [
   {
     title: '#',
     dataIndex: 'rank',
@@ -461,10 +507,19 @@ const stockColumns = (marginDate?: string | null, onRiskClick?: (row: PublicFund
     render: (_v, row) => <IndicatorSignalIcons signals={row.indicator_signals} />,
   },
   {
-    title: <span title={TECH_SCORE_TOOLTIP}>技术评分</span>,
+    title: (
+      <div className="flex flex-col items-center leading-tight" title={TECH_SCORE_TOOLTIP}>
+        <span className="whitespace-nowrap">技术评分</span>
+        {scoreDate ? (
+          <span className="mt-0.5 whitespace-nowrap font-mono text-[10px] font-normal leading-none text-tertiary-text">
+            {scoreDate}
+          </span>
+        ) : null}
+      </div>
+    ),
     dataIndex: 'kdj_score',
     key: 'kdj_score',
-    width: 85,
+    width: 102,
     align: 'center',
     sorter: () => 0, // 服务端排序（见 Table onChange）
     sortDirections: ['descend', 'ascend'] as ('descend' | 'ascend')[],
@@ -576,16 +631,6 @@ const stockColumns = (marginDate?: string | null, onRiskClick?: (row: PublicFund
   //   sortDirections: ['descend', 'ascend'] as ('descend' | 'ascend')[],
   //   render: (v?: number | null) => <ChangeText value={v} unit="count" />,
   // },
-  {
-    title: '市值环比',
-    dataIndex: 'mkv_change_pct',
-    key: 'mkv_change_pct',
-    width: 90,
-    align: 'center',
-    sorter: () => 0,
-    sortDirections: ['descend', 'ascend'] as ('descend' | 'ascend')[],
-    render: (v?: number | null) => <ChangeText value={v} />,
-  },
   // {
   //   title: '占比环比',
   //   dataIndex: 'share_change_pp',
@@ -646,6 +691,16 @@ const stockColumns = (marginDate?: string | null, onRiskClick?: (row: PublicFund
     render: (mkv: number) => (
       <span className="font-mono text-sm font-medium text-foreground">{fmtYi(mkv)}</span>
     ),
+  },
+  {
+    title: '市值环比',
+    dataIndex: 'mkv_change_pct',
+    key: 'mkv_change_pct',
+    width: 90,
+    align: 'center',
+    sorter: () => 0,
+    sortDirections: ['descend', 'ascend'] as ('descend' | 'ascend')[],
+    render: (v?: number | null) => <ChangeText value={v} />,
   },
   {
     title: '所属行业',
@@ -6521,9 +6576,27 @@ const PublicFundPage: React.FC = () => {
                 size="small"
               />
             </div>
+            {data.stock_score_intraday && (
+              <div className="flex flex-wrap items-center gap-2 text-[11px] text-tertiary-text">
+                <span className="rounded border border-amber-400/30 bg-amber-400/10 px-1.5 py-0.5 text-amber-300">
+                  盘中临时
+                </span>
+                <span>
+                  技术评分按实时行情临时计算
+                  {data.stock_score_as_of
+                    ? `（快照 ${scoreSnapshotTime(data.stock_score_as_of) ?? data.stock_score_as_of}）`
+                    : ''}
+                  ，收盘后自动切换为正式日线
+                </span>
+              </div>
+            )}
             <Table<PublicFundPortfolioTopItem>
               rowKey="symbol"
-              columns={stockColumns(data.margin_date, (row) => setRiskModalReq({ code: row.symbol.split('.')[0], name: row.name }))}
+              columns={stockColumns(
+                data.margin_date,
+                (row) => setRiskModalReq({ code: row.symbol.split('.')[0], name: row.name }),
+                data.stock_score_date,
+              )}
               dataSource={data.items}
               size="small"
               loading={isLoading}
