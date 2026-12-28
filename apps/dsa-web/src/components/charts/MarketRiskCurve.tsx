@@ -233,7 +233,7 @@ const MarketRiskCurve: React.FC = () => {
           let html = `<div style="font-weight:600;margin-bottom:4px">${arr[0]?.name ?? ''}</div>`;
           for (const q of arr) {
             if (q.seriesName === '风控值') html += row('风控值', RISK_COLOR, `${q.value!.toFixed(2)}（${rankStr(rr)}${deltaHtml(dR, ' 分')}）`);
-            else if (q.seriesName === '跑赢市场家数占比') html += row('跑赢市场家数占比', OUT_COLOR, `${q.value!.toFixed(2)}%（${rankStr(oo)}${deltaHtml(dO, '%')}）`);
+            else if (q.seriesName === '跑赢市场家数占比') html += row('跑赢市场家数占比', OUT_COLOR, `${q.value!.toFixed(2)}%（${rankStr(oo)}${deltaHtml(dO, ' 个百分点')}）`);
             else if (q.seriesName === '上证指数') {
               const pct = p?.sh_pct;
               const pctHtml = pct != null
@@ -423,7 +423,7 @@ const MarketRiskCurve: React.FC = () => {
                         style={{ color: deltaColor(dayDelta.outDelta[lastIdx]) }}
                         title="与上一交易日比较（单位：百分点）"
                       >
-                        ，较上日 {deltaStr(dayDelta.outDelta[lastIdx])}%
+                        ，较上日 {deltaStr(dayDelta.outDelta[lastIdx])} 个百分点
                       </span>
                     )}
                     ）

@@ -467,6 +467,8 @@ describe('机会风险个股评分排行抽屉', () => {
     expect(view.getAllByText('趋势/机会/过热').length).toBeGreaterThanOrEqual(2);
     expect(view.getAllByText('上一交易日评分').length).toBeGreaterThanOrEqual(2);
     expect(view.getAllByText('评分变化').length).toBeGreaterThanOrEqual(2);
+    expect(view.getAllByText('A股 2026-12-25').length).toBeGreaterThanOrEqual(2);
+    expect(view.getAllByText('港股 2026-12-28').length).toBeGreaterThanOrEqual(2);
     expect(view.getAllByText('分数分位').length).toBeGreaterThanOrEqual(2);
     expect(view.getAllByText('近1年分位').length).toBeGreaterThanOrEqual(2);
     expect(view.queryByText('全市场')).not.toBeInTheDocument();

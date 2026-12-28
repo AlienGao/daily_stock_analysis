@@ -325,10 +325,10 @@ def test_index_risk_curve_excludes_bse_suffix_and_partial_latest_date(tmp_path, 
                 "INSERT INTO index_daily VALUES ('000001.SH', :d, 3000, 2900, :cl)"
             ), {"d": d.replace("-", ""), "cl": 3000.0 + i})
         conn.execute(text(
-            "CREATE TABLE stock_adj_factor(code TEXT, trade_date TEXT, adj_factor REAL)"
+            "CREATE TABLE stock_adj_factor(code TEXT, trade_date TEXT, adj_factor REAL, created_at TEXT)"
         ))
         conn.execute(text(
-            "CREATE TABLE stock_daily(code TEXT, date TEXT, close REAL, high REAL, low REAL)"
+            "CREATE TABLE stock_daily(code TEXT, date TEXT, close REAL, high REAL, low REAL, updated_at TEXT)"
         ))
         for code, start_px, end_px in (
             ("600000", 10.0, 30.0),       # 沪深 A 股，上涨
@@ -341,8 +341,11 @@ def test_index_risk_curve_excludes_bse_suffix_and_partial_latest_date(tmp_path, 
                 # 最后一交易日仅为盘中残缺数据：只保留一只上涨的沪深 A 股与北交所
                 if d == dates[-1] and code not in ("600000", "920001"):
                     continue
-                conn.execute(text("INSERT INTO stock_daily VALUES (:c, :d, :cl, 0, 0)"), {
-                    "c": code, "d": d, "cl": px,
+                conn.execute(text(
+                    "INSERT INTO stock_daily(code, date, close, high, low, updated_at) "
+                    "VALUES (:c, :d, :cl, 0, 0, :u)"
+                ), {
+                    "c": code, "d": d, "cl": px, "u": "2023-07-14 18:00:00",
                 })
 
     monkeypatch.setattr(storage, "DatabaseManager", lambda: _FakeDB(engine))
@@ -360,6 +363,66 @@ def test_index_risk_curve_excludes_bse_suffix_and_partial_latest_date(tmp_path, 
     # 残缺末日不应按单只上涨股算出 100%，应沿用前一完整交易日
     assert last.risk == prev.risk
     assert last.risk != 100.0
+
+
+def test_index_risk_curve_invalidates_cache_when_adj_factors_arrive(tmp_path, monkeypatch):
+    """日线已落库但当日复权因子晚到时，不能沿用缺少复权因子的中间结果。"""
+    engine = create_engine(f"sqlite:///{tmp_path / 'irc-adj-cache.db'}")
+    dates = pd.bdate_range("2023-06-01", periods=30).strftime("%Y-%m-%d").tolist()
+    with engine.begin() as conn:
+        conn.execute(text(
+            "CREATE TABLE index_daily(ts_code TEXT, trade_date TEXT, high REAL, low REAL, close REAL)"
+        ))
+        conn.execute(text(
+            "INSERT INTO index_daily VALUES ('000001.SH', '20190101', 3000, 2900, 2950)"
+        ))
+        for i, d in enumerate(dates):
+            conn.execute(text(
+                "INSERT INTO index_daily VALUES ('000001.SH', :d, 3000, 2900, :cl)"
+            ), {"d": d.replace("-", ""), "cl": 3000.0 + i})
+        conn.execute(text(
+            "CREATE TABLE stock_adj_factor(code TEXT, trade_date TEXT, adj_factor REAL, created_at TEXT)"
+        ))
+        conn.execute(text(
+            "CREATE TABLE stock_daily(code TEXT, date TEXT, close REAL, high REAL, low REAL, updated_at TEXT)"
+        ))
+        for code in ("600000", "000001", "300001"):
+            for d in dates:
+                conn.execute(text(
+                    "INSERT INTO stock_daily(code, date, close, high, low, updated_at) "
+                    "VALUES (:c, :d, 10, 0, 0, :u)"
+                ), {"c": code, "d": d, "u": "2023-07-14 18:00:00"})
+                if d != dates[-1]:
+                    conn.execute(text(
+                        "INSERT INTO stock_adj_factor VALUES (:c, :d, 1.0, :u)"
+                    ), {"c": code, "d": d, "u": "2023-07-14 18:00:00"})
+
+    monkeypatch.setattr(storage, "DatabaseManager", lambda: _FakeDB(engine))
+    monkeypatch.setattr(market_endpoint, "_IRC_OUT_MIN_SAMPLE", 3)
+    _clear_market_caches()
+    try:
+        before = market_endpoint.get_index_risk_curve()
+        assert before.points[-1].outperform == 0.0
+
+        # 模拟盘后先落个股日线、随后才补齐当日复权因子；股票数与更新时间均未变化
+        with engine.begin() as conn:
+            conn.execute(text(
+                "INSERT INTO stock_adj_factor VALUES "
+                "('600000', :d, 1.5, :u), ('000001', :d, 1.5, :u), ('300001', :d, 1.5, :u)"
+            ), {"d": dates[-1], "u": "2023-07-14 20:00:00"})
+        arrived = market_endpoint.get_index_risk_curve()
+        assert arrived.points[-1].outperform == 100.0
+
+        # 同数量、仅修订复权因子值和时间戳时，也必须失效重算
+        with engine.begin() as conn:
+            conn.execute(text(
+                "UPDATE stock_adj_factor SET adj_factor=1.0, created_at=:u "
+                "WHERE trade_date=:d"
+            ), {"d": dates[-1], "u": "2023-07-14 22:00:00"})
+        revised = market_endpoint.get_index_risk_curve()
+        assert revised.points[-1].outperform == 0.0
+    finally:
+        _clear_market_caches()
 
 
 def test_kdj_history_start_covers_2020():

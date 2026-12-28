@@ -3847,10 +3847,10 @@ def get_stock_kdj_recommend(
 
 # ---------- 市场风控曲线（指数级风控值 + 20日跑赢上证个股占比；口径与 scripts/proto_risk_score.py 校准一致） ----------
 
-_IRC_CACHE: dict = {}  # key: 指数最新交易日 → (时间戳, IndexRiskCurveResponse)
+_IRC_CACHE: dict = {}  # key: 指数最新交易日 + 个股/复权因子指纹 → (时间戳, IndexRiskCurveResponse)
 _IRC_CACHE_TTL = 600  # 秒
-_IRC_STOCK_M: dict = {}  # 黄线中间结果缓存：key = stock_daily 最新日期 → DataFrame(date, stock_r)，与指数无关
-_IRC_MACD_KS: dict = {}  # 红线成分缓存：key = stock_daily 最新日期 → 全市场 MACD 金叉占比/DIF>0占比 DataFrame
+_IRC_STOCK_M: dict = {}  # 黄线中间结果缓存：key = 个股数据指纹 → DataFrame(date, stock_r)，与指数无关
+_IRC_MACD_KS: dict = {}  # 红线成分缓存：key = 个股数据指纹 → 全市场 MACD 金叉占比/DIF>0占比 DataFrame
 # 红线参数 v6（2026-12-23：红线改为全市场 MACD 金叉占比原始值。
 # 依据：参考看板 5 张截图验证——2026 窗口像素提取全曲线 corr 0.965 / MAE 4.5；
 # 5 个 tooltip 零误差锚点（2025-05-09=81.7、2025-05-19=76.4、2026-12-16=90.58、
@@ -3860,6 +3860,7 @@ _IRC_MACD_KS: dict = {}  # 红线成分缓存：key = stock_daily 最新日期 �
 # 起点前推至 2023-06：ewm 预热约 100 交易日，保证 3 年展示窗口（2023-12 起）全程收敛。
 _IRC_MACD_START = "2023-06-01"  # MACD 聚合计算起点（ewm 收敛预热，覆盖 3 年展示窗口）
 _IRC_OUT_WIN = 20      # 黄线：跑赢指数的收益窗口（交易日）
+_IRC_OUT_MIN_SAMPLE = 1000  # 黄线：有效样本股票数下限
 _IRC_INDEX_START = "20190101"  # 指数历史加载起点（百分位窗口预热 → 2020 年中起红线完整）
 _IRC_STOCK_START = "2023-01-01"  # 个股数据加载起点（2023 起全市场完整覆盖；2022-12 仅作 KDJ 预热，更早样本 <1000 无效）
 _IRC_RISK_NOTE = (
@@ -3869,7 +3870,7 @@ _IRC_RISK_NOTE = (
 )
 _IRC_OUT_NOTE = (
     f"跑赢市场家数占比（%）：过去{_IRC_OUT_WIN}个交易日累计收益跑赢上证指数的个股占A股全市场比例"
-    "（沪深 A 股，不含北交所、港股；有效样本≥1000 只）。越高=普涨行情赚钱效应好；越低=只有少数权重股拉指数"
+    f"（沪深 A 股，不含北交所、港股；有效样本≥{_IRC_OUT_MIN_SAMPLE} 只）。越高=普涨行情赚钱效应好；越低=只有少数权重股拉指数"
 )
 
 
@@ -3962,17 +3963,28 @@ def get_index_risk_curve() -> IndexRiskCurveResponse:
     # 指数交易日历：用于剔除 stock_daily 中非交易日的回填残留（节假日仅个位数/几百只个股的假行），
     # 避免污染 MACD ewm 与 20 日收益递推；不改数据库
     cal = set(idx["date"])
-    # 缓存 key 同时含指数最新日、个股最新日及最新日已落库股票数：个股晚同步或同日分批
-    # 补齐时 key 变化立即重建，避免返回缺最新日/盘中残缺快照的旧响应
+    # 缓存 key 同时含指数最新日、个股最新日/数量/更新时间，以及当日复权因子的数量/更新时间：
+    # 个股或复权因子晚同步、同日分批补齐或修订时 key 变化立即重建，避免旧中间结果继续产出错误的跑赢占比
+    smax_str = ""
+    adj_row = None
     with db.get_session() as session:
         conn = session.connection()
         smax_row = conn.execute(text(
-            f"SELECT date, COUNT(*) FROM stock_daily WHERE {stock_filter} "
+            f"SELECT date, COUNT(*), MAX(updated_at) FROM stock_daily WHERE {stock_filter} "
             f"AND date = (SELECT MAX(date) FROM stock_daily WHERE {stock_filter})"
         )).fetchone()
+        smax_str = str(smax_row[0]) if smax_row and smax_row[0] else ""
+        if smax_str:
+            adj_row = conn.execute(text(
+                "SELECT COUNT(*), MAX(created_at) FROM stock_adj_factor "
+                f"WHERE trade_date = :d AND {stock_filter}"
+            ), {"d": smax_str}).fetchone()
         session.commit()
-    smax_str = str(smax_row[0]) if smax_row and smax_row[0] else ""
-    smax_key = f"{smax_str}:{int(smax_row[1] or 0) if smax_row else 0}"
+    smax_count = int(smax_row[1] or 0) if smax_row else 0
+    smax_updated = str(smax_row[2] or "") if smax_row else ""
+    adj_count = int(adj_row[0] or 0) if adj_row else 0
+    adj_updated = str(adj_row[1] or "") if adj_row else ""
+    smax_key = f"{smax_str}:{smax_count}:{smax_updated}:{adj_count}:{adj_updated}"
     cache_key = f"{latest_str}:{smax_key}"
     cached = _IRC_CACHE.get(cache_key)
     if cached is not None and _time.time() - cached[0] < _IRC_CACHE_TTL:
@@ -3980,7 +3992,7 @@ def get_index_risk_curve() -> IndexRiskCurveResponse:
 
     close = idx["close"].astype(float)
 
-    # ── 黄线与红线共用：个股数据中间结果（stock_daily 最新日期 + 当日股票数为缓存 key） ──
+    # ── 黄线与红线共用：个股数据中间结果（以个股/复权因子指纹为缓存 key） ──
     stock_n_latest = 0
     outperform_by_date: dict[str, float] = {}
     m = _IRC_STOCK_M.get(smax_key)
@@ -4031,7 +4043,7 @@ def get_index_risk_curve() -> IndexRiskCurveResponse:
         n_cnt = d_ok.value_counts()
         # 剔除数据覆盖不全的脏日子（回填残留仅个位数股票）
         ratio = (m["stock_r"] > idx_r)[cmp_ok].groupby(d_ok).mean() * 100
-        valid = n_cnt >= 1000
+        valid = n_cnt >= _IRC_OUT_MIN_SAMPLE
         ratio = ratio[valid]
         if valid.any() and len(ratio.index) > 0:
             stock_n_latest = int(n_cnt[ratio.index[-1]])

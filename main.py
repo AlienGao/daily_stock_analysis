@@ -3145,18 +3145,10 @@ def main(argv: Optional[List[str]] = None) -> int:
             except Exception as exc:
                 logger.warning("行业两融余额数据更新失败: %s", exc)
 
-            # ── 个股公告增量回填（断点续传：progress.end >= 今日 的跳过，其余从上次 end+1 补到今日） ──
-            logger.info("更新个股公告数据（stock_announcement 增量）…")
-            try:
-                import scripts.fetch_stock_announcements as _ann_mod
-                old_argv_ann = list(_sys.argv)
-                _sys.argv = ['fetch_stock_announcements.py', '--workers', '6', '--rate', '6']
-                _ann_mod.main()
-                _sys.argv = old_argv_ann
-            except Exception as exc:
-                logger.warning("个股公告数据更新失败: %s", exc)
+            # ── 个股公告增量回填已剥离：改由独立脚本 scripts/sync_stock_announcements.py 在交易日 12:00 定时执行，
+            #    本流程晚间的风险标签重算依赖其当日已入库的公告数据（断点续传：progress.end >= 今日 的跳过） ──
 
-            # ── 个股风险标签增量重算（今日新增公告涉及的个股，公告回填之后执行） ──
+            # ── 个股风险标签增量重算（今日新增公告涉及的个股，公告由 12:00 定时任务先行回填） ──
             logger.info("重算个股风险标签（今日增量）…")
             try:
                 import scripts.compute_risk_tags as _risk_mod

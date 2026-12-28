@@ -1562,6 +1562,8 @@ const OpportunityRiskPanel: React.FC<{
   const scorePercentileOf = (row: OpriskScoreRankRow): number | null => (
     scorePercentiles[`${row.fav.market}:${row.fav.code}`] ?? null
   );
+  const scoreDateA = formatScoreDate(opriskRankings?.score_date_a);
+  const scoreDateHk = formatScoreDate(opriskRankings?.score_date_hk);
 
   const scoreDrawerColumns = [
     stockColumn(
@@ -1578,7 +1580,7 @@ const OpportunityRiskPanel: React.FC<{
     {
       title: '上一交易日评分',
       align: 'right' as const,
-      width: 104,
+      width: 112,
       render: (_: unknown, r: OpriskScoreRankRow) => (
         <span className="font-mono">{r.previous_score ?? '--'}</span>
       ),
@@ -1598,10 +1600,23 @@ const OpportunityRiskPanel: React.FC<{
       },
     },
     {
-      title: '评分',
+      title: (
+        <div
+          className="flex flex-col items-center leading-tight"
+          title={`评分日期：A 股 ${scoreDateA ?? '--'} · 港股 ${scoreDateHk ?? '--'}`}
+        >
+          <span className="whitespace-nowrap">评分</span>
+          <span className="mt-0.5 whitespace-nowrap font-mono text-[10px] font-normal leading-none text-tertiary-text">
+            A股 {scoreDateA ?? '--'}
+          </span>
+          <span className="mt-0.5 whitespace-nowrap font-mono text-[10px] font-normal leading-none text-tertiary-text">
+            港股 {scoreDateHk ?? '--'}
+          </span>
+        </div>
+      ),
       dataIndex: 'score',
       align: 'center' as const,
-      width: 72,
+      width: 112,
       sorter: (a: OpriskScoreRankRow, b: OpriskScoreRankRow) => a.score - b.score,
       defaultSortOrder: 'descend' as const,
       showSorterTooltip: false,
@@ -2417,7 +2432,7 @@ const OpportunityRiskPanel: React.FC<{
           <div className="text-[11px] leading-4 text-tertiary-text">
             个股范围 =「上升段累计收益排行」收益榜 + 胜率榜全部个股（去重）；A 股评分取「个股全量」技术评分，
             港股评分取「港股通监控」技术评分（机会 80% + 趋势确认 20% − 过热扣分）。
-            评分日：A 股 {formatScoreDate(opriskRankings?.score_date_a) ?? '--'} · 港股 {formatScoreDate(opriskRankings?.score_date_hk) ?? '--'}。
+            评分日：A 股 {scoreDateA ?? '--'} · 港股 {scoreDateHk ?? '--'}。
             按当前评分与各自上一交易日评分比较：评分上升、评分下降分别列示，评分持平、无当前评分或无上一交易日评分的不列入；两张表均默认按当前评分从高到低排列。
             「分数分位」按机会风险主图当前选择的时间范围（手动缩放后按可视区间）内该股全部有效历史评分计算，并列值取中位秩；切换主图区间会重算，无有效样本显示 --。
           </div>

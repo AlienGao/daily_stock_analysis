@@ -8,6 +8,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 > Release notes are generated from merged PRs and archived here by version. For the published notes, see [GitHub Releases](https://github.com/ZhuLinsen/daily_stock_analysis/releases).
 
 ## [Unreleased]
+- [修复] 市场风控曲线「跑赢市场家数占比」误用缺少当日复权因子的缓存：将个股最新更新时间及当日复权因子数量/更新时间纳入缓存指纹，复权因子晚到或同日修订时自动重算；环比差值单位由 `%` 改为“个百分点”
+- [改进] 机会风险「个股评分排行」的「评分」列头下方展示 A 股、港股各自的评分日期，例如 A股 2026-12-25 / 港股 2026-12-28，随排行快照评分日同步
 - [改进] 机会风险「个股评分排行」的「分数分位」列支持表头排序：首次点击按分位降序、再次按升序、第三次恢复评分降序，搜索条件与排序同时生效
 - [改进] 机会风险「个股评分排行」抽屉新增个股搜索框，支持按股票代码、名称、拼音全拼和拼音首字母即时筛选评分上升/下降两张表，并显示命中数/原数量与无结果提示
 - [改进] 机会风险「个股评分排行」抽屉新增「分数分位」列：按主图当前所选时间范围（手动缩放后为可视区间）内该股全部有效历史评分计算 mid-rank 百分比，切换区间同步更新；评分排行快照同时保存候选股逐日评分历史，旧快照首次查询分位时自动补算并缓存，新增 `GET /api/v1/market/oprisk-score-percentiles` 按外部日期区间查询
