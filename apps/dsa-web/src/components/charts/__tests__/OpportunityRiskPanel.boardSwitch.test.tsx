@@ -771,6 +771,111 @@ describe('机会风险主图 tooltip 当日评分', () => {
       expect(html).toContain('机会值（超卖占比）');
     });
   });
+
+  it('评分百分位按当前所选区间重算，并随区间切换更新标签', async () => {
+    const rangeDates = ['2025-01-01', '2025-06-01', '2025-11-01', '2025-12-01', '2025-12-25'];
+    const indexScores = [10, 20, 30, 40, 50];
+    const stockScores = [20, 40, 60, 80, 70];
+    const lastDate = rangeDates[rangeDates.length - 1];
+    apiMocks.fetchKdjBreadth.mockResolvedValue({
+      ...allResponse,
+      latest_date: lastDate,
+      points: rangeDates.map((date, i) => ({
+        ...makePoint(date, 1, 100 + i * 10),
+        over_pctile_1y: 100,
+        under_pctile_1y: indexScores[i] * 2,
+      })),
+    });
+    apiMocks.fetchOpriskRiseRankings.mockResolvedValue({
+      latest_date: lastDate,
+      limit_a: 10,
+      limit_hk: 5,
+      boards: [{
+        board: 'all',
+        label: '全市场',
+        windows: [{
+          key: '1y',
+          label: '1年',
+          start: rangeDates[0],
+          end: lastDate,
+          items: [{
+            code: '600519', name: '贵州茅台', market: 'A',
+            pct: 10, days: 1, segs_total: 1, segments: [],
+          }],
+          win_rate_items: [],
+        }],
+      }],
+    });
+    apiMocks.fetchStockPeriodSeries.mockResolvedValue({
+      code: '600519',
+      name: '贵州茅台',
+      market: 'A' as const,
+      points: rangeDates.map((date, i) => ({
+        date,
+        close: 10 + i,
+        score: stockScores[i],
+      })),
+    });
+
+    render(<OpportunityRiskPanel />);
+    await waitFor(() => expect(lastTooltipFormatter()).toBeTypeOf('function'));
+
+    const initial = lastTooltipFormatter()?.([{ axisValueLabel: lastDate }]) ?? '';
+    expect(initial).toContain('指数综合评分');
+    expect(initial).toContain('近1年分位 90.0%');
+    expect(initial).not.toContain('个股技术评分');
+
+    const chip = await screen.findByRole('button', { name: /贵州茅台/ });
+    await act(async () => {
+      fireEvent.click(chip);
+    });
+    await waitFor(() => {
+      const html = lastTooltipFormatter()?.([{ axisValueLabel: lastDate }]) ?? '';
+      expect(html).toContain('个股技术评分');
+      expect(html).toContain('近1年分位 70.0%');
+    });
+
+    const rowParts = (html: string) => {
+      const indexStart = html.indexOf('指数综合评分');
+      const stockStart = html.indexOf('个股技术评分');
+      const riskStart = html.indexOf('风险值（超买占比）');
+      return {
+        index: html.slice(indexStart, stockStart < 0 ? riskStart : stockStart),
+        stock: stockStart < 0 ? '' : html.slice(stockStart, riskStart),
+      };
+    };
+
+    const oneYear = rowParts(lastTooltipFormatter()?.([{ axisValueLabel: lastDate }]) ?? '');
+    expect(oneYear.index).toContain('近1年分位 90.0%');
+    expect(oneYear.stock).toContain('近1年分位 70.0%');
+
+    fireEvent.click(screen.getByRole('button', { name: '3月' }));
+    await waitFor(() => {
+      const html = lastTooltipFormatter()?.([{ axisValueLabel: lastDate }]) ?? '';
+      expect(html).toContain('近3月分位 83.3%');
+    });
+    const threeMonths = rowParts(lastTooltipFormatter()?.([{ axisValueLabel: lastDate }]) ?? '');
+    expect(threeMonths.index).toContain('近3月分位 83.3%');
+    expect(threeMonths.stock).toContain('近3月分位 50.0%');
+
+    fireEvent.click(screen.getByRole('button', { name: '1月' }));
+    await waitFor(() => {
+      const html = lastTooltipFormatter()?.([{ axisValueLabel: lastDate }]) ?? '';
+      expect(html).toContain('近1月分位 75.0%');
+    });
+    const oneMonth = rowParts(lastTooltipFormatter()?.([{ axisValueLabel: lastDate }]) ?? '');
+    expect(oneMonth.index).toContain('近1月分位 75.0%');
+    expect(oneMonth.stock).toContain('近1月分位 25.0%');
+
+    fireEvent.click(screen.getByRole('button', { name: '全量' }));
+    await waitFor(() => {
+      const html = lastTooltipFormatter()?.([{ axisValueLabel: lastDate }]) ?? '';
+      expect(html).toContain('全量分位 90.0%');
+    });
+    const allRange = rowParts(lastTooltipFormatter()?.([{ axisValueLabel: lastDate }]) ?? '');
+    expect(allRange.index).toContain('全量分位 90.0%');
+    expect(allRange.stock).toContain('全量分位 70.0%');
+  });
 });
 
 describe('机会风险主图上升段标签叠加个股区间涨跌幅', () => {

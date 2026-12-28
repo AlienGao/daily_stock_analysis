@@ -200,6 +200,26 @@ const formatScoreDate = (raw?: string | null): string | null => {
     : raw;
 };
 
+// 评分在所选区间内的百分位：样本为区间内全部有效评分，并列值取 mid-rank；
+// 无有效样本或当前评分缺失返回 null。
+const scorePercentileInRange = (
+  scores: (number | null | undefined)[],
+  value: number | null | undefined,
+): number | null => {
+  if (value == null || !Number.isFinite(value)) return null;
+  let below = 0;
+  let notAbove = 0;
+  let count = 0;
+  for (const v of scores) {
+    if (v == null || !Number.isFinite(v)) continue;
+    count += 1;
+    if (v < value) below += 1;
+    if (v <= value) notAbove += 1;
+  }
+  if (count === 0) return null;
+  return Math.round((((below + notAbove) / 2) / count) * 1000) / 10;
+};
+
 // 各板块在窗口内的之字分段（上升段 + 下降段），只随窗口变化，不随个股重复计算
 type BoardSegInfo = {
   bpts: KdjBreadthPoint[]; iStart: number; iEnd: number;
@@ -998,6 +1018,10 @@ const OpportunityRiskPanel: React.FC<{
     }
     effEnd = Math.max(effStart, ei < 0 ? 0 : ei);
   }
+  // 评分百分位跟随当前所选区间；手动缩放后按实际可视窗口计算
+  const scorePctLabel = effStart === rangeStartIdx && effEnd === pts.length - 1
+    ? (range === 'all' ? '全量分位' : `近${RANGE_LABEL[range]}分位`)
+    : '区间分位';
 
   const searchSymbols = async (q: string) => {
     const seq = ++symbolSearchSeq.current;
@@ -1591,6 +1615,18 @@ const OpportunityRiskPanel: React.FC<{
     const stockScoreByDate = stockSeries
       ? new Map(stockSeries.points.map((p) => [p.date, p.score]))
       : null;
+    // 评分百分位样本 = 当前所选/缩放区间内的全部有效评分
+    const indexScoreSeries = pts.map((pt) => (
+      pt.over_pctile_1y != null && pt.under_pctile_1y != null ? scoreOf(pt) : null
+    ));
+    const indexScoresInRange = indexScoreSeries.slice(effStart, effEnd + 1);
+    const rangeStartDate = pts[effStart]?.date;
+    const rangeEndDate = pts[effEnd]?.date;
+    const stockScoresInRange = stockSeries && rangeStartDate && rangeEndDate
+      ? stockSeries.points
+        .filter((pt) => pt.date >= rangeStartDate && pt.date <= rangeEndDate)
+        .map((pt) => pt.score ?? null)
+      : [];
     const riskAreas = activeSegs.map((s) => {
       const c0 = pts[s.a].sh_close;
       const c1 = pts[s.b].sh_close;
@@ -1648,17 +1684,15 @@ const OpportunityRiskPanel: React.FC<{
             v == null ? '' : ` ${sub(`(${v.toFixed(1)}%)`)}`;
           const shChg = p.sh_pct;
           const shChgHtml = shChg == null ? '' : ` <span style="color:${shChg >= 0 ? UP : DOWN}">（${shChg >= 0 ? '+' : ''}${shChg.toFixed(2)}%）</span>`;
+          const hoverIdx = pts.findIndex((x) => x.date === p.date);
           // 当日指数综合评分（与顶部「综合评价」口径一致）：50 + (超卖分位 − 超买分位)/2
-          let indexScore: number | null = null;
-          if (p.over_pctile_1y != null && p.under_pctile_1y != null) {
-            indexScore = Math.max(0, Math.min(100, Math.round(50 + (p.under_pctile_1y - p.over_pctile_1y) / 2)));
-          }
-          const scoreRow = (name: string, value: number | null, color: string) =>
-            `<div style="display:flex;justify-content:space-between;gap:18px;font-family:monospace;font-size:11px;line-height:1.8"><span>${name}</span><span style="color:${color};font-weight:600">${value == null ? '--' : `${value}<span style="font-size:9px;font-weight:400;color:#94a3b8"> /100</span>`}</span></div>`;
+          const indexScore = hoverIdx >= 0 ? (indexScoreSeries[hoverIdx] ?? null) : null;
+          const indexScorePct = scorePercentileInRange(indexScoresInRange, indexScore);
+          const scoreRow = (name: string, value: number | null, color: string, percentile: number | null) =>
+            `<div style="display:flex;justify-content:space-between;gap:18px;font-family:monospace;font-size:11px;line-height:1.8"><span>${name}</span><span style="color:${color};font-weight:600">${value == null ? '--' : `${value}<span style="font-size:9px;font-weight:400;color:#94a3b8"> /100</span><span style="font-size:9px;font-weight:400;color:#94a3b8">（${scorePctLabel} ${percentile == null ? '--' : `${percentile.toFixed(1)}%`}）</span>`}</span></div>`;
           // 悬停点落在展示中的波动段内时，附本段指数涨跌统计（上升段：低→高；下降段：高→低）；
           // 叠加个股时在其下附本段个股涨幅 + 段内价格区间（最低~最高收盘；首末有值收盘复利，与统计卡片口径一致）
           let segHtml = '';
-          const hoverIdx = pts.findIndex((x) => x.date === p.date);
           const segHit = hoverIdx >= 0
             ? (segMode === 'rise' ? risingSegs : fallingSegs).find((s) => hoverIdx >= s.a && hoverIdx <= s.b)
             : undefined;
@@ -1687,10 +1721,10 @@ const OpportunityRiskPanel: React.FC<{
               }
             }
           }
-          const hoverIdx0 = pts.findIndex((x) => x.date === p.date);
-          const stockCum = stockOverlay && hoverIdx0 >= 0 ? stockOverlay.cum[hoverIdx0] : null;
-          const stockDay = stockOverlay && hoverIdx0 >= 0 ? stockOverlay.day[hoverIdx0] : null;
+          const stockCum = stockOverlay && hoverIdx >= 0 ? stockOverlay.cum[hoverIdx] : null;
+          const stockDay = stockOverlay && hoverIdx >= 0 ? stockOverlay.day[hoverIdx] : null;
           const stockScore = stockOverlay && stockScoreByDate ? (stockScoreByDate.get(p.date) ?? null) : null;
+          const stockScorePct = scorePercentileInRange(stockScoresInRange, stockScore);
           const stockScoreColor = stockScore == null ? '#94a3b8' : stockScore >= 70 ? '#22c55e' : stockScore >= 50 ? GOLD : stockScore >= 30 ? '#f97316' : UP;
           const stockHtml = stockVisible && stockOverlay && stockCum != null
             ? line(
@@ -1702,8 +1736,8 @@ const OpportunityRiskPanel: React.FC<{
             )
             : '';
           return `<div style="font-weight:600;margin-bottom:2px">${p.date}</div>`
-            + (indexVisible ? scoreRow('指数综合评分', indexScore, GOLD) : '')
-            + (stockVisible ? scoreRow('个股技术评分', stockScore, stockScoreColor) : '')
+            + (indexVisible ? scoreRow('指数综合评分', indexScore, GOLD, indexScorePct) : '')
+            + (stockVisible ? scoreRow('个股技术评分', stockScore, stockScoreColor, stockScorePct) : '')
             + line('风险值（超买占比）', RISK_COLOR, p.over_pct, '%', pctile(p.over_pctile_1y))
             + line('机会值（超卖占比）', OPP_COLOR, p.under_pct, '%', pctile(p.under_pctile_1y))
             + (indexVisible ? line(`${meta.indexName}收盘`, '#93c5fd', p.sh_close, '', shChgHtml) : '')
@@ -1785,7 +1819,7 @@ const OpportunityRiskPanel: React.FC<{
         }] : []),
       ],
     };
-  }, [data, range, legendSelected, board, segMode, effStart, effEnd, stockOverlay, stockSeries]);
+  }, [data, scorePctLabel, legendSelected, board, segMode, effStart, effEnd, stockOverlay, stockSeries]);
 
   useEffect(() => {
     if (!containerRef.current) return;

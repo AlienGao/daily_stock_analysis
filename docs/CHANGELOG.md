@@ -8,6 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 > Release notes are generated from merged PRs and archived here by version. For the published notes, see [GitHub Releases](https://github.com/ZhuLinsen/daily_stock_analysis/releases).
 
 ## [Unreleased]
+- [改进] 机会风险主图 tooltip 的指数综合评分、个股技术评分后新增评分分位：按当前所选区间（1月/3月/1年/3年/5年/全量；手动缩放后为当前可视区间）内全部有效评分计算 mid-rank 百分位，切换区间同步重算，标签随区间显示为“近1年分位”“全量分位”等
 - [修复] 公募「个股全量」列表排除港股：持仓聚合与全市场 KDJ 补全都过滤港股代码，个股数、持仓记录数、分页与搜索结果同步按 A 股口径统计；持仓占比分母仍沿用全部公募持仓（含港股），行业仓位及其他视图不变
 - [改进] 公募「个股全量」与「行业仓位」两个表格在「技术指标」前新增「评分标签」列，展示趋势/机会/过热分项标签（0 分项不展示，无分项显示 --），与港股通监控、评分排行、收藏抽屉共用同一标签组件；行业表横向滚动宽度同步加宽
 - [改进] 港股通监控成份表在「技术评分」前新增「评分标签」列，展示趋势/机会/过热分项标签（0 分项不展示，无分项显示 --），与评分排行、收藏抽屉共用同一标签组件
