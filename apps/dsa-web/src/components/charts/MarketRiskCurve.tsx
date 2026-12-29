@@ -230,7 +230,11 @@ const MarketRiskCurve: React.FC = () => {
             d == null
               ? ''
               : `，<span style="color:${deltaColor(d)}" title="与上一交易日比较">较上日 ${deltaStr(d)}${unit}</span>`;
-          let html = `<div style="font-weight:600;margin-bottom:4px">${arr[0]?.name ?? ''}</div>`;
+          const hoverDate = arr[0]?.name ?? '';
+          const phase = showPhases
+            ? rallyPhases.find((s) => hoverDate >= s.start && hoverDate <= s.end)
+            : undefined;
+          let html = `<div style="font-weight:600;margin-bottom:4px">${hoverDate}</div>`;
           for (const q of arr) {
             if (q.seriesName === '风控值') html += row('风控值', RISK_COLOR, `${q.value!.toFixed(2)}（${rankStr(rr)}${deltaHtml(dR, ' 分')}）`);
             else if (q.seriesName === '跑赢市场家数占比') html += row('跑赢市场家数占比', OUT_COLOR, `${q.value!.toFixed(2)}%（${rankStr(oo)}${deltaHtml(dO, ' 个百分点')}）`);
@@ -241,6 +245,11 @@ const MarketRiskCurve: React.FC = () => {
                 : '';
               html += row('上证指数', '#fde68a', `${q.value!.toFixed(2)}${pctHtml}`);
             }
+          }
+          if (phase) {
+            const up = phase.pct >= 0;
+            const tone = up ? '#f87171' : '#4ade80';
+            html += `<div style="margin-top:5px;padding-top:5px;border-top:1px solid rgba(255,255,255,0.12);font-size:11px">风控值上升段 <span style="font-weight:600">${phase.start} → ${phase.end}</span> · 上证 <span style="color:${tone};font-weight:600">${up ? '+' : ''}${phase.pct.toFixed(1)}%</span></div>`;
           }
           return html;
         },
