@@ -21,6 +21,7 @@ import {
   type SwQuadrantSeries,
   type SwQuadrantSpan,
 } from '../../api/publicFund';
+import { isDelistedSwMemberName } from '../../utils/swMemberDelisting';
 
 echarts.use([CanvasRenderer, ScatterChart, LinesChart, GridComponent, TooltipComponent, MarkLineComponent]);
 
@@ -276,24 +277,41 @@ const IndustryTable: React.FC<{
       return <div className="px-2 py-2 text-xs text-tertiary-text"><Loader2 className="mr-1.5 inline h-3.5 w-3.5 animate-spin" />成分股加载中…</div>;
     }
     if (st === 'error') return <div className="px-2 py-2 text-xs text-red-400">成分股加载失败，请重试（收起再展开）</div>;
+    const visibleStocks = st.stocks.filter((s) => !isDelistedSwMemberName(s.name));
+    const hiddenDelistedCount = st.stocks.length - visibleStocks.length;
+    const indexMonthPct = r.closeChg;
+    // 同行业内将超额涨幅（个股−指数，百分点）按最大正超额归一化到 5%~30% 红色背景。
+    const maxExcess = indexMonthPct == null
+      ? 0
+      : visibleStocks.reduce((max, item) => (
+        item.month_end_pct != null ? Math.max(max, item.month_end_pct - indexMonthPct) : max
+      ), 0);
     return (
       <div className="max-h-[260px] overflow-y-auto pr-1">
         <div className="mb-1 text-[11px] text-tertiary-text">
-          {st.industry_name}现任成分股 {st.total} 只 · 收盘价与涨跌幅为最新交易日（{st.stocks[0]?.date ?? '--'}）
+          {st.industry_name}现任成分股 {visibleStocks.length} 只 · 收盘价与涨跌幅为最新交易日（{visibleStocks[0]?.date ?? '--'}）
+          {hiddenDelistedCount > 0 ? <> · 已隐藏退市股 {hiddenDelistedCount} 只</> : null}
           · 括号内为距上月末涨幅 · 点击个股跳转「个股全量」
-          {r.closeChg != null ? (
+          {indexMonthPct != null ? (
             <span className="ml-1 inline-flex items-center gap-1 align-middle">
-              · <span className="inline-block h-2 w-2 rounded-sm" style={{ backgroundColor: 'rgba(239,68,68,0.5)' }} />
-              红底=个股距上月末涨幅跑赢行业指数（{fmtSignedPct(r.closeChg)}）
+              · <span className="inline-block h-2 w-8 rounded-sm" style={{ background: 'linear-gradient(90deg, rgba(239,68,68,0.05), rgba(239,68,68,0.30))' }} />
+              同行业内红底越深=跑赢指数幅度越大（指数 {fmtSignedPct(indexMonthPct)}）
             </span>
           ) : null}
         </div>
-        <div className="grid grid-cols-2 gap-x-4 gap-y-0.5 md:grid-cols-3 lg:grid-cols-4">
-          {st.stocks.map((s) => {
+        {visibleStocks.length === 0 ? (
+          <div className="px-2 py-2 text-xs text-tertiary-text">暂无未退市成分股</div>
+        ) : (
+          <div className="grid grid-cols-2 gap-x-4 gap-y-1 md:grid-cols-3 lg:grid-cols-4">
+          {visibleStocks.map((s) => {
             const displayName = s.name ?? s.code;
-            const beatsIndexMonth = s.month_end_pct != null
-              && r.closeChg != null
-              && s.month_end_pct > r.closeChg;
+            const excess = indexMonthPct != null && s.month_end_pct != null
+              ? s.month_end_pct - indexMonthPct
+              : 0;
+            const beatsIndexMonth = excess > 0 && maxExcess > 0;
+            const beatAlpha = beatsIndexMonth
+              ? 0.05 + (excess / maxExcess) * 0.25
+              : 0;
             const monthCls = s.month_end_pct == null
               ? 'text-tertiary-text'
               : s.month_end_pct >= 0 ? 'text-red-400' : 'text-green-400';
@@ -303,6 +321,9 @@ const IndustryTable: React.FC<{
                 key={s.code}
                 onClick={() => onStockJump?.(s.code.split('.')[0])}
                 aria-label={`${displayName}，查看个股全量`}
+                style={beatsIndexMonth
+                  ? ({ '--swq-beat-alpha': beatAlpha.toFixed(3) } as React.CSSProperties)
+                  : undefined}
                 className={`flex w-full items-center justify-between border-b border-white/5 py-0.5 text-left text-[11px] transition-colors ${
                   beatsIndexMonth ? 'swq-stock-beat' : 'hover:bg-white/5'
                 }`}
@@ -327,7 +348,8 @@ const IndustryTable: React.FC<{
               </button>
             );
           })}
-        </div>
+          </div>
+        )}
       </div>
     );
   };
@@ -380,8 +402,8 @@ const IndustryTable: React.FC<{
         .swq-row-red > td { background: rgba(239,68,68,0.13) !important; }
         .swq-row-green > td { background: rgba(34,197,94,0.13) !important; }
         .swq-sel-row > td { background: rgba(245,158,11,0.18) !important; }
-        .swq-stock-beat { background: rgba(239,68,68,0.12); }
-        .swq-stock-beat:hover { background: rgba(239,68,68,0.18); }
+        .swq-stock-beat { background: rgba(239,68,68,var(--swq-beat-alpha, 0.12)); }
+        .swq-stock-beat:hover { background: rgba(239,68,68,calc(var(--swq-beat-alpha, 0.12) + 0.06)); }
       `}</style>
       <Table<IndustryRow>
         size="small"

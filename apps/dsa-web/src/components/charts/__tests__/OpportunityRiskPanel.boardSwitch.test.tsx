@@ -621,6 +621,57 @@ describe('机会风险个股评分排行抽屉', () => {
     expect(view.getByText('3 只')).toBeInTheDocument();
   });
 
+  it('搜索可命中评分持平的候选个股并单独展示', async () => {
+    const lastDate = DATES[DATES.length - 1];
+    const scoreItem = (
+      code: string, name: string, score: number, previous: number,
+    ) => ({
+      code,
+      name,
+      market: 'A' as const,
+      score,
+      previous_score: previous,
+      score_change: score - previous,
+      trend_score: 0,
+      opportunity_score: 0,
+      overheat_score: 0,
+      return_rank: true,
+      win_rate_rank: false,
+    });
+    apiMocks.fetchKdjBreadth.mockResolvedValue(allResponse);
+    apiMocks.fetchOpriskRiseRankings.mockResolvedValue({
+      latest_date: lastDate,
+      limit_a: 10,
+      limit_hk: 5,
+      snapshot_version: 7,
+      boards: [],
+      score_ranking_all: [
+        scoreItem('300461', '田中精机', 31, 31),
+        scoreItem('600519', '贵州茅台', 96, 90),
+        scoreItem('000001', '平安银行', 92, 95),
+      ],
+      score_date_a: lastDate,
+      score_date_hk: '20261228',
+    });
+
+    render(<OpportunityRiskPanel />);
+    await screen.findByText('上升段指数累计涨幅');
+    fireEvent.click(screen.getByTitle('个股评分排行'));
+    const drawer = (await screen.findByText('个股评分排行（较上一交易日）'))
+      .closest('.ant-drawer') as HTMLElement | null;
+    expect(drawer).not.toBeNull();
+    const view = within(drawer!);
+    await view.findByText('贵州茅台');
+    expect(drawer!.querySelectorAll('.ant-table')).toHaveLength(2);
+    expect(view.queryByText('田中精机')).not.toBeInTheDocument();
+
+    fireEvent.change(view.getByLabelText('搜索评分排行个股'), { target: { value: '300461' } });
+    expect(await view.findByText('相比上一交易日，评分持平')).toBeInTheDocument();
+    expect(view.getByText('田中精机')).toBeInTheDocument();
+    expect(view.getByText('1 / 1 只')).toBeInTheDocument();
+    expect(view.queryByText(/未找到匹配/)).not.toBeInTheDocument();
+  });
+
   it('分数分位列支持降序、升序并恢复默认排序', async () => {
     const lastDate = DATES[DATES.length - 1];
     const scoreItem = (

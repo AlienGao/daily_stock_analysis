@@ -3159,6 +3159,22 @@ def main(argv: Optional[List[str]] = None) -> int:
             except Exception as exc:
                 logger.warning("个股风险标签重算失败: %s", exc)
 
+            # ── 国家统计局工业企业利润月报增量采集（每月 27 日前后发布，扫最近 3 页即可） ──
+            logger.info("采集国家统计局工业企业利润月报（增量）…")
+            try:
+                import scripts.fetch_nbs_industry as _nbs_mod
+                _nbs_mod.collect(max_pages=3)
+            except Exception as exc:
+                logger.warning("统计局工业财务月报采集失败: %s", exc)
+
+            # ── 通达信行业阶段 / 涨停热度盘后快照同步（独立 tdx_sector.db，失败保留既有缓存） ──
+            logger.info("同步通达信行业阶段盘后快照…")
+            try:
+                import scripts.fetch_tdx_sector_rotation as _tdx_mod
+                _tdx_mod.collect()
+            except Exception as exc:
+                logger.warning("通达信行业阶段快照同步失败: %s", exc)
+
             raise _ModeExit(0)
 
         # 模式: 因子权重优化

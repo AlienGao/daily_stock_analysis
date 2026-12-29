@@ -21,6 +21,7 @@ import {
 import { CandlestickMiniChart } from '../components/charts/CandlestickMiniChart';
 import OpportunityRiskPanel from '../components/charts/OpportunityRiskPanel';
 import MarketRiskCurve from '../components/charts/MarketRiskCurve';
+import { SectorPhasePanel } from '../components/charts/SectorPhasePanel';
 import SwQuadrantPanel from '../components/charts/SwQuadrantPanel';
 import FundFlowBoard from '../components/charts/FundFlowBoard';
 import DailyFlowStack from '../components/charts/DailyFlowStack';
@@ -82,6 +83,7 @@ import {
   type IndexPeDjItem,
 } from '../api/publicFund';
 import { matchesPinyinKeyword as matchKw } from '../utils/pinyinSearch';
+import { prioritizeRiskAnnouncements } from '../utils/riskAnnouncements';
 import { isAbortedRequest, useRequestGuard } from '../hooks/useRequestGuard';
 
 const fmtYi = (yuan: number | null | undefined) => {
@@ -351,9 +353,17 @@ const RISK_TAG_LEVEL: Record<string, string> = {
 };
 
 // ── 个股风险公告弹窗（点击风险徽标打开） ────────────────────────────────────
-function RiskAnnouncementModal({ req, onClose }: { req: { code: string; name?: string | null } | null; onClose: () => void }) {
+type RiskAnnouncementRequest = { code: string; name?: string | null; focusTag?: string | null };
+
+function RiskAnnouncementModal({ req, onClose }: { req: RiskAnnouncementRequest | null; onClose: () => void }) {
   const [loading, setLoading] = useState(false);
   const [resp, setResp] = useState<RiskAnnouncementResponse | null>(null);
+  const focusTag = req?.focusTag ?? null;
+  const focusLabel = focusTag ? RISK_TAG_LABEL[focusTag] ?? focusTag : null;
+  const prioritized = useMemo(
+    () => prioritizeRiskAnnouncements(resp?.items ?? [], focusTag),
+    [resp, focusTag],
+  );
 
   useEffect(() => {
     if (!req) {
@@ -398,38 +408,47 @@ function RiskAnnouncementModal({ req, onClose }: { req: { code: string; name?: s
       ) : !resp || resp.items.length === 0 ? (
         <div className="py-10 text-center text-sm text-tertiary-text">该股暂无命中风险关键词的公告</div>
       ) : (
-        <div className="max-h-[60vh] space-y-1.5 overflow-y-auto pr-1">
-          {resp.items.map((it, i) => (
-            <div key={`${it.ann_date}-${i}`} className="flex items-start gap-2 rounded px-1 py-1 text-xs leading-5 hover:bg-white/5">
-              <span className="shrink-0 font-mono text-tertiary-text">{it.ann_date}</span>
-              <span className="flex shrink-0 gap-1">
-                {it.tags.map((t) => {
-                  const meta = Object.entries(RISK_TAG_LABEL).find(([k]) => k === t);
-                  const levelMeta = RISK_LEVEL_META[RISK_TAG_LEVEL[t] ?? 'high'] ?? RISK_LEVEL_META.high;
-                  return (
-                    <span
-                      key={t}
-                      className="rounded px-1"
-                      style={{
-                        color: levelMeta.color,
-                        background: levelMeta.bg,
-                        fontSize: 10,
-                      }}
-                    >
-                      {meta?.[1] ?? t}
-                    </span>
-                  );
-                })}
-              </span>
-              {it.url ? (
-                <a href={it.url} target="_blank" rel="noreferrer" className="text-secondary-text hover:text-foreground hover:underline">
-                  {it.title}
-                </a>
-              ) : (
-                <span className="text-secondary-text">{it.title}</span>
-              )}
+        <div className="space-y-2">
+          {focusLabel ? (
+            <div className="rounded border border-white/10 bg-white/[0.03] px-2 py-1.5 text-[11px] leading-4 text-secondary-text">
+              {prioritized.matchedCount > 0
+                ? <>已优先展示风险栏标签「{focusLabel}」相关公告 {prioritized.matchedCount} 条；其余公告按日期倒序。</>
+                : <>本次返回的公告中未找到标签「{focusLabel}」的记录（可能超出返回条数上限），以下按日期倒序展示。</>}
             </div>
-          ))}
+          ) : null}
+          <div className="max-h-[60vh] space-y-1.5 overflow-y-auto pr-1">
+            {prioritized.items.map((it, i) => (
+              <div key={`${it.ann_date}-${i}`} className="flex items-start gap-2 rounded px-1 py-1 text-xs leading-5 hover:bg-white/5">
+                <span className="shrink-0 font-mono text-tertiary-text">{it.ann_date}</span>
+                <span className="flex shrink-0 gap-1">
+                  {it.tags.map((t) => {
+                    const meta = Object.entries(RISK_TAG_LABEL).find(([k]) => k === t);
+                    const levelMeta = RISK_LEVEL_META[RISK_TAG_LEVEL[t] ?? 'high'] ?? RISK_LEVEL_META.high;
+                    return (
+                      <span
+                        key={t}
+                        className="rounded px-1"
+                        style={{
+                          color: levelMeta.color,
+                          background: levelMeta.bg,
+                          fontSize: 10,
+                        }}
+                      >
+                        {meta?.[1] ?? t}
+                      </span>
+                    );
+                  })}
+                </span>
+                {it.url ? (
+                  <a href={it.url} target="_blank" rel="noreferrer" className="text-secondary-text hover:text-foreground hover:underline">
+                    {it.title}
+                  </a>
+                ) : (
+                  <span className="text-secondary-text">{it.title}</span>
+                )}
+              </div>
+            ))}
+          </div>
         </div>
       )}
     </Modal>
@@ -1044,7 +1063,7 @@ const navColumns: ColumnsType<PublicFundNavItem> = [
   },
 ];
 
-type ViewKey = 'oprisk' | 'mratio' | 'style' | 'flow' | 'funds' | 'stocks' | 'industry' | 'swind' | 'margin' | 'etf';
+type ViewKey = 'oprisk' | 'mratio' | 'style' | 'flow' | 'funds' | 'stocks' | 'industry' | 'swind' | 'margin' | 'etf' | 'sectors';
 type PageErrorKey = 'data' | 'fundsNav' | 'fundsScatter' | 'margin' | 'etf';
 
 // ── 基金展开：最近 4 个报告期重仓股变化 ──────────────────────
@@ -5387,7 +5406,7 @@ const PublicFundPage: React.FC = () => {
   // 个股全量：风险等级筛选（后端按公告风险标签过滤，all=不过滤）
   const [riskFilter, setRiskFilter] = useState<'all' | 'high' | 'mid' | 'low'>('all');
   // 风险公告弹窗（点击风险徽标打开）
-  const [riskModalReq, setRiskModalReq] = useState<{ code: string; name?: string | null } | null>(null);
+  const [riskModalReq, setRiskModalReq] = useState<RiskAnnouncementRequest | null>(null);
   // 全行业 KDJ 评分（批量端点一次拉齐，列表评分列 + 展开行卡片共用）
   const [industryKdjAll, setIndustryKdjAll] = useState<IndustryKdjAllResponse | null>(null);
   const industryKdjAllFetchedRef = useRef(false);
@@ -5988,6 +6007,7 @@ const PublicFundPage: React.FC = () => {
   const handleRefresh = useCallback(() => {
     if (view === 'funds') { void loadFunds(); void loadNavDevScatter(); }
     else if (view === 'oprisk') { /* 机会风险与市场风控面板均自带刷新 */ }
+    else if (view === 'sectors') { /* 行业阶段面板自带数据 */ }
     else if (view === 'etf') void loadEtfMargin(etfMerged);
     else if (view === 'margin') void loadMargin();
     else void load(); // stocks / industry：load 会同时刷新行业仓位数据
@@ -6057,6 +6077,7 @@ const PublicFundPage: React.FC = () => {
                 { label: 'ETF两融', value: 'etf' },
                 { label: '担保比例', value: 'mratio' },
                 { label: '行业两融', value: 'margin' },
+                { label: '行业阶段', value: 'sectors' },
                 { label: '申万行业', value: 'swind' },
                 { label: '行业仓位', value: 'industry' },
                 { label: '个股全量', value: 'stocks' },
@@ -6090,6 +6111,9 @@ const PublicFundPage: React.FC = () => {
         ) : view === 'mratio' ? (
           // 担保比例独立 Tab：不依赖组合/两融数据
           <MarginRatioPanel />
+        ) : view === 'sectors' ? (
+          // 行业阶段独立 Tab：行业成交阶段与涨停热度演化，自带数据加载
+          <SectorPhasePanel />
         ) : view === 'style' ? (
           // 风格比值独立 Tab：不依赖组合/两融数据；面板按最新值近 1 年分位升序动态排列
           <div className="flex flex-col gap-2">
@@ -6655,7 +6679,11 @@ const PublicFundPage: React.FC = () => {
               rowKey="symbol"
               columns={stockColumns(
                 data.margin_date,
-                (row) => setRiskModalReq({ code: row.symbol.split('.')[0], name: row.name }),
+                (row) => setRiskModalReq({
+                  code: row.symbol.split('.')[0],
+                  name: row.name,
+                  focusTag: (row.risk_tags ?? '').split(',').filter(Boolean)[0] ?? null,
+                }),
                 data.stock_score_date,
               )}
               dataSource={data.items}

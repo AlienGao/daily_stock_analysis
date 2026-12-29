@@ -35,6 +35,8 @@ from api.v1.endpoints import (
     system_config,
     usage,
     market,
+    nbs_industry,
+    sector_phase,
 )
 
 # 创建 v1 版本主路由。
@@ -64,5 +66,7 @@ router.include_router(factor_backtest.router, prefix="/factor-backtest-simple", 
 router.include_router(screening.router, prefix="/screening", tags=["Screening"])
 router.include_router(market_sentiment.router, prefix="/market-sentiment", tags=["Market Sentiment"])
 router.include_router(market.router, prefix="/market", tags=["Market"])
+router.include_router(nbs_industry.router, prefix="/nbs-industry", tags=["NBSIndustry"])
+router.include_router(sector_phase.router, prefix="/sector-phase", tags=["SectorPhase"])
 router.include_router(intelligence.router, prefix="/intelligence", tags=["Intelligence"])
 router.include_router(health.router, tags=["Health"])

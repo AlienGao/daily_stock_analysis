@@ -3662,9 +3662,18 @@ def _recommend_resp_from_snapshot(db, anchor: str, rows: list[dict], limit: int)
             pct_5d = round((fw[min(5, len(fw) - 1)][1] / close_rec - 1) * 100, 2)
             pct_since = round((fw[-1][1] / close_rec - 1) * 100, 2)
         score = int(row["score"])
+        name = row.get("name")
+        if not name:
+            # 历史快照可能因当时名称索引未收录而留空；展示属性按当前名称表补齐，
+            # 不改变已冻结的推荐名单/评分/行业。
+            try:
+                from api.v1.endpoints.public_fund import _resolve_stock_name
+                name = _resolve_stock_name(code)
+            except Exception:
+                name = None
         items.append(StockKdjRecommendItem(
             code=code,
-            name=row.get("name"),
+            name=name,
             industry=row.get("industry"),
             score=score,
             trend_score=row.get("trend_score"),

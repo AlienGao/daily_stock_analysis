@@ -1532,33 +1532,42 @@ const OpportunityRiskPanel: React.FC<{
   const {
     scoreUpRows,
     scoreDownRows,
+    scoreFlatRows,
     scoreUpTotal,
     scoreDownTotal,
+    scoreFlatTotal,
   } = useMemo(() => {
     const scoreUpRows: OpriskScoreRankRow[] = [];
     const scoreDownRows: OpriskScoreRankRow[] = [];
+    const scoreFlatRows: OpriskScoreRankRow[] = [];
     let scoreUpTotal = 0;
     let scoreDownTotal = 0;
+    let scoreFlatTotal = 0;
     for (const row of scoreRankRows) {
-      const change = row.score_change ?? 0;
-      if (change === 0) continue;
+      const change = row.score_change;
+      if (change == null) continue;
       const isUp = change > 0;
+      const isFlat = change === 0;
       if (isUp) scoreUpTotal += 1;
+      else if (isFlat) scoreFlatTotal += 1;
       else scoreDownTotal += 1;
+      // 评分持平默认不进入升降两张表，只在搜索命中时单独展示。
+      if (isFlat && !scoreSearchKeyword) continue;
       if (scoreSearchKeyword) {
         const codeMatched = row.fav.code.toLowerCase().includes(scoreSearchKeyword);
         const name = normalizeQuery(row.fav.name);
         if (!codeMatched && !matchesPinyinKeyword(scoreSearchKeyword, name)) continue;
       }
       if (isUp) scoreUpRows.push(row);
+      else if (isFlat) scoreFlatRows.push(row);
       else scoreDownRows.push(row);
     }
-    return { scoreUpRows, scoreDownRows, scoreUpTotal, scoreDownTotal };
+    return { scoreUpRows, scoreDownRows, scoreFlatRows, scoreUpTotal, scoreDownTotal, scoreFlatTotal };
   }, [scoreRankRows, scoreSearchKeyword]);
   const scoreSearchActive = scoreSearchKeyword.length > 0;
   const scoreSearchNoResult = scoreSearchActive
     && !opriskRankingsLoading
-    && scoreUpRows.length + scoreDownRows.length === 0;
+    && scoreUpRows.length + scoreDownRows.length + scoreFlatRows.length === 0;
   const scorePercentileOf = (row: OpriskScoreRankRow): number | null => (
     scorePercentiles[`${row.fav.market}:${row.fav.code}`] ?? null
   );
@@ -2433,7 +2442,7 @@ const OpportunityRiskPanel: React.FC<{
             个股范围 =「上升段累计收益排行」收益榜 + 胜率榜全部个股（去重）；A 股评分取「个股全量」技术评分，
             港股评分取「港股通监控」技术评分（机会 80% + 趋势确认 20% − 过热扣分）。
             评分日：A 股 {scoreDateA ?? '--'} · 港股 {scoreDateHk ?? '--'}。
-            按当前评分与各自上一交易日评分比较：评分上升、评分下降分别列示，评分持平、无当前评分或无上一交易日评分的不列入；两张表均默认按当前评分从高到低排列。
+            按当前评分与各自上一交易日评分比较：评分上升、评分下降分别列示，评分持平、无当前评分或无上一交易日评分默认不列入；搜索时会单独显示评分持平的命中个股。各表均默认按当前评分从高到低排列。
             「分数分位」按机会风险主图当前选择的时间范围（手动缩放后按可视区间）内该股全部有效历史评分计算，并列值取中位秩；切换主图区间会重算，无有效样本显示 --。
           </div>
           {scorePercentilesError && (
@@ -2496,6 +2505,29 @@ const OpportunityRiskPanel: React.FC<{
                   columns={scoreDrawerColumns}
                 />
               </div>
+              {scoreSearchActive && scoreFlatRows.length > 0 && (
+                <div>
+                  <div className="mb-1 flex items-center justify-between text-xs font-medium text-secondary-text">
+                    <span>相比上一交易日，评分持平</span>
+                    <span>{scoreFlatRows.length} / {scoreFlatTotal} 只</span>
+                  </div>
+                  <Table<OpriskScoreRankRow>
+                    size="small"
+                    pagination={false}
+                    dataSource={scoreFlatRows}
+                    loading={opriskRankingsLoading}
+                    rowKey={(r) => `${r.fav.market}:${r.fav.code}`}
+                    onHeaderRow={() => ({ style: { whiteSpace: 'nowrap' } as React.CSSProperties})}
+                    scroll={{ y: 320 }}
+                    locale={{
+                      emptyText: opriskRankingsLoading
+                        ? '排行数据加载中…'
+                        : '没有匹配的个股',
+                    }}
+                    columns={scoreDrawerColumns}
+                  />
+                </div>
+              )}
             </>
           )}
         </div>

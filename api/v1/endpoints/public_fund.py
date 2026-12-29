@@ -65,14 +65,29 @@ def _stock_basic_name_map() -> Dict[str, str]:
 
 
 def _resolve_stock_name(symbol: str) -> Optional[str]:
-    """名称解析：前端股票名称索引优先，未覆盖（如新上市股）回退 stock_basic。"""
+    """名称解析：前端股票名称索引优先，未覆盖（如新上市股）回退 stock_basic。
+
+    stock_basic 的 ts_code 带交易所后缀（如 920298.BJ），裸代码需尝试后缀匹配。
+    """
+    code = str(symbol or "").strip()
+    if not code:
+        return None
     try:
-        name = get_index_stock_name(symbol)
+        name = get_index_stock_name(code)
     except Exception:
         name = None
     if name:
         return name
-    return _stock_basic_name_map().get(str(symbol).strip()) or None
+    basic = _stock_basic_name_map()
+    name = basic.get(code)
+    if name:
+        return name
+    if "." not in code:
+        for suffix in (".BJ", ".SH", ".SZ"):
+            name = basic.get(code + suffix)
+            if name:
+                return name
+    return None
 
 
 @lru_cache(maxsize=30000)

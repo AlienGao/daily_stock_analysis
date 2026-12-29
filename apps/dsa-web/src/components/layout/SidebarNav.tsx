@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react';
-import { Activity, ArrowUpRight, BarChart3, Brain, Database, Globe2, Home, Landmark, LineChart, LogOut, PieChart, Search, Settings2, Sliders, TrendingUp, Users } from 'lucide-react';
+import { Activity, ArrowUpRight, BarChart3, Brain, Database, Factory, Globe2, Home, Landmark, LineChart, LogOut, PieChart, Search, Settings2, Sliders, TrendingUp, Users } from 'lucide-react';
 import { NavLink } from 'react-router-dom';
 import { SCREENING_CONFIG_CHANGED_EVENT, SYSTEM_CONFIG_CHANGED_EVENT, screeningApi } from '../../api/screening';
 import { useAuth } from '../../contexts/AuthContext';
@@ -30,16 +30,17 @@ type NavItem = {
 const NAV_ITEMS: NavItem[] = [
   { key: 'home', labelKey: 'layout.nav.home', to: '/', icon: Home, exact: true },
   { key: 'market-overlay', label: '行情对比', to: '/market-overlay', icon: LineChart },
-  { key: 'hk-monitor', label: '港股', to: '/hk-monitor', icon: Globe2 },
+  { key: 'macro', label: '宏观', to: '/macro', icon: Factory },
   { key: 'public-fund', label: '公募', to: '/public-fund', icon: Landmark },
   { key: 'simple-factor-backtest', label: '快测', to: '/simple-factor-backtest', icon: BarChart3 },
+  { key: 'hk-monitor', label: '港股', to: '/hk-monitor', icon: Globe2 },
   { key: 'broker-recommend', label: '金股', to: '/broker-recommend', icon: TrendingUp },
   { key: 'etf-new-highs', label: 'ETF', to: '/etf-new-highs', icon: PieChart },
   { key: 'new-highs', label: '新高', to: '/new-highs', icon: ArrowUpRight },
   // { key: 'factor-backtest', label: '因子', to: '/factor-backtest', icon: Activity },
   { key: 'factor-tuning', label: '调优', to: '/factor-tuning', icon: Sliders },
   { key: 'lgb', label: 'LGB', to: '/lgb', icon: Brain },
-  { key: 'institution-survey', label: '调研', to: '/institution-survey', icon: Users },
+  // { key: 'institution-survey', label: '调研', to: '/institution-survey', icon: Users },
   // { key: 'chat', labelKey: 'layout.nav.chat', to: '/chat', icon: MessageSquareQuote, badge: 'completion' },
   { key: 'screening', labelKey: 'layout.nav.screening', to: '/screening', icon: Search },
   // { key: 'decision-signals', labelKey: 'layout.nav.decisionSignals', to: '/decision-signals', icon: Activity },
