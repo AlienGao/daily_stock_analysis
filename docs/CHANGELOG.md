@@ -8,7 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 > Release notes are generated from merged PRs and archived here by version. For the published notes, see [GitHub Releases](https://github.com/ZhuLinsen/daily_stock_analysis/releases).
 
 ## [Unreleased]
-- [改进] 机会风险「个股评分排行」抽屉顶部展示收益榜/胜率榜各自「全榜平均盈利时段占比 TOP5」中评分最高的个股；点击卡片可直接叠加到机会风险曲线并定位主图
+- [改进] 机会风险「个股评分排行」抽屉顶部改为按创业板/科创板排行分别展示收益榜、胜率榜各自「平均盈利时段占比 TOP5」中评分最高的个股；点击卡片可直接叠加到机会风险曲线并定位主图
 - [修复] 个股全量风险公告弹窗未直接展示风险栏所示标签（如「立案」）对应公告：按点击徽标的首个风险标签将相关公告稳定置顶，并在弹窗顶部说明命中数量；其余公告仍按日期倒序
 - [修复] 机会风险「个股评分排行」搜索无法命中评分持平个股（如 300461）：搜索时新增评分持平命中表，默认升降两张表不变；无上一交易日评分的仍不列入
 - [改进] 公募「申万行业」展开成分股隐藏退市个股；剩余个股中距上月末涨幅跑赢所属行业指数较上月末涨幅的按超额幅度显示由浅到深的红色背景，并增大个股纵向间距和展示渐变图例

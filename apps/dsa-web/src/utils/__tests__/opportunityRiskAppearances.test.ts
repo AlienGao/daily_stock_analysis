@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import type { OpriskRiseRankingsResponse } from '../../api/publicFund';
 import {
+  collectOpriskTopProfitRatios,
   opriskRankViewData,
   pickHighestScoredProfitTop,
   type OpriskRankProfitTop,
@@ -63,5 +64,45 @@ describe('pickHighestScoredProfitTop', () => {
 
     expect(pickHighestScoredProfitTop(top, scores)?.code).toBe('600519');
     expect(pickHighestScoredProfitTop(top, new Map())).toBeNull();
+  });
+});
+
+describe('collectOpriskTopProfitRatios 指定板块', () => {
+  it('按板块单独统计平均盈利时段占比 TOP5，不混入其他板块', () => {
+    const seg = (pct: number) => ({ start: '2026-01-01', end: '2026-01-02', pct });
+    const item = (code: string, name: string, pcts: number[]) => ({
+      code,
+      name,
+      market: 'A',
+      pct: 10,
+      days: pcts.length,
+      segs_total: pcts.length,
+      win_rate: 80,
+      segments: pcts.map(seg),
+    });
+    const data = {
+      boards: [
+        {
+          board: 'cyb',
+          windows: [{
+            key: '3y',
+            items: [item('600519', '贵州茅台', [1, 1]), item('000001', '平安银行', [1, -1])],
+          }],
+        },
+        {
+          board: 'star',
+          windows: [{
+            key: '3y',
+            items: [item('300750', '宁德时代', [1, 1])],
+          }],
+        },
+      ],
+    } as unknown as OpriskRiseRankingsResponse;
+
+    expect(collectOpriskTopProfitRatios(data, 'cyb').map((x) => x.code))
+      .toEqual(['600519', '000001']);
+    expect(collectOpriskTopProfitRatios(data, 'star').map((x) => x.code))
+      .toEqual(['300750']);
+    expect(collectOpriskTopProfitRatios(data)).toHaveLength(3);
   });
 });

@@ -1,4 +1,4 @@
-import type { OpriskRankItem, OpriskRiseRankingsResponse } from '../api/publicFund';
+import type { OpriskRankBoard, OpriskRankItem, OpriskRiseRankingsResponse } from '../api/publicFund';
 
 export type OpriskRankMode = 'return' | 'win_rate';
 
@@ -119,8 +119,11 @@ export function pickHighestScoredProfitTop(
   return scored[0] ?? null;
 }
 
-/** 全榜各股「时段内盈利时段占比」的算术平均（剔除 1月/3月/1年 维度）；同均值按平均累计收益降序，取前五。 */
-export function collectOpriskTopProfitRatios(data: OpriskRiseRankingsResponse | null): OpriskRankProfitTop[] {
+/** 全榜或指定板块各股「时段内盈利时段占比」的算术平均（剔除 1月/3月/1年 维度）；同均值按平均累计收益降序，取前五。 */
+export function collectOpriskTopProfitRatios(
+  data: OpriskRiseRankingsResponse | null,
+  boardFilter?: OpriskRankBoard['board'],
+): OpriskRankProfitTop[] {
   if (!data) return [];
   const stats = new Map<string, {
     item: OpriskRankItem;
@@ -130,6 +133,7 @@ export function collectOpriskTopProfitRatios(data: OpriskRiseRankingsResponse | 
     sumPct: number;
   }>();
   for (const board of data.boards) {
+    if (boardFilter && board.board !== boardFilter) continue;
     for (const win of board.windows) {
       if (win.key === '1m' || win.key === '3m' || win.key === '1y') continue;
       for (const it of win.items) {

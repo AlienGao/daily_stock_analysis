@@ -872,8 +872,8 @@ describe('机会风险个股评分排行顶部盈利时段 TOP5 摘要', () => {
       limit_hk: 5,
       snapshot_version: 7,
       boards: [{
-        board: 'all',
-        label: '全市场',
+        board: 'cyb',
+        label: '创业板',
         windows: [{
           key: '3y',
           label: '3年',
@@ -888,17 +888,43 @@ describe('机会风险个股评分排行顶部盈利时段 TOP5 摘要', () => {
             rankItem('09988', '阿里巴巴', 'HK', 8, [1, -1]),
           ],
         }],
+      }, {
+        board: 'star',
+        label: '科创板',
+        windows: [{
+          key: '3y',
+          label: '3年',
+          start: DATES[0],
+          end: DATES[DATES.length - 1],
+          items: [
+            rankItem('600036', '招商银行', 'A', 10, [1, 1]),
+            rankItem('300750', '宁德时代', 'A', 20, [1, -1]),
+          ],
+          win_rate_items: [
+            rankItem('601318', '中国平安', 'A', 5, [1, 1]),
+            rankItem('002594', '比亚迪', 'A', 8, [1, -1]),
+          ],
+        }],
       }],
       score_ranking_all: [
         scoreItem('600519', '贵州茅台', 'A', 80),
         scoreItem('000001', '平安银行', 'A', 95),
         scoreItem('000002', '万科A', 'A', 88),
         scoreItem('09988', '阿里巴巴', 'HK', 99),
+        scoreItem('600036', '招商银行', 'A', 70),
+        scoreItem('300750', '宁德时代', 'A', 91),
+        scoreItem('601318', '中国平安', 'A', 60),
+        scoreItem('002594', '比亚迪', 'A', 93),
       ],
     });
     apiMocks.fetchStockPeriodSeries.mockImplementation(async (code: string, _start: string, _end: string, market: 'A' | 'HK') => ({
       code,
-      name: code === '000001' ? '平安银行' : '阿里巴巴',
+      name: ({
+        '000001': '平安银行',
+        '09988': '阿里巴巴',
+        '300750': '宁德时代',
+        '002594': '比亚迪',
+      } as Record<string, string>)[code] ?? code,
       market,
       points: [
         { date: DATES[0], close: 1 },
@@ -920,15 +946,23 @@ describe('机会风险个股评分排行顶部盈利时段 TOP5 摘要', () => {
     expect(b.getByText('95分')).toBeInTheDocument();
     expect(await b.findByText('阿里巴巴')).toBeInTheDocument();
     expect(b.getByText('99分')).toBeInTheDocument();
-    expect(b.getByText('当前收益榜 · 全榜平均盈利时段占比 TOP5')).toBeInTheDocument();
-    expect(b.getByText('当前胜率榜 · 全榜平均盈利时段占比 TOP5')).toBeInTheDocument();
-    expect(b.getAllByText('榜内第 2 名')).toHaveLength(2);
-    expect(b.getAllByText('平均盈利时段占比 50.0%')).toHaveLength(2);
-    // 两榜均按当前技术评分选最高，而不是取平均盈利时段占比第一名。
+    expect(await b.findByText('宁德时代')).toBeInTheDocument();
+    expect(b.getByText('91分')).toBeInTheDocument();
+    expect(await b.findByText('比亚迪')).toBeInTheDocument();
+    expect(b.getByText('93分')).toBeInTheDocument();
+    expect(b.getByText('创业板 · 收益榜 · 平均盈利时段占比 TOP5')).toBeInTheDocument();
+    expect(b.getByText('创业板 · 胜率榜 · 平均盈利时段占比 TOP5')).toBeInTheDocument();
+    expect(b.getByText('科创板 · 收益榜 · 平均盈利时段占比 TOP5')).toBeInTheDocument();
+    expect(b.getByText('科创板 · 胜率榜 · 平均盈利时段占比 TOP5')).toBeInTheDocument();
+    expect(b.getAllByText('榜内第 2 名')).toHaveLength(4);
+    expect(b.getAllByText('平均盈利时段占比 50.0%')).toHaveLength(4);
+    // 各板块、各榜单均按当前技术评分选最高，而不是取平均盈利时段占比第一名。
     expect(b.queryByText('贵州茅台')).not.toBeInTheDocument();
     expect(b.queryByText('万科A')).not.toBeInTheDocument();
+    expect(b.queryByText('招商银行')).not.toBeInTheDocument();
+    expect(b.queryByText('中国平安')).not.toBeInTheDocument();
 
-    fireEvent.click(b.getByRole('button', { name: '叠加 平安银行 到机会风险曲线' }));
+    fireEvent.click(b.getByRole('button', { name: '叠加 创业板 收益榜 平安银行 到机会风险曲线' }));
     await waitFor(() => {
       expect(apiMocks.fetchStockPeriodSeries).toHaveBeenLastCalledWith(
         '000001', DATES[0], DATES[DATES.length - 1], 'A', true,
