@@ -138,9 +138,10 @@ export type PublicFundIndustryResponse = {
 
 export async function fetchPortfolioIndustry(
   topStocks = 0,
+  universe: 'holdings' | 'all' = 'holdings',
 ): Promise<PublicFundIndustryResponse> {
   const resp = await apiClient.get<PublicFundIndustryResponse>('/api/v1/public-fund/portfolio-industry', {
-    params: { top_stocks: topStocks },
+    params: { top_stocks: topStocks, universe },
     timeout: 90_000,
   });
   return resp.data;

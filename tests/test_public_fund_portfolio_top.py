@@ -69,6 +69,7 @@ def _setup_db(tmp_path, monkeypatch):
             text("INSERT INTO ths_industry_map (stock_code, industry_name) VALUES (:code, :name)"),
             [
                 {"code": "600519", "name": "食品饮料"},
+                {"code": "000858", "name": "食品饮料"},
                 {"code": "000001", "name": "银行"},
                 {"code": "000700", "name": "汽车零部件"},
                 {"code": "000002", "name": "房地产"},
@@ -88,6 +89,7 @@ def _setup_db(tmp_path, monkeypatch):
     }
     names = {
         "600519.SH": "贵州茅台",
+        "000858": "五粮液",
         "000001.SZ": "平安银行",
         "000700.SZ": "模塑科技",
         "00700.HK": "腾讯控股",
@@ -109,6 +111,7 @@ def _setup_db(tmp_path, monkeypatch):
     monkeypatch.setattr(public_fund, "_risk_tag_map", lambda: {})
     monkeypatch.setattr(market_endpoint, "load_stock_indicator_signals_batch", lambda db, codes: {})
     public_fund._TOP_CACHE.clear()
+    public_fund._INDUSTRY_CACHE.clear()
     return engine
 
 
@@ -125,6 +128,16 @@ def _portfolio_top(**overrides):
     }
     kwargs.update(overrides)
     return public_fund.get_portfolio_top(**kwargs)
+
+
+def _portfolio_industry(**overrides):
+    kwargs = {
+        "top_stocks": 0,
+        "period": _CURRENT.isoformat(),
+        "universe": "holdings",
+    }
+    kwargs.update(overrides)
+    return public_fund.get_portfolio_industry(**kwargs)
 
 
 def test_holdings_view_excludes_hk_but_keeps_counts_consistent(tmp_path, monkeypatch):
@@ -178,3 +191,44 @@ def test_hk_symbol_detection(symbol):
 @pytest.mark.parametrize("symbol", ["600519.SH", "000001", "920493.BJ", "159915.SZ", ""])
 def test_non_hk_symbol_detection(symbol):
     assert not public_fund._is_hk_stock_symbol(symbol)
+
+
+def test_industry_all_universe_includes_all_mapped_stocks(tmp_path, monkeypatch):
+    _setup_db(tmp_path, monkeypatch)
+
+    holdings = _portfolio_industry(universe="holdings")
+    all_market = _portfolio_industry(universe="all")
+    holdings_by_ind = {item.industry: item for item in holdings.industries}
+    all_by_ind = {item.industry: item for item in all_market.industries}
+
+    # 持仓视角维持原样：只含当前持仓个股
+    assert [s.symbol for s in holdings_by_ind["食品饮料"].top_stocks] == ["600519.SH"]
+    assert "房地产" not in holdings_by_ind
+
+    # 全市场：已有行业补齐同行业未持仓个股；无持仓的行业也出现且包含其成分股
+    food = all_by_ind["食品饮料"]
+    assert [s.symbol for s in food.top_stocks] == ["600519.SH", "000858"]
+    assert food.stock_count == 1  # 持仓个股数仍为基金持仓口径
+    extra = next(s for s in food.top_stocks if s.symbol == "000858")
+    assert extra.name == "五粮液"
+    assert extra.fund_count == 0
+    assert extra.total_mkv == 0.0
+    assert extra.industry_share_pct == 0.0
+
+    realestate = all_by_ind["房地产"]
+    assert [s.symbol for s in realestate.top_stocks] == ["000002"]
+    assert realestate.total_mkv == 0.0
+    assert realestate.fund_count == 0
+    assert realestate.stock_count == 0
+    assert realestate.top_stocks[0].fund_count == 0
+    assert realestate.top_stocks[0].total_mkv == 0.0
+    assert realestate.top_stocks[0].industry_share_pct == 0.0
+
+    # 行业级持仓口径和分类覆盖计数不随全市场展开改变
+    assert all_market.total_mkv == holdings.total_mkv
+    assert all_market.mapped_symbols == holdings.mapped_symbols == 3
+    assert all_market.unmapped_symbols == holdings.unmapped_symbols == 3
+    assert len(holdings.industries) == 4
+    assert len(all_market.industries) == 5
+    assert sum(len(item.top_stocks) for item in holdings.industries) == 6
+    assert sum(len(item.top_stocks) for item in all_market.industries) == 8

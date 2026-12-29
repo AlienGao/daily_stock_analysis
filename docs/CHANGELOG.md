@@ -8,6 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 > Release notes are generated from merged PRs and archived here by version. For the published notes, see [GitHub Releases](https://github.com/ZhuLinsen/daily_stock_analysis/releases).
 
 ## [Unreleased]
+- [改进] 公募「行业仓位」新增「持仓视角 / 全市场」切换（页面默认全市场）：全市场视角下各行业展开列表包含同花顺行业映射的全部个股（含非基金持仓，未持仓股持仓市值/基金数为 0）；行业仓位、持仓市值、持仓个股数、环比及行业分类计数仍按基金持仓口径；`/api/v1/public-fund/portfolio-industry` 新增 `universe=holdings|all`
 - [修复] 市场风控曲线「跑赢市场家数占比」误用缺少当日复权因子的缓存：将个股最新更新时间及当日复权因子数量/更新时间纳入缓存指纹，复权因子晚到或同日修订时自动重算；环比差值单位由 `%` 改为“个百分点”
 - [改进] 机会风险「个股评分排行」的「评分」列头下方展示 A 股、港股各自的评分日期，例如 A股 2026-12-25 / 港股 2026-12-28，随排行快照评分日同步
 - [改进] 机会风险「个股评分排行」的「分数分位」列支持表头排序：首次点击按分位降序、再次按升序、第三次恢复评分降序，搜索条件与排序同时生效

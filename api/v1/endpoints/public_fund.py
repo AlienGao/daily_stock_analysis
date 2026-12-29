@@ -93,7 +93,7 @@ def _kw_match_pinyin(kw: str, name: Optional[str]) -> bool:
     ini, full = _pinyin_keys(name)
     return (bool(ini) and kw in ini) or (bool(full) and kw in full)
 
-# 行业聚合结果缓存：key=(report_date, top_stocks) → (时间戳, response)
+# 行业聚合结果缓存：key=(report_date, top_stocks, universe) → (时间戳, response)
 _INDUSTRY_CACHE: dict = {}
 _INDUSTRY_CACHE_TTL = 600  # 秒
 
@@ -811,7 +811,7 @@ class PublicFundIndustryItem(BaseModel):
     total_mkv: float  # 元
     share_pct: float  # 占全部公募持仓市值的比例（%）
     fund_count: int
-    stock_count: int
+    stock_count: int  # 当前报告期基金持仓个股数；universe=all 的展开列表可包含更多行业成分股
     prev_mkv: Optional[float] = None
     prev_share_pct: Optional[float] = None
     share_change_pp: Optional[float] = None  # 仓位占比环比变化（百分点）
@@ -831,10 +831,19 @@ class PublicFundIndustryResponse(BaseModel):
 
 @router.get("/portfolio-industry", response_model=PublicFundIndustryResponse)
 def get_portfolio_industry(
-    top_stocks: int = Query(0, ge=0, le=9999, description="每个行业返回的重仓个股条数，0=返回行业全部个股"),
+    top_stocks: int = Query(0, ge=0, le=9999, description="每个行业返回的个股条数，0=返回当前视角的全部个股"),
     period: Optional[str] = Query(None, description="报告期 YYYY-MM-DD / YYYYMMDD，默认取最新"),
+    universe: str = Query(
+        "holdings",
+        pattern="^(holdings|all)$",
+        description="holdings=基金持仓视角；all=全市场视角（各行业展开包含全部已映射个股）",
+    ),
 ):
-    """按同花顺行业分类汇总公募持仓：行业仓位占比 + 每行业重仓个股（含环比）。"""
+    """按同花顺行业分类汇总公募持仓：行业仓位占比 + 每行业个股（含环比）。
+
+    universe=all 时各行业展开个股补齐为同花顺行业全部映射个股，未持仓个股的持仓字段为 0/空；
+    行业仓位、持仓市值、持仓个股数及环比仍按基金持仓口径。
+    """
     db = DatabaseManager()
     # 源数据存在异常 ratio（>100% 甚至百万级），聚合时只取有效区间
     valid_ratio = case(
@@ -860,7 +869,7 @@ def get_portfolio_industry(
             raise HTTPException(status_code=404, detail="public_fund_portfolio 表无数据")
 
         # 全量持仓报告期（中报/年报）聚合耗时较长（百万行级），加 TTL 缓存
-        cache_key = (report_day, top_stocks)
+        cache_key = (report_day, top_stocks, universe)
         cached = _INDUSTRY_CACHE.get(cache_key)
         if cached is not None and time.time() - cached[0] < _INDUSTRY_CACHE_TTL:
             return cached[1]
@@ -914,10 +923,18 @@ def get_portfolio_industry(
         industry_fund_count = _industry_fund_count(report_day)
         prev_industry_fund_count = _industry_fund_count(prev_day) if prev_day is not None else {}
 
-        industry_map: dict[str, str] = {
-            str(code).strip(): str(name).strip()
-            for code, name in session.query(ThsIndustryMap.stock_code, ThsIndustryMap.industry_name).all()
-        }
+        industry_map: dict[str, str] = {}
+        industry_members: dict[str, list[str]] = {}
+        for stock_code, industry_name in session.query(
+            ThsIndustryMap.stock_code, ThsIndustryMap.industry_name
+        ).all():
+            code = str(stock_code).strip()
+            ind = str(industry_name).strip()
+            if not code or not ind:
+                continue
+            industry_map[code] = ind
+            if universe == "all":
+                industry_members.setdefault(ind, []).append(code)
 
     prev_total_mkv = sum(a["mkv"] for a in prev_stock_agg.values())
 
@@ -943,6 +960,21 @@ def get_portfolio_industry(
         bucket = industry_agg.setdefault(ind, {"mkv": 0.0, "stocks": []})
         bucket["mkv"] += agg["mkv"]
         bucket["stocks"].append((symbol, agg))
+
+    holding_stock_counts = {ind: len(bucket["stocks"]) for ind, bucket in industry_agg.items()}
+    if universe == "all":
+        # 全市场视角：补齐每个行业所有同花顺已映射个股；未持仓个股持仓字段为 0/空
+        for ind, codes in industry_members.items():
+            bucket = industry_agg.setdefault(ind, {"mkv": 0.0, "stocks": []})
+            seen_codes = {
+                str(symbol).split(".")[0].strip()
+                for symbol, _ in bucket["stocks"]
+            }
+            for code in sorted(codes):
+                if code in seen_codes:
+                    continue
+                bucket["stocks"].append((code, {"mkv": 0.0, "fund_count": 0, "avg_ratio": None}))
+                seen_codes.add(code)
 
     industries: List[PublicFundIndustryItem] = []
     report_date_str = report_day.strftime("%Y-%m-%d") if hasattr(report_day, "strftime") else str(report_day)
@@ -973,7 +1005,7 @@ def get_portfolio_industry(
                 if prev is not None and prev_ind_mkv is not None and prev_ind_mkv > 0
                 else None
             )
-            cur_ind_share = round(agg["mkv"] / ind_mkv * 100, 2)
+            cur_ind_share = round(agg["mkv"] / ind_mkv * 100, 2) if ind_mkv > 0 else 0.0
             stock_items.append(PublicFundIndustryStockItem(
                 rank=j,
                 symbol=symbol,
@@ -1007,7 +1039,7 @@ def get_portfolio_industry(
             total_mkv=ind_mkv,
             share_pct=cur_share,
             fund_count=industry_fund_count.get(ind, 0),
-            stock_count=len(bucket["stocks"]),
+            stock_count=holding_stock_counts.get(ind, 0),
             prev_mkv=prev_ind_mkv,
             prev_share_pct=prev_share,
             share_change_pp=(round(cur_share - prev_share, 2) if prev_share is not None else None),

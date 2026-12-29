@@ -5378,6 +5378,9 @@ const PublicFundPage: React.FC = () => {
   const [view, setView] = useState<ViewKey>(() => lastPageState.view ?? 'style');
   const [data, setData] = useState<PublicFundPortfolioTopResponse | null>(null);
   const [industryData, setIndustryData] = useState<PublicFundIndustryResponse | null>(null);
+  // 行业仓位：持仓视角 / 全市场视角（all = 展开各行业全部已映射个股）
+  const [industryUniverse, setIndustryUniverse] = useState<'holdings' | 'all'>('all');
+  const industryRequestSeqRef = useRef(0);
   // 个股全量：持仓视角 / 全市场视角（all = 全量 A 股，含非持仓股）
   const [universe, setUniverse] = useState<'holdings' | 'all'>('all');
   // 个股全量：风险等级筛选（后端按公告风险标签过滤，all=不过滤）
@@ -5514,12 +5517,18 @@ const PublicFundPage: React.FC = () => {
       setError(null);
     }
     try {
+      const shouldFetchIndustry = !(view === 'stocks' && industryData);
+      const industrySeq = shouldFetchIndustry ? ++industryRequestSeqRef.current : 0;
       const [topResp, indResp] = await Promise.all([
         fetchPortfolioTop(page, pageSize, sortBy, sortOrder, keyword || null, universe, riskFilter === 'all' ? null : riskFilter),
-        view === 'stocks' && industryData ? Promise.resolve(industryData) : fetchPortfolioIndustry(0).catch(() => null),
+        shouldFetchIndustry
+          ? fetchPortfolioIndustry(0, industryUniverse).catch(() => null)
+          : Promise.resolve(industryData),
       ]);
       setData(topResp);
-      setIndustryData(indResp);
+      if (!shouldFetchIndustry || industrySeq === industryRequestSeqRef.current) {
+        setIndustryData(indResp);
+      }
       if (silent) setError(null);
     } catch (err) {
       if (!silent) setError(err instanceof Error ? err.message : '加载失败');
@@ -5528,7 +5537,7 @@ const PublicFundPage: React.FC = () => {
     }
     // industryData 仅用于判断是否已加载，避免翻页时重复请求
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [page, pageSize, sortBy, sortOrder, keyword, universe, riskFilter]);
+  }, [page, pageSize, sortBy, sortOrder, keyword, universe, riskFilter, industryUniverse]);
 
   useEffect(() => {
     void load();
@@ -6362,34 +6371,50 @@ const PublicFundPage: React.FC = () => {
                 </div>
                 );
               })()}
-              <div className="text-xs text-secondary-text">
-                公募持仓总市值 {fmtYi(industryData.total_mkv)} 亿元 ·{' '}
-                {keyword ? (
-                  <>关键词「<span className="font-medium text-foreground">{keyword}</span>」匹配{' '}
-                  <span className="font-medium text-foreground">{filteredIndustryData.industries.length}</span> 个行业
-                  （共 {industryData.industries.length} 个）</>
-                ) : (
-                  <>{industryData.industries.length} 个行业</>
-                )} ·
-                行业分类：同花顺（已映射 {industryData.mapped_symbols.toLocaleString('zh-CN')} 只，
-                未分类 {industryData.unmapped_symbols.toLocaleString('zh-CN')} 只）· 点击行首箭头展开重仓个股，点击展开后的个股行跳转「个股全量」定位
-                {industryData.prev_report_date ? (
-                  <> · 环比对比报告期 <span className="font-mono">{industryData.prev_report_date}</span></>
-                ) : (
-                  <> · 暂无上期数据，环比不可用</>
-                )}
-                <button
-                  onClick={() => setShowIndustryTrend((v) => !v)}
-                  className="ml-2 rounded-md border border-white/10 px-2 py-0.5 text-[11px] align-middle"
-                  style={{
-                    color: showIndustryTrend ? '#e2e8f0' : '#94a3b8',
-                    background: showIndustryTrend ? 'rgba(255,255,255,0.12)' : 'transparent',
-                  }}
-                  title="控制行业展开后是否展示仓位占比变化曲线"
-                >
-                  占比变化曲线 {showIndustryTrend ? '开' : '关'}
-                </button>
+              <div className="flex flex-wrap items-start justify-between gap-2">
+                <div className="text-xs text-secondary-text">
+                  公募持仓总市值 {fmtYi(industryData.total_mkv)} 亿元 ·{' '}
+                  {keyword ? (
+                    <>关键词「<span className="font-medium text-foreground">{keyword}</span>」匹配{' '}
+                    <span className="font-medium text-foreground">{filteredIndustryData.industries.length}</span> 个行业
+                    （共 {industryData.industries.length} 个）</>
+                  ) : (
+                    <>{industryData.industries.length} 个行业</>
+                  )} ·
+                  基金持仓行业分类：同花顺（已映射 {industryData.mapped_symbols.toLocaleString('zh-CN')} 只，
+                  未分类 {industryData.unmapped_symbols.toLocaleString('zh-CN')} 只）· 点击行首箭头展开{industryUniverse === 'all' ? '行业全部个股' : '重仓个股'}，点击展开后的个股行跳转「个股全量」定位
+                  {industryData.prev_report_date ? (
+                    <> · 环比对比报告期 <span className="font-mono">{industryData.prev_report_date}</span></>
+                  ) : (
+                    <> · 暂无上期数据，环比不可用</>
+                  )}
+                  <button
+                    onClick={() => setShowIndustryTrend((v) => !v)}
+                    className="ml-2 rounded-md border border-white/10 px-2 py-0.5 text-[11px] align-middle"
+                    style={{
+                      color: showIndustryTrend ? '#e2e8f0' : '#94a3b8',
+                      background: showIndustryTrend ? 'rgba(255,255,255,0.12)' : 'transparent',
+                    }}
+                    title="控制行业展开后是否展示仓位占比变化曲线"
+                  >
+                    占比变化曲线 {showIndustryTrend ? '开' : '关'}
+                  </button>
+                </div>
+                <Segmented<'holdings' | 'all'>
+                  value={industryUniverse}
+                  onChange={(v) => setIndustryUniverse(v)}
+                  options={[
+                    { label: '持仓视角', value: 'holdings' },
+                    { label: '全市场', value: 'all' },
+                  ]}
+                  size="small"
+                />
               </div>
+              {industryUniverse === 'all' && (
+                <div className="text-[11px] leading-4 text-tertiary-text">
+                  全市场视角下，各行业展开列表包含该行业全部同花顺已映射个股（含非基金持仓）；行业仓位、持仓市值、持仓个股数、环比及分类计数仍按最新基金报告期统计。
+                </div>
+              )}
               <Table<PublicFundIndustryItem>
                 rowKey="industry"
                 columns={industryColumnsWithKdj}
@@ -6407,6 +6432,11 @@ const PublicFundPage: React.FC = () => {
                     <div className="space-y-3">
                       <IndustryKdjScoreCard industry={record.industry} preloaded={industryKdjMap.get(record.industry)} />
                       {showIndustryTrend && <IndustryTrendChart industry={record.industry} />}
+                      {industryUniverse === 'all' && (
+                        <div className="text-[11px] text-tertiary-text">
+                          行业全部个股 {record.top_stocks.length.toLocaleString('zh-CN')} 只 · 当前基金持仓 {record.stock_count.toLocaleString('zh-CN')} 只
+                        </div>
+                      )}
                       <Table<PublicFundIndustryItem['top_stocks'][number]>
                         rowKey="symbol"
                         columns={industryStockColumnsWithKdj}
