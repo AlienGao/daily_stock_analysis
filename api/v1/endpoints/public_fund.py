@@ -27,6 +27,11 @@ from src.storage import (
     PublicFundNav,
     ThsIndustryMap,
 )
+from src.services.public_fund_snapshot_service import (
+    PUBLIC_FUND_SNAPSHOT_NAV_DEVIATION,
+    PUBLIC_FUND_SNAPSHOT_NAV_OVERVIEW,
+    load_latest_public_fund_snapshot,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -2842,6 +2847,84 @@ def _nav_records(session) -> tuple[str, list[dict]]:
     return latest_day.strftime("%Y-%m-%d"), records
 
 
+def _nav_score_map(records: list[dict], drift_map: dict[str, dict]) -> dict[str, float]:
+    """按全量基金计算近一年收益分位与低漂移分位的综合评分。"""
+    import bisect as _bisect
+
+    score_map: dict[str, float] = {}
+    sorted_1y = sorted(r["chg_1y"] for r in records if r.get("chg_1y") is not None)
+    eligible_cnt = sorted(
+        d["cnt"] for d in drift_map.values() if d.get("days", 0) >= _NAV_SCORE_MIN_DAYS
+    )
+    if sorted_1y and eligible_cnt:
+        for r in records:
+            c1y = r.get("chg_1y")
+            d = drift_map.get(r.get("ts_code")) or {}
+            if c1y is None or d.get("days", 0) < _NAV_SCORE_MIN_DAYS:
+                continue
+            ret_p = _bisect.bisect_right(sorted_1y, c1y) / len(sorted_1y) * 100
+            drift_p = _bisect.bisect_right(eligible_cnt, d["cnt"]) / len(eligible_cnt) * 100
+            score_map[r["ts_code"]] = round(
+                ret_p * _NAV_SCORE_RET_WEIGHT + (100 - drift_p) * _NAV_SCORE_DRIFT_WEIGHT, 1
+            )
+    return score_map
+
+
+def _nav_overview_response(
+    records: list[dict],
+    nav_date: str,
+    *,
+    page: int,
+    page_size: int,
+    sort_key: str,
+    sort_order: str,
+    keyword: Optional[str],
+) -> PublicFundNavResponse:
+    """对已补全漂移与综合评分的基金记录做筛选、排序和分页。"""
+    records = list(records)
+    kw = (keyword or "").strip().lower()
+    if kw:
+        records = [
+            r for r in records
+            if kw in (r.get("ts_code") or "").lower()
+            or _kw_match_pinyin(kw, r.get("name"))
+        ]
+    reverse = sort_order != "asc"
+
+    def _skey(v):
+        # 排序时空值始终排最后（升序、降序均如此）
+        if v is None:
+            return float("-inf") if reverse else float("inf")
+        return v
+
+    if sort_key == "drift2_cnt":
+        records.sort(key=lambda r: _skey(r.get("drift2_cnt")), reverse=reverse)
+    elif sort_key == "score":
+        records.sort(key=lambda r: _skey(r.get("score")), reverse=reverse)
+    else:
+        records.sort(key=lambda r: _skey(r.get(sort_key)), reverse=reverse)
+
+    start = (page - 1) * page_size
+    allowed = set(PublicFundNavItem.model_fields) - {"rank"}
+    items = [
+        PublicFundNavItem(
+            rank=start + i,
+            **{k: v for k, v in rec.items() if k in allowed},
+        )
+        for i, rec in enumerate(records[start:start + page_size], 1)
+    ]
+    return PublicFundNavResponse(
+        nav_date=nav_date,
+        total=len(records),
+        page=page,
+        page_size=page_size,
+        sort_by=sort_key,
+        sort_order=sort_order,
+        keyword=kw or None,
+        items=items,
+    )
+
+
 # ── 收益漂移统计（近一年 |实际−估算|>2% 天数，基金全量列） ──────────
 
 _NAV_DRIFT_THRESHOLD = 2.0  # 单日漂移绝对值阈值（%）
@@ -3292,12 +3375,26 @@ def get_nav_overview(
     keyword: Optional[str] = Query(None, max_length=40, description="模糊搜索：基金代码/名称（不区分大小写，包含匹配）"),
 ):
     """全量基金净值总览（服务端分页 + 服务端排序，含近 1 月/3 月/6 月/1 年/3 年/今年来涨跌幅）。"""
-    db = DatabaseManager()
     sort_key = sort_by if sort_by is not None else "chg_ytd"
     if sort_key not in _NAV_SORT_FIELDS:
         raise HTTPException(status_code=400, detail=f"非法排序字段: {sort_key}，可选 {sorted(_NAV_SORT_FIELDS)}")
-    reverse = sort_order != "asc"
 
+    snapshot = load_latest_public_fund_snapshot(PUBLIC_FUND_SNAPSHOT_NAV_OVERVIEW)
+    if snapshot is not None:
+        snapshot_payload = snapshot.get("payload") or {}
+        snapshot_records = snapshot_payload.get("records")
+        if isinstance(snapshot_records, list):
+            return _nav_overview_response(
+                snapshot_records,
+                str(snapshot_payload.get("nav_date") or snapshot.get("as_of_date") or ""),
+                page=page,
+                page_size=page_size,
+                sort_key=sort_key,
+                sort_order=sort_order,
+                keyword=keyword,
+            )
+
+    db = DatabaseManager()
     # 先取最新净值日期查缓存（未命中才做全量涨跌幅计算，计算耗时数十秒）
     with db.get_session() as session:
         latest_day = session.query(func.max(PublicFundNav.nav_date)).scalar()
@@ -3337,21 +3434,6 @@ def get_nav_overview(
             _NAV_STALE[cache_key] = {"nav_date": latest_day_str, "records": records}
             serve_date = latest_day_str
 
-    def _skey(v):
-        # 排序时空值始终排最后（升序/降序均如此）
-        if v is None:
-            return float("-inf") if reverse else float("inf")
-        return v
-
-    # 关键词模糊过滤（基金代码/名称，不区分大小写；名称支持拼音首字母与全拼）
-    kw = (keyword or "").strip().lower()
-    if kw:
-        records = [
-            r for r in records
-            if kw in (r.get("ts_code") or "").lower()
-            or _kw_match_pinyin(kw, r.get("name"))
-        ]
-
     # 收益漂移统计（近一年 |实际−估算|>2% 天数）：L1 内存缓存 → L2 fund_drift_stat 落库兜底；
     # 都未命中时触发后台重建（完成后落库），本次该列暂空
     drift_map: dict[str, dict[str, int]] = {}
@@ -3370,56 +3452,26 @@ def get_nav_overview(
         _nav_drift_rebuild_async(cache_key)
 
     # 综合评分（0-100）：近 1 年收益分位 ×60% + (100 − 漂移次数分位) ×40%。
-    # 分位在全量基金内计算（不受关键词过滤影响）；漂移未统计或参与天数不足的基金不给分。
-    import bisect as _bisect
-
-    score_map: dict[str, float] = {}
-    sorted_1y = sorted(r["chg_1y"] for r in records if r.get("chg_1y") is not None)
-    eligible_cnt = sorted(
-        d["cnt"] for d in drift_map.values() if d.get("days", 0) >= _NAV_SCORE_MIN_DAYS
-    )
-    if sorted_1y and eligible_cnt:
-        for r in records:
-            c1y = r.get("chg_1y")
-            d = drift_map.get(r.get("ts_code")) or {}
-            if c1y is None or d.get("days", 0) < _NAV_SCORE_MIN_DAYS:
-                continue
-            ret_p = _bisect.bisect_right(sorted_1y, c1y) / len(sorted_1y) * 100
-            drift_p = _bisect.bisect_right(eligible_cnt, d["cnt"]) / len(eligible_cnt) * 100
-            score_map[r["ts_code"]] = round(
-                ret_p * _NAV_SCORE_RET_WEIGHT + (100 - drift_p) * _NAV_SCORE_DRIFT_WEIGHT, 1
-            )
-
-    if sort_key == "drift2_cnt":
-        records.sort(key=lambda r: _skey((drift_map.get(r.get("ts_code")) or {}).get("cnt")), reverse=reverse)
-    elif sort_key == "score":
-        records.sort(key=lambda r: _skey(score_map.get(r.get("ts_code"))), reverse=reverse)
-    else:
-        records.sort(key=lambda r: _skey(r.get(sort_key)), reverse=reverse)
-
-    page_records = records[(page - 1) * page_size: page * page_size]
-    items: List[PublicFundNavItem] = []
-    for i, rec in enumerate(page_records, 1):
+    # 分位在全量基金内计算，不受关键词过滤影响；漂移未统计或参与天数不足的基金不给分。
+    score_map = _nav_score_map(records, drift_map)
+    enriched_records = []
+    for rec in records:
         d = drift_map.get(rec.get("ts_code")) or {}
-        items.append(PublicFundNavItem(
-            rank=(page - 1) * page_size + i,
-            drift2_cnt=d.get("cnt"),
-            drift_days=d.get("days"),
-            score=score_map.get(rec.get("ts_code")),
+        enriched_records.append({
             **rec,
-        ))
-
-    return PublicFundNavResponse(
-        nav_date=serve_date,
-        total=len(records),
+            "drift2_cnt": d.get("cnt"),
+            "drift_days": d.get("days"),
+            "score": score_map.get(rec.get("ts_code")),
+        })
+    return _nav_overview_response(
+        enriched_records,
+        serve_date,
         page=page,
         page_size=page_size,
-        sort_by=sort_key,
+        sort_key=sort_key,
         sort_order=sort_order,
-        keyword=kw or None,
-        items=items,
+        keyword=keyword,
     )
-
 
 # ── 单只基金净值走势（基金全量展开行图表） ──────────────────────────
 
@@ -3756,45 +3808,27 @@ def _nav_deviation_records(session) -> tuple[str, str, list[dict], dict]:
     return latest_day_str, report_str, records, summary
 
 
-@router.get("/nav-deviation", response_model=PublicFundNavDevResponse)
-def get_nav_deviation(
-    page: int = Query(1, ge=1, description="页码，从 1 开始"),
-    page_size: int = Query(50, ge=1, le=200, description="每页条数"),
-    sort_by: Optional[str] = Query(None, description=f"排序字段: {sorted(_NAV_DEV_SORT_FIELDS)}，默认 deviation（绝对值大在前）"),
-    sort_order: str = Query("desc", pattern="^(asc|desc)$", description="排序方向"),
-    keyword: Optional[str] = Query(None, max_length=40, description="模糊搜索：基金代码/名称（不区分大小写，包含匹配）"),
-):
-    """持仓偏移总览：最新披露持仓估算收益 vs 实际当日净值收益（服务端分页/排序/搜索）。"""
-    db = DatabaseManager()
-    sort_key = sort_by if sort_by is not None else "deviation"
-    if sort_key not in _NAV_DEV_SORT_FIELDS:
-        raise HTTPException(status_code=400, detail=f"非法排序字段: {sort_key}，可选 {sorted(_NAV_DEV_SORT_FIELDS)}")
-    reverse = sort_order != "asc"
-
-    with db.get_session() as session:
-        latest_day = session.query(func.max(PublicFundNav.nav_date)).scalar()
-        report_day = session.query(func.max(PublicFundPortfolio.report_date)).scalar()
-    if latest_day is None or report_day is None:
-        raise HTTPException(status_code=404, detail="净值或持仓表无数据")
-
-    latest_str = latest_day.strftime("%Y-%m-%d")
-    report_str = report_day.strftime("%Y-%m-%d") if hasattr(report_day, "strftime") else str(report_day)
-    cache_key = (latest_str, report_str)
-    cached = _NAV_DEV_CACHE.get(cache_key)
-    if cached is not None and time.time() - cached[0] < _NAV_DEV_CACHE_TTL:
-        records, summary = cached[1], cached[2]
-    else:
-        with db.get_session() as session:
-            _, _, records, summary = _nav_deviation_records(session)
-        _NAV_DEV_CACHE.clear()
-        _NAV_DEV_CACHE[cache_key] = (time.time(), records, summary)
-
+def _nav_deviation_response(
+    records: list[dict],
+    summary: dict,
+    nav_date: str,
+    report_date: str,
+    *,
+    page: int,
+    page_size: int,
+    sort_key: str,
+    sort_order: str,
+    keyword: Optional[str],
+) -> PublicFundNavDevResponse:
+    """对池化后的持仓偏移记录做筛选、排序和分页。"""
+    records = list(records)
     kw = (keyword or "").strip().lower()
     if kw:
         records = [
             r for r in records
             if kw in (r.get("ts_code") or "").lower() or _kw_match_pinyin(kw, r.get("name"))
         ]
+    reverse = sort_order != "asc"
 
     if sort_key == "deviation":
         records.sort(key=lambda r: abs(r.get("deviation") or 0.0), reverse=reverse)
@@ -3805,12 +3839,18 @@ def get_nav_deviation(
             return v
         records.sort(key=lambda r: _skey(r.get(sort_key)), reverse=reverse)
 
-    page_records = records[(page - 1) * page_size: page * page_size]
-    items = [PublicFundNavDevItem(rank=(page - 1) * page_size + i, **rec) for i, rec in enumerate(page_records, 1)]
-
+    start = (page - 1) * page_size
+    allowed = set(PublicFundNavDevItem.model_fields) - {"rank"}
+    items = [
+        PublicFundNavDevItem(
+            rank=start + i,
+            **{k: v for k, v in rec.items() if k in allowed},
+        )
+        for i, rec in enumerate(records[start:start + page_size], 1)
+    ]
     return PublicFundNavDevResponse(
-        nav_date=latest_str,
-        report_date=report_str,
+        nav_date=nav_date,
+        report_date=report_date,
         total=len(records),
         page=page,
         page_size=page_size,
@@ -3822,28 +3862,12 @@ def get_nav_deviation(
     )
 
 
-@router.get("/nav-deviation-scatter", response_model=PublicFundNavDevScatterResponse)
-def get_nav_deviation_scatter():
-    """持仓偏移散点全量点集（估算 vs 实际），供基金全量视图散点图。与 /nav-deviation 共用缓存。"""
-    db = DatabaseManager()
-    with db.get_session() as session:
-        latest_day = session.query(func.max(PublicFundNav.nav_date)).scalar()
-        report_day = session.query(func.max(PublicFundPortfolio.report_date)).scalar()
-    if latest_day is None or report_day is None:
-        raise HTTPException(status_code=404, detail="净值或持仓表无数据")
-
-    latest_str = latest_day.strftime("%Y-%m-%d")
-    report_str = report_day.strftime("%Y-%m-%d") if hasattr(report_day, "strftime") else str(report_day)
-    cache_key = (latest_str, report_str)
-    cached = _NAV_DEV_CACHE.get(cache_key)
-    if cached is not None and time.time() - cached[0] < _NAV_DEV_CACHE_TTL:
-        records, summary = cached[1], cached[2]
-    else:
-        with db.get_session() as session:
-            _, _, records, summary = _nav_deviation_records(session)
-        _NAV_DEV_CACHE.clear()
-        _NAV_DEV_CACHE[cache_key] = (time.time(), records, summary)
-
+def _nav_deviation_scatter_response(
+    records: list[dict],
+    summary: dict,
+    nav_date: str,
+    report_date: str,
+) -> PublicFundNavDevScatterResponse:
     points = [
         PublicFundNavDevScatterPoint(
             c=r.get("ts_code"),
@@ -3857,9 +3881,110 @@ def get_nav_deviation_scatter():
         for r in records
     ]
     return PublicFundNavDevScatterResponse(
-        nav_date=latest_str,
-        report_date=report_str,
+        nav_date=nav_date,
+        report_date=report_date,
         fund_count=summary.get("fund_count", 0),
         excluded_count=summary.get("excluded_count", 0),
         points=points,
     )
+
+
+@router.get("/nav-deviation", response_model=PublicFundNavDevResponse)
+def get_nav_deviation(
+    page: int = Query(1, ge=1, description="页码，从 1 开始"),
+    page_size: int = Query(50, ge=1, le=200, description="每页条数"),
+    sort_by: Optional[str] = Query(None, description=f"排序字段: {sorted(_NAV_DEV_SORT_FIELDS)}，默认 deviation（绝对值大在前）"),
+    sort_order: str = Query("desc", pattern="^(asc|desc)$", description="排序方向"),
+    keyword: Optional[str] = Query(None, max_length=40, description="模糊搜索：基金代码/名称（不区分大小写，包含匹配）"),
+):
+    """持仓偏移总览：最新披露持仓估算收益 vs 实际当日净值收益（服务端分页/排序/搜索）。"""
+    sort_key = sort_by if sort_by is not None else "deviation"
+    if sort_key not in _NAV_DEV_SORT_FIELDS:
+        raise HTTPException(status_code=400, detail=f"非法排序字段: {sort_key}，可选 {sorted(_NAV_DEV_SORT_FIELDS)}")
+
+    snapshot = load_latest_public_fund_snapshot(PUBLIC_FUND_SNAPSHOT_NAV_DEVIATION)
+    if snapshot is not None:
+        snapshot_payload = snapshot.get("payload") or {}
+        snapshot_records = snapshot_payload.get("records")
+        snapshot_summary = snapshot_payload.get("summary")
+        if isinstance(snapshot_records, list) and isinstance(snapshot_summary, dict):
+            return _nav_deviation_response(
+                snapshot_records,
+                snapshot_summary,
+                str(snapshot_payload.get("nav_date") or snapshot.get("as_of_date") or ""),
+                str(snapshot_payload.get("report_date") or ""),
+                page=page,
+                page_size=page_size,
+                sort_key=sort_key,
+                sort_order=sort_order,
+                keyword=keyword,
+            )
+
+    db = DatabaseManager()
+    with db.get_session() as session:
+        latest_day = session.query(func.max(PublicFundNav.nav_date)).scalar()
+        report_day = session.query(func.max(PublicFundPortfolio.report_date)).scalar()
+    if latest_day is None or report_day is None:
+        raise HTTPException(status_code=404, detail="净值或持仓表无数据")
+
+    latest_str = latest_day.strftime("%Y-%m-%d")
+    report_str = report_day.strftime("%Y-%m-%d") if hasattr(report_day, "strftime") else str(report_day)
+    cache_key = (latest_str, report_str)
+    cached = _NAV_DEV_CACHE.get(cache_key)
+    if cached is not None and time.time() - cached[0] < _NAV_DEV_CACHE_TTL:
+        records, summary = cached[1], cached[2]
+    else:
+        with db.get_session() as session:
+            _, _, records, summary = _nav_deviation_records(session)
+        _NAV_DEV_CACHE.clear()
+        _NAV_DEV_CACHE[cache_key] = (time.time(), records, summary)
+
+    return _nav_deviation_response(
+        records,
+        summary,
+        latest_str,
+        report_str,
+        page=page,
+        page_size=page_size,
+        sort_key=sort_key,
+        sort_order=sort_order,
+        keyword=keyword,
+    )
+
+
+@router.get("/nav-deviation-scatter", response_model=PublicFundNavDevScatterResponse)
+def get_nav_deviation_scatter():
+    """持仓偏移散点全量点集（估算 vs 实际），供基金全量视图散点图。与 /nav-deviation 共用快照。"""
+    snapshot = load_latest_public_fund_snapshot(PUBLIC_FUND_SNAPSHOT_NAV_DEVIATION)
+    if snapshot is not None:
+        snapshot_payload = snapshot.get("payload") or {}
+        snapshot_records = snapshot_payload.get("records")
+        snapshot_summary = snapshot_payload.get("summary")
+        if isinstance(snapshot_records, list) and isinstance(snapshot_summary, dict):
+            return _nav_deviation_scatter_response(
+                snapshot_records,
+                snapshot_summary,
+                str(snapshot_payload.get("nav_date") or snapshot.get("as_of_date") or ""),
+                str(snapshot_payload.get("report_date") or ""),
+            )
+
+    db = DatabaseManager()
+    with db.get_session() as session:
+        latest_day = session.query(func.max(PublicFundNav.nav_date)).scalar()
+        report_day = session.query(func.max(PublicFundPortfolio.report_date)).scalar()
+    if latest_day is None or report_day is None:
+        raise HTTPException(status_code=404, detail="净值或持仓表无数据")
+
+    latest_str = latest_day.strftime("%Y-%m-%d")
+    report_str = report_day.strftime("%Y-%m-%d") if hasattr(report_day, "strftime") else str(report_day)
+    cache_key = (latest_str, report_str)
+    cached = _NAV_DEV_CACHE.get(cache_key)
+    if cached is not None and time.time() - cached[0] < _NAV_DEV_CACHE_TTL:
+        records, summary = cached[1], cached[2]
+    else:
+        with db.get_session() as session:
+            _, _, records, summary = _nav_deviation_records(session)
+        _NAV_DEV_CACHE.clear()
+        _NAV_DEV_CACHE[cache_key] = (time.time(), records, summary)
+
+    return _nav_deviation_scatter_response(records, summary, latest_str, report_str)

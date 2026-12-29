@@ -2403,6 +2403,28 @@ class FundDriftStat(Base):
     )
 
 
+class PublicFundSnapshot(Base):
+    """公募基金全量页的预计算快照。
+
+    晨间脚本把净值总览（含区间涨跌幅、收益漂移次数、综合评分）和
+    持仓偏移结果整体序列化入库；API 优先读取最新快照，避免首次打开时
+    重算全量净值区间或等待上游补数。
+    """
+
+    __tablename__ = 'public_fund_snapshot'
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    snapshot_type = Column(String(32), nullable=False)   # nav_overview / nav_deviation
+    as_of_date = Column(String(10), nullable=False)      # 净值日 YYYY-MM-DD
+    payload_json = Column(Text, nullable=False)
+    computed_at = Column(DateTime, default=datetime.now)
+
+    __table_args__ = (
+        UniqueConstraint('snapshot_type', 'as_of_date', name='uix_pfs_snapshot_type_date'),
+        Index('ix_pfs_snapshot_type_date', 'snapshot_type', 'as_of_date'),
+    )
+
+
 class UsVixDaily(Base):
     """美股 VIX 恐慌指数日线（快测页恐慌曲线持久化）。
 

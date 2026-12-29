@@ -944,6 +944,7 @@ class SwMemberStock(BaseModel):
     name: Optional[str] = None
     close: Optional[float] = None  # 最新收盘
     pct_chg: Optional[float] = None  # 最新交易日涨跌幅 %
+    month_end_pct: Optional[float] = None  # 最新收盘较上月末涨跌幅 %
     date: Optional[str] = None  # 行情日期 YYYY-MM-DD
 
 

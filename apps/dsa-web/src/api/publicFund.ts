@@ -81,6 +81,7 @@ export async function fetchPortfolioTop(
   keyword?: string | null,
   universe: 'holdings' | 'all' = 'holdings',
   riskLevel?: 'high' | 'mid' | 'low' | null,
+  signal?: AbortSignal,
 ): Promise<PublicFundPortfolioTopResponse> {
   const resp = await apiClient.get<PublicFundPortfolioTopResponse>('/api/v1/public-fund/portfolio-top', {
     params: {
@@ -91,6 +92,7 @@ export async function fetchPortfolioTop(
       universe,
       ...(riskLevel ? { risk_level: riskLevel } : {}),
     },
+    signal,
     timeout: 90_000, // 冷缓存首次聚合百万行持仓较慢，放宽默认 30s
   });
   return resp.data;
@@ -139,9 +141,11 @@ export type PublicFundIndustryResponse = {
 export async function fetchPortfolioIndustry(
   topStocks = 0,
   universe: 'holdings' | 'all' = 'holdings',
+  signal?: AbortSignal,
 ): Promise<PublicFundIndustryResponse> {
   const resp = await apiClient.get<PublicFundIndustryResponse>('/api/v1/public-fund/portfolio-industry', {
     params: { top_stocks: topStocks, universe },
+    signal,
     timeout: 90_000,
   });
   return resp.data;
@@ -156,9 +160,10 @@ export type PublicFundIndustryMarginResponse = {
   changes: Record<string, Record<string, number | null>>; // 行业 → 日期 → 较上一交易日涨跌 %
 };
 
-export async function fetchIndustryMargin(days = 30): Promise<PublicFundIndustryMarginResponse> {
+export async function fetchIndustryMargin(days = 30, signal?: AbortSignal): Promise<PublicFundIndustryMarginResponse> {
   const resp = await apiClient.get<PublicFundIndustryMarginResponse>('/api/v1/public-fund/industry-margin', {
     params: { days },
+    signal,
     timeout: 90_000,
   });
   return resp.data;
@@ -258,9 +263,14 @@ export type PublicFundEtfMarginResponse = {
   totals: PublicFundEtfMarginTotals;
 };
 
-export async function fetchEtfMargin(days = 30, merged = false): Promise<PublicFundEtfMarginResponse> {
+export async function fetchEtfMargin(
+  days = 30,
+  merged = false,
+  signal?: AbortSignal,
+): Promise<PublicFundEtfMarginResponse> {
   const resp = await apiClient.get<PublicFundEtfMarginResponse>('/api/v1/public-fund/etf-margin', {
     params: { days, merged },
+    signal,
     timeout: 90_000,
   });
   return resp.data;
@@ -390,8 +400,9 @@ export type PublicFundNavDevScatterResponse = {
   points: PublicFundNavDevScatterPoint[];
 };
 
-export async function fetchNavDeviationScatter(): Promise<PublicFundNavDevScatterResponse> {
+export async function fetchNavDeviationScatter(signal?: AbortSignal): Promise<PublicFundNavDevScatterResponse> {
   const resp = await apiClient.get<PublicFundNavDevScatterResponse>('/api/v1/public-fund/nav-deviation-scatter', {
+    signal,
     timeout: 120_000, // 与 /nav-deviation 共用缓存，冷缓存首次约 10-30s
   });
   return resp.data;
@@ -428,6 +439,7 @@ export async function fetchNavOverview(
   sortBy?: string | null,
   sortOrder: 'asc' | 'desc' = 'desc',
   keyword?: string | null,
+  signal?: AbortSignal,
 ): Promise<PublicFundNavResponse> {
   const resp = await apiClient.get<PublicFundNavResponse>('/api/v1/public-fund/nav-overview', {
     params: {
@@ -436,6 +448,7 @@ export async function fetchNavOverview(
       ...(sortBy ? { sort_by: sortBy, sort_order: sortOrder } : {}),
       ...(keyword ? { keyword } : {}),
     },
+    signal,
     timeout: 90_000, // 冷缓存全量涨跌幅计算约 15-20s（通常命中兜底缓存秒回），放宽默认 30s
   });
   return resp.data;
@@ -1063,6 +1076,7 @@ export type SwMemberStock = {
   name: string | null;
   close: number | null;
   pct_chg: number | null;
+  month_end_pct?: number | null; // 最新收盘较上月末涨跌幅 %
   date: string | null;
 };
 

@@ -55,6 +55,9 @@ const respCache = new Map<SwQuadrantSpan, SwQuadrantResponse>();
 
 const fmtDate = (d: string) => (d.length === 8 ? `${d.slice(0, 4)}-${d.slice(4, 6)}-${d.slice(6)}` : d);
 const fmtPct = (v: number | null | undefined) => (v == null ? '--' : `${v.toFixed(1)}%`);
+const fmtSignedPct = (v: number | null | undefined) => (
+  v == null ? '--' : `${v >= 0 ? '+' : ''}${v.toFixed(2)}%`
+);
 
 type Val = [string, number | null, number | null, number | null, number | null];
 
@@ -256,7 +259,8 @@ const IndustryTable: React.FC<{
   rows: IndustryRow[];
   selected: string | null;
   onPick: (code: string) => void;
-}> = ({ rows, selected, onPick }) => {
+  onStockJump?: (code: string) => void;
+}> = ({ rows, selected, onPick, onStockJump }) => {
   // 成分股懒加载：l2_code → 请求状态
   const [members, setMembers] = useState<Record<string, SwMemberResponse | 'loading' | 'error'>>({});
   const onExpand = (expanded: boolean, r: IndustryRow) => {
@@ -276,26 +280,60 @@ const IndustryTable: React.FC<{
       <div className="max-h-[260px] overflow-y-auto pr-1">
         <div className="mb-1 text-[11px] text-tertiary-text">
           {st.industry_name}现任成分股 {st.total} 只 · 收盘价与涨跌幅为最新交易日（{st.stocks[0]?.date ?? '--'}）
+          · 括号内为距上月末涨幅 · 点击个股跳转「个股全量」
+          {r.closeChg != null ? (
+            <span className="ml-1 inline-flex items-center gap-1 align-middle">
+              · <span className="inline-block h-2 w-2 rounded-sm" style={{ backgroundColor: 'rgba(239,68,68,0.5)' }} />
+              红底=个股距上月末涨幅跑赢行业指数（{fmtSignedPct(r.closeChg)}）
+            </span>
+          ) : null}
         </div>
         <div className="grid grid-cols-2 gap-x-4 gap-y-0.5 md:grid-cols-3 lg:grid-cols-4">
-          {st.stocks.map((s) => (
-            <div key={s.code} className="flex items-center justify-between border-b border-white/5 py-0.5 text-[11px]">
-              <span className="truncate text-foreground">{s.name ?? s.code}</span>
-              <span className="ml-2 flex shrink-0 items-center gap-1.5 font-mono tabular-nums">
-                <span className="text-tertiary-text">{s.close?.toFixed(2) ?? '--'}</span>
-                <span className={s.pct_chg == null ? 'text-tertiary-text' : s.pct_chg >= 0 ? 'text-red-400' : 'text-green-400'}>
-                  {s.pct_chg == null ? '--' : `${s.pct_chg >= 0 ? '+' : ''}${s.pct_chg.toFixed(2)}%`}
+          {st.stocks.map((s) => {
+            const displayName = s.name ?? s.code;
+            const beatsIndexMonth = s.month_end_pct != null
+              && r.closeChg != null
+              && s.month_end_pct > r.closeChg;
+            const monthCls = s.month_end_pct == null
+              ? 'text-tertiary-text'
+              : s.month_end_pct >= 0 ? 'text-red-400' : 'text-green-400';
+            return (
+              <button
+                type="button"
+                key={s.code}
+                onClick={() => onStockJump?.(s.code.split('.')[0])}
+                aria-label={`${displayName}，查看个股全量`}
+                className={`flex w-full items-center justify-between border-b border-white/5 py-0.5 text-left text-[11px] transition-colors ${
+                  beatsIndexMonth ? 'swq-stock-beat' : 'hover:bg-white/5'
+                }`}
+              >
+                <span className="flex min-w-0 items-center gap-1 overflow-hidden">
+                  <span className="truncate text-foreground">{displayName}</span>
+                  {s.name ? (
+                    <span className="shrink-0 font-mono text-[10px] text-tertiary-text">{s.code}</span>
+                  ) : null}
                 </span>
-              </span>
-            </div>
-          ))}
+                <span className="ml-2 flex shrink-0 items-center gap-1.5 font-mono tabular-nums">
+                  <span className="text-tertiary-text">{s.close?.toFixed(2) ?? '--'}</span>
+                  <span className={s.pct_chg == null ? 'text-tertiary-text' : s.pct_chg >= 0 ? 'text-red-400' : 'text-green-400'}>
+                    {fmtSignedPct(s.pct_chg)}
+                  </span>
+                  <span
+                    className={`text-[10px] ${monthCls}`}
+                  >
+                    ({fmtSignedPct(s.month_end_pct)})
+                  </span>
+                </span>
+              </button>
+            );
+          })}
         </div>
       </div>
     );
   };
   const columns = [
     {
-      title: '二级行业', dataIndex: 'name', key: 'name', width: 150,
+      title: '二级行业', dataIndex: 'name', key: 'name', width: 110,
       sorter: (a: IndustryRow, b: IndustryRow) => a.name.localeCompare(b.name, 'zh-CN'),
       render: (_: unknown, r: IndustryRow) => (
         <div className="leading-tight">
@@ -320,7 +358,7 @@ const IndustryTable: React.FC<{
     { title: '成交额(亿)', dataIndex: 'amtYi', key: 'amtYi', align: 'right' as const, width: 95,
       sorter: (a: IndustryRow, b: IndustryRow) => (a.amtYi ?? -1) - (b.amtYi ?? -1),
       render: (v: number | null) => <span className="font-mono tabular-nums">{numCell(v, 1)}</span> },
-    { title: '成交额分位', dataIndex: 'amtPct', key: 'amtPct', align: 'right' as const, width: 80,
+    { title: '成交额分位', dataIndex: 'amtPct', key: 'amtPct', align: 'right' as const, width: 90,
       sorter: (a: IndustryRow, b: IndustryRow) => (a.amtPct ?? -1) - (b.amtPct ?? -1),
       render: pctCell },
     { title: '换手率%', dataIndex: 'tr', key: 'tr', align: 'right' as const, width: 85,
@@ -342,6 +380,8 @@ const IndustryTable: React.FC<{
         .swq-row-red > td { background: rgba(239,68,68,0.13) !important; }
         .swq-row-green > td { background: rgba(34,197,94,0.13) !important; }
         .swq-sel-row > td { background: rgba(245,158,11,0.18) !important; }
+        .swq-stock-beat { background: rgba(239,68,68,0.12); }
+        .swq-stock-beat:hover { background: rgba(239,68,68,0.18); }
       `}</style>
       <Table<IndustryRow>
         size="small"
@@ -363,7 +403,7 @@ const IndustryTable: React.FC<{
 };
 
 // ── 主面板 ──────────────────────────────────────────────────────
-const SwQuadrantPanel: React.FC = () => {
+const SwQuadrantPanel: React.FC<{ onStockJump?: (code: string) => void }> = ({ onStockJump }) => {
   const [span, setSpan] = useState<SwQuadrantSpan>('3y');
   const [data, setData] = useState<SwQuadrantResponse | null>(respCache.get(span) ?? null);
   const [loading, setLoading] = useState(false);
@@ -520,7 +560,12 @@ const SwQuadrantPanel: React.FC = () => {
             <div className="mb-1.5 text-xs font-semibold text-foreground">
               全部二级行业指标（{data.latest_date}） · 共 {industryRows.length} 个行业 · 分位 &lt;3% 红色 / &gt;95% 绿色（2 个及以上极低整行红底、反之绿底） · 点击行切换选中行业
             </div>
-            <IndustryTable rows={industryRows} selected={selected} onPick={setSelected} />
+            <IndustryTable
+              rows={industryRows}
+              selected={selected}
+              onPick={setSelected}
+              onStockJump={onStockJump}
+            />
           </div>
         </>
       )}

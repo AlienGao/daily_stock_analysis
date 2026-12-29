@@ -82,6 +82,7 @@ import {
   type IndexPeDjItem,
 } from '../api/publicFund';
 import { matchesPinyinKeyword as matchKw } from '../utils/pinyinSearch';
+import { isAbortedRequest, useRequestGuard } from '../hooks/useRequestGuard';
 
 const fmtYi = (yuan: number | null | undefined) => {
   if (yuan == null || Number.isNaN(yuan)) return '--';
@@ -1044,6 +1045,7 @@ const navColumns: ColumnsType<PublicFundNavItem> = [
 ];
 
 type ViewKey = 'oprisk' | 'mratio' | 'style' | 'flow' | 'funds' | 'stocks' | 'industry' | 'swind' | 'margin' | 'etf';
+type PageErrorKey = 'data' | 'fundsNav' | 'fundsScatter' | 'margin' | 'etf';
 
 // ── 基金展开：最近 4 个报告期重仓股变化 ──────────────────────
 
@@ -5380,7 +5382,6 @@ const PublicFundPage: React.FC = () => {
   const [industryData, setIndustryData] = useState<PublicFundIndustryResponse | null>(null);
   // 行业仓位：持仓视角 / 全市场视角（all = 展开各行业全部已映射个股）
   const [industryUniverse, setIndustryUniverse] = useState<'holdings' | 'all'>('all');
-  const industryRequestSeqRef = useRef(0);
   // 个股全量：持仓视角 / 全市场视角（all = 全量 A 股，含非持仓股）
   const [universe, setUniverse] = useState<'holdings' | 'all'>('all');
   // 个股全量：风险等级筛选（后端按公告风险标签过滤，all=不过滤）
@@ -5431,7 +5432,7 @@ const PublicFundPage: React.FC = () => {
   const [isLoading, setIsLoading] = useState(true);
   const [navLoading, setNavLoading] = useState(false);
   const [marginLoading, setMarginLoading] = useState(false);
-  const [error, setError] = useState<string | null>(null);
+  const [pageErrors, setPageErrors] = useState<Partial<Record<PageErrorKey, string>>>({});
   const [page, setPage] = useState(1);
   const [pageSize, setPageSize] = useState(50);
   const [sortBy, setSortBy] = useState<string | null>(null);
@@ -5455,6 +5456,20 @@ const PublicFundPage: React.FC = () => {
   const etfFetchedAtRef = useRef(0);
   // 个股全量最近拉取时间（用于定时自动刷新 KDJ 评分/评级等最新数据）
   const stocksFetchedAtRef = useRef(0);
+  const setPageError = useCallback((key: PageErrorKey, message: string | null) => {
+    setPageErrors((prev) => {
+      if ((prev[key] ?? null) === message) return prev;
+      const next = { ...prev };
+      if (message) next[key] = message;
+      else delete next[key];
+      return next;
+    });
+  }, []);
+  const { begin: beginLoad, isCurrent: isLoadCurrent } = useRequestGuard();
+  const { begin: beginFundsNav, isCurrent: isFundsNavCurrent } = useRequestGuard(view === 'funds');
+  const { begin: beginFundsScatter, isCurrent: isFundsScatterCurrent } = useRequestGuard(view === 'funds');
+  const { begin: beginMargin, isCurrent: isMarginCurrent } = useRequestGuard(view === 'margin');
+  const { begin: beginEtf, isCurrent: isEtfCurrent } = useRequestGuard(view === 'etf');
   // 各风格比值面板最新值的分位（key=面板缓存键 → {近1年分位%, 近3年分位%}），按两者均值升序排列面板
   // 排序弃用全量分位：趋势资产的全量分位被长周期上涨的「起点效应」抬高，短滚动窗口更贴近周期位置
   const [stylePcts, setStylePcts] = useState<Record<string, { p1: number | null; p3: number | null }>>({});
@@ -5512,32 +5527,35 @@ const PublicFundPage: React.FC = () => {
 
   const load = useCallback(async (silent = false) => {
     stocksFetchedAtRef.current = Date.now();
+    const ticket = beginLoad();
     if (!silent) {
       setIsLoading(true);
-      setError(null);
+      setPageError('data', null);
     }
     try {
       const shouldFetchIndustry = !(view === 'stocks' && industryData);
-      const industrySeq = shouldFetchIndustry ? ++industryRequestSeqRef.current : 0;
       const [topResp, indResp] = await Promise.all([
-        fetchPortfolioTop(page, pageSize, sortBy, sortOrder, keyword || null, universe, riskFilter === 'all' ? null : riskFilter),
+        fetchPortfolioTop(
+          page, pageSize, sortBy, sortOrder, keyword || null, universe,
+          riskFilter === 'all' ? null : riskFilter, ticket.signal,
+        ),
         shouldFetchIndustry
-          ? fetchPortfolioIndustry(0, industryUniverse).catch(() => null)
+          ? fetchPortfolioIndustry(0, industryUniverse, ticket.signal).catch(() => null)
           : Promise.resolve(industryData),
       ]);
+      if (!isLoadCurrent(ticket.seq)) return;
       setData(topResp);
-      if (!shouldFetchIndustry || industrySeq === industryRequestSeqRef.current) {
-        setIndustryData(indResp);
-      }
-      if (silent) setError(null);
+      if (shouldFetchIndustry) setIndustryData(indResp);
+      if (silent) setPageError('data', null);
     } catch (err) {
-      if (!silent) setError(err instanceof Error ? err.message : '加载失败');
+      if (isAbortedRequest(err) || !isLoadCurrent(ticket.seq)) return;
+      if (!silent) setPageError('data', err instanceof Error ? err.message : '加载失败');
     } finally {
-      if (!silent) setIsLoading(false);
+      if (isLoadCurrent(ticket.seq)) setIsLoading(false);
     }
     // industryData 仅用于判断是否已加载，避免翻页时重复请求
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [page, pageSize, sortBy, sortOrder, keyword, universe, riskFilter, industryUniverse]);
+  }, [page, pageSize, sortBy, sortOrder, keyword, universe, riskFilter, industryUniverse, beginLoad, isLoadCurrent, setPageError]);
 
   useEffect(() => {
     void load();
@@ -5561,17 +5579,23 @@ const PublicFundPage: React.FC = () => {
   }, [view, load]);
 
   const loadFunds = useCallback(async () => {
+    const ticket = beginFundsNav();
     setNavLoading(true);
+    setPageError('fundsNav', null);
     try {
-      const resp = await fetchNavOverview(navPage, navPageSize, navSortBy, navSortOrder, keyword || null);
+      const resp = await fetchNavOverview(
+        navPage, navPageSize, navSortBy, navSortOrder, keyword || null, ticket.signal,
+      );
+      if (!isFundsNavCurrent(ticket.seq)) return;
       setNavData(resp);
-      setError(null);
+      setPageError('fundsNav', null);
     } catch (err) {
-      setError(err instanceof Error ? err.message : '加载失败');
+      if (isAbortedRequest(err) || !isFundsNavCurrent(ticket.seq)) return;
+      setPageError('fundsNav', err instanceof Error ? err.message : '加载失败');
     } finally {
-      setNavLoading(false);
+      if (isFundsNavCurrent(ticket.seq)) setNavLoading(false);
     }
-  }, [navPage, navPageSize, navSortBy, navSortOrder, keyword]);
+  }, [navPage, navPageSize, navSortBy, navSortOrder, keyword, beginFundsNav, isFundsNavCurrent, setPageError]);
 
   // 仅在切到基金全量视图或其分页/排序变化时请求
   useEffect(() => {
@@ -5580,17 +5604,21 @@ const PublicFundPage: React.FC = () => {
 
   // 散点图：仅在切到基金全量视图时请求（后端与 nav-deviation 共用缓存，二次进入秒回）
   const loadNavDevScatter = useCallback(async () => {
+    const ticket = beginFundsScatter();
     setDevScatterLoading(true);
+    setPageError('fundsScatter', null);
     try {
-      const resp = await fetchNavDeviationScatter();
+      const resp = await fetchNavDeviationScatter(ticket.signal);
+      if (!isFundsScatterCurrent(ticket.seq)) return;
       setDevScatter(resp);
-      setError(null);
+      setPageError('fundsScatter', null);
     } catch (err) {
-      setError(err instanceof Error ? err.message : '加载失败');
+      if (isAbortedRequest(err) || !isFundsScatterCurrent(ticket.seq)) return;
+      setPageError('fundsScatter', err instanceof Error ? err.message : '加载失败');
     } finally {
-      setDevScatterLoading(false);
+      if (isFundsScatterCurrent(ticket.seq)) setDevScatterLoading(false);
     }
-  }, []);
+  }, [beginFundsScatter, isFundsScatterCurrent, setPageError]);
 
   // 点击散点 → 选中基金并以其代码过滤表格；取消选中则清空搜索
   const handleScatterSelect = useCallback((p: PublicFundNavDevScatterPoint | null) => {
@@ -5863,32 +5891,40 @@ const PublicFundPage: React.FC = () => {
   }, [stockKdjLatestMap]);
 
   const loadMargin = useCallback(async () => {
+    const ticket = beginMargin();
     setMarginLoading(true);
+    setPageError('margin', null);
     try {
-      const resp = await fetchIndustryMargin(30);
+      const resp = await fetchIndustryMargin(30, ticket.signal);
+      if (!isMarginCurrent(ticket.seq)) return;
       setMarginData(resp);
       marginFetchedAtRef.current = Date.now();
-      setError(null);
+      setPageError('margin', null);
     } catch (err) {
-      setError(err instanceof Error ? err.message : '加载失败');
+      if (isAbortedRequest(err) || !isMarginCurrent(ticket.seq)) return;
+      setPageError('margin', err instanceof Error ? err.message : '加载失败');
     } finally {
-      setMarginLoading(false);
+      if (isMarginCurrent(ticket.seq)) setMarginLoading(false);
     }
-  }, []);
+  }, [beginMargin, isMarginCurrent, setPageError]);
 
   const loadEtfMargin = useCallback(async (merged = false) => {
+    const ticket = beginEtf();
     setEtfLoading(true);
+    setPageError('etf', null);
     try {
-      const resp = await fetchEtfMargin(30, merged);
+      const resp = await fetchEtfMargin(30, merged, ticket.signal);
+      if (!isEtfCurrent(ticket.seq)) return;
       setEtfData(resp);
       etfFetchedAtRef.current = Date.now();
-      setError(null);
+      setPageError('etf', null);
     } catch (err) {
-      setError(err instanceof Error ? err.message : '加载失败');
+      if (isAbortedRequest(err) || !isEtfCurrent(ticket.seq)) return;
+      setPageError('etf', err instanceof Error ? err.message : '加载失败');
     } finally {
-      setEtfLoading(false);
+      if (isEtfCurrent(ticket.seq)) setEtfLoading(false);
     }
-  }, []);
+  }, [beginEtf, isEtfCurrent, setPageError]);
 
   // 切到行业两融/ETF 视图时：首次请求；已有数据但超过 5 分钟（跨交易日可能已披露新数据）也重拉
   useEffect(() => {
@@ -5931,7 +5967,24 @@ const PublicFundPage: React.FC = () => {
       : view === 'industry' ? industryData?.report_date : data?.report_date;
 
   // 刷新按钮按当前 Tab 分发（此前只调 load()，对 ETF/行业两融无效）
-  const anyLoading = isLoading || navLoading || marginLoading || etfLoading || devScatterLoading;
+  const activeLoading = view === 'funds'
+    ? navLoading || devScatterLoading
+    : view === 'margin'
+      ? marginLoading
+      : view === 'etf'
+        ? etfLoading
+        : view === 'stocks' || view === 'industry'
+          ? isLoading
+          : false;
+  const activeError = view === 'funds'
+    ? pageErrors.fundsNav || pageErrors.fundsScatter || null
+    : view === 'stocks' || view === 'industry'
+      ? pageErrors.data || null
+      : view === 'margin'
+        ? pageErrors.margin || null
+        : view === 'etf'
+          ? pageErrors.etf || null
+          : null;
   const handleRefresh = useCallback(() => {
     if (view === 'funds') { void loadFunds(); void loadNavDevScatter(); }
     else if (view === 'oprisk') { /* 机会风险与市场风控面板均自带刷新 */ }
@@ -6019,15 +6072,15 @@ const PublicFundPage: React.FC = () => {
                 prefix={<Search className="h-3.5 w-3.5 shrink-0 text-tertiary-text" />}
               />
             </div>
-            <Button variant="secondary" size="sm" disabled={anyLoading} onClick={handleRefresh} className="shrink-0 whitespace-nowrap">
-              <RefreshCw className={`mr-1.5 h-3.5 w-3.5 ${anyLoading ? 'animate-spin' : ''}`} />
+            <Button variant="secondary" size="sm" disabled={activeLoading} onClick={handleRefresh} className="shrink-0 whitespace-nowrap">
+              <RefreshCw className={`mr-1.5 h-3.5 w-3.5 ${activeLoading ? 'animate-spin' : ''}`} />
               刷新
             </Button>
           </div>
         </div>
 
-        {error ? (
-          <EmptyState title="加载失败" description={error} />
+        {activeError ? (
+          <EmptyState title="加载失败" description={activeError} />
         ) : view === 'oprisk' ? (
           // 机会风险独立 Tab：KDJ 超买/超卖占比面板自带数据加载；下方为市场风控曲线（指数级风控值 + 跑赢市场家数占比，自带加载与公式说明）
           <div className="flex flex-col gap-3">
@@ -6194,7 +6247,7 @@ const PublicFundPage: React.FC = () => {
           )
         ) : view === 'swind' ? (
           // 申万行业位置象限：二级行业四指标分位轨迹 2×2 散点图（自带加载与分级选择框）
-          <SwQuadrantPanel />
+          <SwQuadrantPanel onStockJump={handleStockJump} />
         ) : view === 'industry' ? (
           !industryData || industryData.industries.length === 0 ? (
             <EmptyState

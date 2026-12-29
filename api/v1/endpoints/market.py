@@ -5,7 +5,7 @@ from __future__ import annotations
 
 import logging
 import math
-from datetime import date
+from datetime import date, timedelta
 import threading
 from typing import Any, NamedTuple, Optional
 
@@ -4339,11 +4339,36 @@ def get_sw_quadrant_members(
         bare = {m.ts_code: m.ts_code.split(".")[0] for m in members}
         member_df = _pd.DataFrame(
             [{"ts_code": m.ts_code, "bare": bare[m.ts_code], "name": m.name} for m in members])
+        code_in = ",".join(chr(39) + b + chr(39) for b in set(bare.values()))
         latest = _pd.read_sql(text(
             "SELECT sd.code, sd.close, sd.pct_chg, sd.date FROM stock_daily sd "
             "JOIN (SELECT code, MAX(date) AS max_date FROM stock_daily GROUP BY code) t "
             "ON sd.code = t.code AND sd.date = t.max_date "
-            f"WHERE sd.code IN ({','.join(chr(39) + b + chr(39) for b in set(bare.values()))})"), conn)
+            f"WHERE sd.code IN ({code_in})"), conn)
+
+        # 距上月末涨幅：以全市场最新数据日所在月份的上一自然月最后一天为截止日，
+        # 取每只成分股在该日及之前最近一条收盘价。与展示的最新收盘价一致，使用不复权价。
+        month_end = None
+        latest_day_raw = conn.execute(text("SELECT MAX(date) FROM stock_daily")).scalar()
+        if latest_day_raw:
+            try:
+                latest_date = date.fromisoformat(str(latest_day_raw)[:10])
+                month_end = (latest_date.replace(day=1) - timedelta(days=1)).isoformat()
+            except ValueError:
+                month_end = None
+        month_end_close: dict[str, float] = {}
+        if month_end:
+            month_end_rows = _pd.read_sql(text(
+                "SELECT sd.code, sd.close FROM stock_daily sd "
+                "JOIN (SELECT code, MAX(date) AS max_date FROM stock_daily "
+                "      WHERE date <= :month_end "
+                f"      AND code IN ({code_in}) GROUP BY code) t "
+                "ON sd.code = t.code AND sd.date = t.max_date "
+                f"WHERE sd.code IN ({code_in})"), conn, params={"month_end": month_end})
+            month_end_close = {
+                r.code: float(r.close) for r in month_end_rows.itertuples()
+                if r.close is not None and float(r.close) > 0
+            }
     session.commit()
 
     price_map = {r.code: (float(r.close), float(r.pct_chg), str(r.date))
@@ -4355,7 +4380,14 @@ def get_sw_quadrant_members(
         if r.bare in price_map:
             close, pct, date_s = price_map[r.bare]
             date_s = f"{date_s[:4]}-{date_s[4:6]}-{date_s[6:]}" if date_s and len(date_s) == 8 else date_s
-        stocks.append(SwMemberStock(code=r.ts_code, name=r.name, close=close, pct_chg=pct, date=date_s))
+        month_end_pct = None
+        if close is not None and r.bare in month_end_close:
+            month_end_close_val = month_end_close[r.bare]
+            month_end_pct = round((close / month_end_close_val - 1) * 100, 2)
+        stocks.append(SwMemberStock(
+            code=r.ts_code, name=r.name, close=close, pct_chg=pct,
+            month_end_pct=month_end_pct, date=date_s,
+        ))
 
     resp = SwMemberResponse(
         l2_code=code,

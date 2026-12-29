@@ -8,6 +8,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 > Release notes are generated from merged PRs and archived here by version. For the published notes, see [GitHub Releases](https://github.com/ZhuLinsen/daily_stock_analysis/releases).
 
 ## [Unreleased]
+- [改进] 公募「申万行业」展开成分股中，距上月末涨幅跑赢所属行业指数较上月末涨幅的个股增加红色背景高亮，并展示行业指数涨幅图例
+- [修复] 公募页切换 Tab 后旧请求仍可能覆盖当前数据或把错误显示到新 Tab：页面级请求支持取消并在新请求时使旧响应失效，错误与刷新按钮 loading 按 Tab/数据源隔离
+- [改进] 公募「申万行业」展开成分股在名称后展示股票代码，在最新涨跌幅后用括号展示距上月末涨幅（按最新收盘较上一自然月末最后交易日收盘计算），点击个股可跳转到「个股全量」并自动按代码筛选定位
 - [改进] 公募「行业仓位」新增「持仓视角 / 全市场」切换（页面默认全市场）：全市场视角下各行业展开列表包含同花顺行业映射的全部个股（含非基金持仓，未持仓股持仓市值/基金数为 0）；行业仓位、持仓市值、持仓个股数、环比及行业分类计数仍按基金持仓口径；`/api/v1/public-fund/portfolio-industry` 新增 `universe=holdings|all`
 - [修复] 市场风控曲线「跑赢市场家数占比」误用缺少当日复权因子的缓存：将个股最新更新时间及当日复权因子数量/更新时间纳入缓存指纹，复权因子晚到或同日修订时自动重算；环比差值单位由 `%` 改为“个百分点”
 - [改进] 机会风险「个股评分排行」的「评分」列头下方展示 A 股、港股各自的评分日期，例如 A股 2026-12-25 / 港股 2026-12-28，随排行快照评分日同步
