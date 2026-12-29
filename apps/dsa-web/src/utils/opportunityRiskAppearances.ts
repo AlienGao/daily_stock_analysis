@@ -1,5 +1,22 @@
 import type { OpriskRankItem, OpriskRiseRankingsResponse } from '../api/publicFund';
 
+export type OpriskRankMode = 'return' | 'win_rate';
+
+/** 页面按收益/按胜率切换时，把各板块时段榜单替换为对应榜单成员。 */
+export function opriskRankViewData(
+  data: OpriskRiseRankingsResponse | null,
+  mode: OpriskRankMode,
+): OpriskRiseRankingsResponse | null {
+  if (!data || mode === 'return') return data;
+  return {
+    ...data,
+    boards: data.boards.map((board) => ({
+      ...board,
+      windows: board.windows.map((win) => ({ ...win, items: win.win_rate_items ?? [] })),
+    })),
+  };
+}
+
 export type OpriskRankAppearance = {
   key: string;
   code: string;
@@ -80,6 +97,27 @@ export type OpriskRankProfitTop = {
   rank: number;
   avgProfitPct: number;
 };
+
+export type OpriskRankProfitPick = OpriskRankProfitTop & { score: number };
+
+/** 在给定 TOP5 榜单中取当前评分最高的一只；同分按代码升序。 */
+export function pickHighestScoredProfitTop(
+  top: OpriskRankProfitTop[],
+  scoreByKey: ReadonlyMap<string, number>,
+): OpriskRankProfitPick | null {
+  const scored: OpriskRankProfitPick[] = [];
+  for (const item of top) {
+    const score = scoreByKey.get(item.key);
+    if (score == null || !Number.isFinite(score)) continue;
+    scored.push({ ...item, score });
+  }
+  scored.sort((a, b) => (
+    b.score - a.score
+    || a.code.localeCompare(b.code)
+    || a.market.localeCompare(b.market)
+  ));
+  return scored[0] ?? null;
+}
 
 /** 全榜各股「时段内盈利时段占比」的算术平均（剔除 1月/3月/1年 维度）；同均值按平均累计收益降序，取前五。 */
 export function collectOpriskTopProfitRatios(data: OpriskRiseRankingsResponse | null): OpriskRankProfitTop[] {

@@ -37,6 +37,9 @@ import { matchesPinyinKeyword } from '../../utils/pinyinSearch';
 import {
   collectOpriskTopAppearances,
   collectOpriskTopProfitRatios,
+  opriskRankViewData,
+  pickHighestScoredProfitTop,
+  type OpriskRankMode,
 } from '../../utils/opportunityRiskAppearances';
 import { TechnicalScorePartsTags, TechnicalScoreTooltipContent } from '../common';
 
@@ -611,18 +614,9 @@ const OpriskRiseRankingsSection: React.FC<{
   onPick: (item: OpriskRankItem) => void;
   scoreTopKeys: ReadonlySet<string>;
 }> = ({ data, loading, error, onPick, scoreTopKeys }) => {
-  const [rankMode, setRankMode] = useState<'return' | 'win_rate'>('return');
-  const [rankSort, setRankSort] = useState<'return' | 'win_rate'>('return');
-  const viewData = useMemo(() => {
-    if (!data || rankMode === 'return') return data;
-    return {
-      ...data,
-      boards: data.boards.map((b) => ({
-        ...b,
-        windows: b.windows.map((w) => ({ ...w, items: w.win_rate_items ?? [] })),
-      })),
-    };
-  }, [data, rankMode]);
+  const [rankMode, setRankMode] = useState<OpriskRankMode>('return');
+  const [rankSort, setRankSort] = useState<OpriskRankMode>('return');
+  const viewData = useMemo(() => opriskRankViewData(data, rankMode), [data, rankMode]);
   const topAppearances = useMemo(() => collectOpriskTopAppearances(viewData), [viewData]);
   const topAppearanceByKey = useMemo(
     () => new Map(topAppearances.map((a) => [a.key, a])),
@@ -899,6 +893,25 @@ const OpportunityRiskPanel: React.FC<{
       overheat_score: it.overheat_score,
     }))
   ), [opriskRankings]);
+
+  const opriskScoreByKey = useMemo(
+    () => new Map(opriskScoreDrawerStocks.map((item) => [
+      `${item.stock.market}:${item.stock.code}`,
+      item.score,
+    ] as const)),
+    [opriskScoreDrawerStocks],
+  );
+
+  const scoreDrawerTopProfitPicks = useMemo(() => ({
+    returnMode: pickHighestScoredProfitTop(
+      collectOpriskTopProfitRatios(opriskRankings),
+      opriskScoreByKey,
+    ),
+    winRateMode: pickHighestScoredProfitTop(
+      collectOpriskTopProfitRatios(opriskRankViewData(opriskRankings, 'win_rate')),
+      opriskScoreByKey,
+    ),
+  }), [opriskRankings, opriskScoreByKey]);
 
   const opriskScoreTopKeys = useMemo(
     () => new Set((opriskRankings?.score_ranking ?? []).map((it) => `${it.market}:${it.code}`)),
@@ -2428,6 +2441,62 @@ const OpportunityRiskPanel: React.FC<{
         destroyOnHidden
       >
         <div className="flex flex-col gap-3">
+          <div data-testid="score-profit-top-picks" aria-busy={opriskRankingsLoading}>
+            <div className="mb-1.5 flex flex-wrap items-center gap-1.5 text-xs font-medium text-secondary-text">
+              <span>全榜平均盈利时段占比 TOP5 · 当前评分最高</span>
+              <Tooltip title="按页面收益榜/胜率榜的全榜统计：剔除 1月/3月/1年窗口，取平均盈利时段占比前五后，再在其中选当前技术评分最高的一只；同分按代码升序。">
+                <span className="cursor-help text-tertiary-text">?</span>
+              </Tooltip>
+              <span className="ml-auto text-[10px] font-normal text-tertiary-text">点击卡片叠加到机会风险曲线</span>
+            </div>
+            <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+              {([
+                ['当前收益榜', scoreDrawerTopProfitPicks.returnMode],
+                ['当前胜率榜', scoreDrawerTopProfitPicks.winRateMode],
+              ] as const).map(([label, pick]) => (
+                <button
+                  key={label}
+                  type="button"
+                  disabled={!pick}
+                  aria-label={pick ? `叠加 ${pick.name ?? pick.code} 到机会风险曲线` : undefined}
+                  onClick={() => {
+                    if (!pick) return;
+                    setScoreDrawerOpen(false);
+                    void loadStock(pick.code, pick.market);
+                    containerRef.current?.scrollIntoView?.({ behavior: 'smooth', block: 'center' });
+                  }}
+                  className={`w-full rounded-lg border border-white/10 bg-white/[0.03] px-2.5 py-2 text-left transition-colors ${pick ? 'cursor-pointer hover:bg-white/[0.06]' : ''}`}
+                >
+                  <div className="flex items-center justify-between gap-2 text-[10px] text-tertiary-text">
+                    <span>{label} · 全榜平均盈利时段占比 TOP5</span>
+                    {pick ? <span className="font-mono">榜内第 {pick.rank} 名</span> : null}
+                  </div>
+                  {pick ? (
+                    <>
+                      <div className="mt-1 flex items-center justify-between gap-2">
+                        <span className="truncate text-sm font-medium text-foreground">{pick.name ?? pick.code}</span>
+                        <span
+                          className="shrink-0 rounded px-1.5 py-0.5 font-mono text-xs font-semibold"
+                          style={{ color: GOLD, backgroundColor: 'rgba(234,179,8,0.14)' }}
+                        >
+                          {pick.score}分
+                        </span>
+                      </div>
+                      <div className="mt-0.5 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[10px] text-secondary-text">
+                        <span className="font-mono">{pick.code}</span>
+                        <span>平均盈利时段占比 {pick.avgProfitPct.toFixed(1)}%</span>
+                        <span>上榜 {pick.count} 次</span>
+                      </div>
+                    </>
+                  ) : (
+                    <div className="mt-1 text-xs text-tertiary-text">
+                      {opriskRankingsLoading ? '加载中…' : '暂无可用评分'}
+                    </div>
+                  )}
+                </button>
+              ))}
+            </div>
+          </div>
           <Input
             allowClear
             aria-label="搜索评分排行个股"

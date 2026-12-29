@@ -1,0 +1,3 @@
+﻿scenario,segments,avg_tied_stocks,avg_segment_pct,win_rate_pct,cumulative_return_pct,worst_segment_pct,max_drawdown_pct
+胜率榜出现次数TOP5：最高分并列全部纳入,29,1.0690,6.3556,72.4138,373.9529,-20.9514,20.9514
+胜率榜盈利时段TOP5：最高分并列全部纳入,29,1.0690,11.4870,79.3103,1485.6634,-6.3667,6.4335

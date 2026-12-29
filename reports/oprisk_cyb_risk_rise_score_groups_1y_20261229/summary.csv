@@ -1,0 +1,6 @@
+﻿key,label,segments,avg_segment_pct,median_segment_pct,win_rate_pct,best_segment_pct,worst_segment_pct,cumulative_return_pct,arithmetic_sum_pct,max_drawdown_pct
+g1_return_pct,评分前二（等权）,10,5.4990,3.7787,70.0000,48.3336,-17.9425,53.6121,54.9904,17.9425
+g2_return_pct,上升榜最高+下降榜最高（等权）,10,7.5965,3.6292,80.0000,48.3336,-5.1901,93.2755,75.9651,5.1901
+g3_return_pct,评分最高（单票）,10,8.1596,3.3069,70.0000,70.2514,-19.9618,83.8864,81.5956,19.9618
+pool_equal_weight_return_pct,候选池等权（参照）,10,8.3785,9.3739,90.0000,16.0709,-2.4662,120.1241,83.7846,2.4662
+cyb_index_return_pct,创业板指（参照）,10,4.3347,3.2815,70.0000,14.7129,-6.3440,50.0741,43.3467,6.3440

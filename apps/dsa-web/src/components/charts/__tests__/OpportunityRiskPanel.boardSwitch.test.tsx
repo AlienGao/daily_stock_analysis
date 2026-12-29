@@ -835,6 +835,108 @@ describe('机会风险个股评分排行抽屉', () => {
   });
 });
 
+describe('机会风险个股评分排行顶部盈利时段 TOP5 摘要', () => {
+  it('同时展示收益榜与胜率榜平均盈利时段占比 TOP5 中评分最高个股', async () => {
+    const seg = (pct: number) => ({ start: '2026-01-01', end: '2026-01-02', pct });
+    const rankItem = (
+      code: string, name: string, market: 'A' | 'HK', pct: number, segPcts: number[],
+    ) => ({
+      code,
+      name,
+      market,
+      pct,
+      days: segPcts.length,
+      segs_total: segPcts.length,
+      win_rate: 80,
+      segments: segPcts.map(seg),
+    });
+    const scoreItem = (
+      code: string, name: string, market: 'A' | 'HK', score: number,
+    ) => ({
+      code,
+      name,
+      market,
+      score,
+      previous_score: score,
+      score_change: 0,
+      trend_score: 0,
+      opportunity_score: 0,
+      overheat_score: 0,
+      return_rank: true,
+      win_rate_rank: false,
+    });
+    apiMocks.fetchKdjBreadth.mockResolvedValue(allResponse);
+    apiMocks.fetchOpriskRiseRankings.mockResolvedValue({
+      latest_date: DATES[DATES.length - 1],
+      limit_a: 10,
+      limit_hk: 5,
+      snapshot_version: 7,
+      boards: [{
+        board: 'all',
+        label: '全市场',
+        windows: [{
+          key: '3y',
+          label: '3年',
+          start: DATES[0],
+          end: DATES[DATES.length - 1],
+          items: [
+            rankItem('600519', '贵州茅台', 'A', 10, [1, 1]),
+            rankItem('000001', '平安银行', 'A', 20, [1, -1]),
+          ],
+          win_rate_items: [
+            rankItem('000002', '万科A', 'A', 5, [1, 1]),
+            rankItem('09988', '阿里巴巴', 'HK', 8, [1, -1]),
+          ],
+        }],
+      }],
+      score_ranking_all: [
+        scoreItem('600519', '贵州茅台', 'A', 80),
+        scoreItem('000001', '平安银行', 'A', 95),
+        scoreItem('000002', '万科A', 'A', 88),
+        scoreItem('09988', '阿里巴巴', 'HK', 99),
+      ],
+    });
+    apiMocks.fetchStockPeriodSeries.mockImplementation(async (code: string, _start: string, _end: string, market: 'A' | 'HK') => ({
+      code,
+      name: code === '000001' ? '平安银行' : '阿里巴巴',
+      market,
+      points: [
+        { date: DATES[0], close: 1 },
+        { date: DATES[DATES.length - 1], close: 2 },
+      ],
+    }));
+
+    render(<OpportunityRiskPanel />);
+    await screen.findByText('上升段指数累计涨幅');
+    fireEvent.click(screen.getByTitle('个股评分排行'));
+    const drawer = (await screen.findByText('个股评分排行（较上一交易日）'))
+      .closest('.ant-drawer') as HTMLElement | null;
+    expect(drawer).not.toBeNull();
+    const view = within(drawer!);
+    const banner = await view.findByTestId('score-profit-top-picks');
+    const b = within(banner);
+
+    expect(await b.findByText('平安银行')).toBeInTheDocument();
+    expect(b.getByText('95分')).toBeInTheDocument();
+    expect(await b.findByText('阿里巴巴')).toBeInTheDocument();
+    expect(b.getByText('99分')).toBeInTheDocument();
+    expect(b.getByText('当前收益榜 · 全榜平均盈利时段占比 TOP5')).toBeInTheDocument();
+    expect(b.getByText('当前胜率榜 · 全榜平均盈利时段占比 TOP5')).toBeInTheDocument();
+    expect(b.getAllByText('榜内第 2 名')).toHaveLength(2);
+    expect(b.getAllByText('平均盈利时段占比 50.0%')).toHaveLength(2);
+    // 两榜均按当前技术评分选最高，而不是取平均盈利时段占比第一名。
+    expect(b.queryByText('贵州茅台')).not.toBeInTheDocument();
+    expect(b.queryByText('万科A')).not.toBeInTheDocument();
+
+    fireEvent.click(b.getByRole('button', { name: '叠加 平安银行 到机会风险曲线' }));
+    await waitFor(() => {
+      expect(apiMocks.fetchStockPeriodSeries).toHaveBeenLastCalledWith(
+        '000001', DATES[0], DATES[DATES.length - 1], 'A', true,
+      );
+    });
+  });
+});
+
 describe('收藏抽屉两个表格评分标签', () => {
   it('收藏标的与上升段累计涨幅榜均展示最新评分标签，0 分项不展示', async () => {
     localStorage.setItem('dsa-oprisk-favorite-stocks', JSON.stringify([
