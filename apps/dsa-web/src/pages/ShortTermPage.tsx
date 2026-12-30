@@ -17,7 +17,7 @@ const ShortTermPage: React.FC = () => {
         <div>
           <h1 className="text-lg font-semibold">短线</h1>
           <p className="mt-1 text-xs text-tertiary-text">
-            通达信行业阶段与涨停梯队 · 盘后公开快照本地落库，每日自动更新
+            申万一级成交阶段 + 申万二级涨停热度 · Tushare 本地落库，每日自动更新
           </p>
         </div>
         <Segmented<ShortTermTab>

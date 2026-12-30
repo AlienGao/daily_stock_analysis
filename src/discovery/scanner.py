@@ -1117,10 +1117,11 @@ def refresh_daily_basic_postmarket(tushare_fetcher) -> int:
 
 
 def refresh_sw_index_daily_postmarket(tushare_fetcher) -> int:
-    """盘后增量同步申万行业指数日线（sw_index_daily，SW2021 L2）。
+    """盘后增量同步申万行业指数日线（sw_index_daily，SW2021 L1+L2）。
 
     复用 scripts/backfill_sw_index_daily.py 的增量逻辑（按表内各指数最新日期续拉），
     返回落库行数；分类表每次顺带刷新（L1+L2 全存，前端层级下拉依赖）。
+    短线页行业阶段使用 L1 成交阶段、涨停热度使用 L2，因此两层都需要每日同步。
 
     Returns:
         落库行数，失败返回 0
@@ -1146,7 +1147,7 @@ def refresh_sw_index_daily_postmarket(tushare_fetcher) -> int:
 
         cls = fetch_sw_classify(tushare_fetcher)
         upsert_basic(db, cls)
-        codes = [(r["ts_code"], r["name"]) for r in cls if r["level"] == "L2"]
+        codes = [(r["ts_code"], r["name"]) for r in cls if r["level"] in ("L1", "L2")]
 
         with db.get_session() as session:
             last_dates: dict[str, str] = {}
@@ -1184,6 +1185,23 @@ def refresh_sw_index_daily_postmarket(tushare_fetcher) -> int:
         return total
     except Exception as e:
         logger.warning("[Scanner] 盘后 sw_index_daily 同步失败: %s", e)
+        return 0
+
+
+def refresh_limit_list_daily_postmarket(tushare_fetcher) -> int:
+    """盘后增量同步 Tushare limit_list_d 涨跌停/炸板明细（短线页申万口径涨停数据源）。"""
+    try:
+        import sys as _sys
+        from pathlib import Path as _Path
+
+        root = _Path(__file__).resolve().parent.parent
+        if str(root) not in _sys.path:
+            _sys.path.insert(0, str(root))
+        from scripts.fetch_sw_limit_daily import collect as sync_limit_daily
+
+        return sync_limit_daily()
+    except Exception as e:
+        logger.warning("[Scanner] 盘后 limit_list_daily 同步失败: %s", e)
         return 0
 
 
@@ -2247,6 +2265,7 @@ def refresh_postmarket_data(
         ("institution_survey", lambda: refresh_institution_survey_postmarket()),
         ("broker_recommend", lambda: refresh_broker_recommend_postmarket(tushare_fetcher)),
         ("sw_index_daily", lambda: refresh_sw_index_daily_postmarket(tushare_fetcher)),
+        ("limit_list_daily", lambda: refresh_limit_list_daily_postmarket(tushare_fetcher)),
         ("ths_industry_index_daily", lambda: refresh_ths_industry_index_postmarket(tushare_fetcher)),
         ("hk_ggt_components", lambda: refresh_hk_ggt_components_postmarket(akshare_fetcher)),
         ("hk_stock_daily", lambda: refresh_hk_stock_daily_postmarket()),

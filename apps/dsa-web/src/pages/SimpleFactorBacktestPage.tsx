@@ -1942,7 +1942,7 @@ const SimpleFactorBacktestPage: React.FC = () => {
                                 cx={props.cx}
                                 cy={props.cy}
                                 r={isLast ? 4 : crisis ? 4.5 : 3.5}
-                                fill={crisis ? '#dc2626' : '#fbbf24'}
+                                fill={crisis ? '#dc2626' : isLast ? '#fbbf24' : '#ef4444'}
                                 stroke={isLast ? '#fff' : '#fbbf24'}
                                 strokeWidth={isLast ? 1.5 : 1}
                               />

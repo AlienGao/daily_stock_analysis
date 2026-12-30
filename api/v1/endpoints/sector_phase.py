@@ -1,13 +1,13 @@
-"""行业阶段 / 涨停热度演化数据（复刻参考站 #sectors）。
+"""行业阶段 / 涨停热度演化数据（短线页：申万一级成交阶段 + 申万二级涨停热度）。
 
 口径：
-- 行业分类统一使用 ths_industry_map（同花顺行业，90 个二级行业），
-  按成交额取最近交易日 Top 30 作为观察集合。
-- 行业成交阶段：以 stock_daily 个股成交额汇总出行业成交额与成交额加权涨跌幅，
-  相对沪深 300（000300.SH）计算超额，按成交占比相对前十日中位数的倍数与
-  超额表现划分「启动期 / 持续走强 / 高潮期 / 退潮期 / 观察中」。
-- 涨停热度：以 limit_pool 当日涨停股按 ths_industry_map 映射行业，
-  统计家数、连板数与近三日路径，按增减与集中度划分阶段。
+- 行业成交阶段（行业阶段页）：申万 2021 一级行业 31 个，直接取 sw_index_daily 的
+  amount / pct_change，相对沪深 300 计算超额，按成交占比相对不含当日的前十日中位数
+  的倍数与超额表现划分「启动期 / 持续走强 / 高潮期 / 退潮期 / 观察中」。
+- 涨停热度（行业阶段页 + 涨停梯队页）：申万二级行业（sw_index_daily L2 公开 124 个），
+  涨停明细取 limit_list_daily（Tushare limit_list_d），经 sw_index_member 精确归属
+  到申万二级，再按 sw_index_basic.parent_code 汇总到一级。
+- 若本地申万数据缺失，回退参考站通达信快照，再回退同花顺本地聚合。
 """
 
 from __future__ import annotations
@@ -30,6 +30,7 @@ DB_PATH = ROOT / "data" / "stock_analysis.db"
 TDX_DB_PATH = ROOT / "data" / "tdx_sector.db"
 TOP_N = 30
 DAYS = 20
+SW_HISTORY_DAYS = 60
 CACHE_TTL = 600
 TDX_SYNC_INTERVAL = 3600
 
@@ -329,7 +330,354 @@ def _load_tdx_ladder(day: Optional[str] = None) -> Optional[Dict[str, Any]]:
         conn.close()
 
 
+def _fmt_day(d: str) -> str:
+    s = str(d).replace("-", "")
+    return f"{s[:4]}-{s[4:6]}-{s[6:8]}"
+
+
+def _fmt_time(v: Optional[str]) -> Optional[str]:
+    if v is None:
+        return None
+    s = str(v).strip()
+    if not s:
+        return None
+    if s.isdigit():
+        s = s.zfill(6)
+        return f"{s[:2]}:{s[2:4]}:{s[4:6]}"
+    return s
+
+
+def _load_sw_raw(conn: sqlite3.Connection, days: int = DAYS) -> Dict[str, Any]:
+    """读取申万一级/二级日线、成分股映射、涨停明细与沪深300涨跌幅。"""
+    l1_dates = [r[0] for r in conn.execute(
+        "SELECT DISTINCT d.trade_date FROM sw_index_daily d "
+        "JOIN sw_index_basic b ON d.ts_code = b.ts_code WHERE b.level='L1' "
+        "ORDER BY d.trade_date DESC LIMIT ?",
+        (days + 1,),
+    )]
+    l1_dates.sort()
+    if len(l1_dates) < 2:
+        return {"dates": [], "l1_map": {}, "l2_map": {}, "price": {}, "hs300": {},
+                "member": {}, "limits": {}, "broken": {}, "stock_pct": {}}
+
+    dates = [_fmt_day(d) for d in l1_dates]
+    l1_map = {r[0]: r[1] for r in conn.execute(
+        "SELECT ts_code, name FROM sw_index_basic WHERE level='L1'"
+    )}
+    l2_map = {r[0]: r[1] for r in conn.execute(
+        "SELECT ts_code, name FROM sw_index_basic WHERE level='L2'"
+    )}
+    # 只保留当日有日线的公开二级行业（通常 124 个）
+    active_l2 = {r[0] for r in conn.execute(
+        "SELECT DISTINCT ts_code FROM sw_index_daily WHERE trade_date=?",
+        (l1_dates[-1],),
+    )} & set(l2_map)
+
+    # 申万一级日线：amount 单位万元 → 亿元
+    price: Dict[str, Dict[str, Dict[str, float]]] = defaultdict(dict)
+    for td, name, amt, pct in conn.execute(
+        "SELECT d.trade_date, d.name, d.amount, d.pct_change FROM sw_index_daily d "
+        "JOIN sw_index_basic b ON d.ts_code=b.ts_code "
+        "WHERE b.level='L1' AND d.trade_date >= ?",
+        (l1_dates[0],),
+    ):
+        if name and amt is not None:
+            price[_fmt_day(td)][name] = {"amt": float(amt) / 1e4, "pct": _fmt(pct, 2)}
+
+    # 沪深300 涨跌幅
+    hs300: Dict[str, float] = {}
+    for td, pct in conn.execute(
+        "SELECT trade_date, pct_chg FROM index_daily "
+        "WHERE ts_code='000300.SH' AND trade_date >= ?",
+        (l1_dates[0],),
+    ):
+        if pct is not None:
+            hs300[_fmt_day(td)] = float(pct)
+
+    # 个股 → (申万二级代码, 申万二级名, 申万一级名)
+    member: Dict[str, tuple[str, str, str]] = {}
+    for code, l2_code, l2_name, l1_name in conn.execute(
+        "SELECT m.ts_code, m.l2_code, b.name, b.parent_name "
+        "FROM sw_index_member m LEFT JOIN sw_index_basic b ON m.l2_code=b.ts_code"
+    ):
+        if code and l2_code:
+            member[str(code).split(".")[0]] = (l2_code, l2_name or "", l1_name or "")
+
+    # 涨停 / 炸板明细（最近 90 自然日，覆盖 60 个交易日）
+    limit_days = [r[0] for r in conn.execute(
+        "SELECT DISTINCT trade_date FROM limit_list_daily ORDER BY trade_date DESC LIMIT 90"
+    )]
+    limit_days.sort()
+    limits: Dict[str, Dict[str, Dict[str, Any]]] = defaultdict(dict)
+    broken: Dict[str, set[str]] = defaultdict(set)
+    if limit_days:
+        ph = ",".join("?" for _ in limit_days)
+        for td, code, name, lt, times, first, last, opens, fmv, fd, amt, pct, turn in conn.execute(
+            f"SELECT trade_date, code, name, limit_type, limit_times, first_time, last_time, "
+            f"open_times, float_mv, fd_amount, amount, pct_chg, turnover_ratio "
+            f"FROM limit_list_daily WHERE trade_date IN ({ph})",
+            limit_days,
+        ):
+            d = _fmt_day(td)
+            c6 = str(code).split(".")[0]
+            if lt == "U":
+                limits[d][c6] = {
+                    "code": c6, "name": name, "boards": int(times or 1),
+                    "first": _fmt_time(first), "last": _fmt_time(last),
+                    "openings": int(opens or 0),
+                    "float_value": _fmt((fmv or 0) / 1e8, 2),
+                    "seal_amount": _fmt((fd or 0) / 1e8, 2),
+                    "amount": _fmt((amt or 0) / 1e8, 2),
+                    "pct_chg": _fmt(pct, 2), "turn": _fmt(turn, 2),
+                }
+            elif lt == "Z":
+                broken[d].add(c6)
+
+    # 个股当日涨跌幅（用于「昨涨停样本上涨率」）
+    stock_pct: Dict[str, Dict[str, float]] = defaultdict(dict)
+    if limit_days:
+        ph = ",".join("?" for _ in limit_days)
+        for d, code, pct in conn.execute(
+            f"SELECT date, code, pct_chg FROM stock_daily "
+            f"WHERE date IN ({ph}) AND pct_chg IS NOT NULL",
+            [_fmt_day(x) for x in limit_days],
+        ):
+            stock_pct[_fmt_day(d)][str(code).split(".")[0]] = float(pct)
+
+    return {
+        "dates": dates,
+        "l1_map": l1_map,
+        "l2_names": {k: l2_map[k] for k in active_l2},
+        "price": price,
+        "hs300": hs300,
+        "member": member,
+        "limits": limits,
+        "broken": broken,
+        "stock_pct": stock_pct,
+    }
+
+
+def _sw_heat_for_day(
+    raw: Dict[str, Any],
+    day: str,
+    l2_codes: List[str],
+    path_len: int = 3,
+    rotation_heat: Optional[List[Dict[str, Dict[str, Any]]]] = None,
+) -> Dict[str, Dict[str, Any]]:
+    """按申万二级行业聚合当日涨停热度。"""
+    pool = raw["limits"].get(day, {})
+    total = len(pool)
+    counts: Dict[str, int] = defaultdict(int)
+    repeats: Dict[str, int] = defaultdict(int)
+    member = raw["member"]
+    l2_names = raw["l2_names"]
+    for rec in pool.values():
+        m = member.get(rec["code"])
+        l2_code = m[0] if m else ""
+        if l2_code not in l2_names:
+            continue
+        counts[l2_code] += 1
+        if rec["boards"] > 1:
+            repeats[l2_code] += 1
+    out: Dict[str, Dict[str, Any]] = {}
+    for code in l2_codes:
+        name = l2_names[code]
+        n = counts.get(code, 0)
+        rp = repeats.get(code, 0)
+        path = [h[name]["n"] for h in (rotation_heat or [])[-path_len + 1:]] + [n] if rotation_heat is not None else [n]
+        phase, reason = _phase_heat(n, None, path, rp, total) if n > 0 else ("未上榜", "")
+        out[name] = {
+            "name": name, "n": n, "repeat": rp,
+            "share": _fmt(100.0 * n / total, 2) if total else 0.0,
+            "path": path, "phase": phase, "reason": reason,
+        }
+    return out
+
+
+def _sw_leaders(
+    raw: Dict[str, Any],
+    day: str,
+    industries: List[str],
+    use_secondary: bool = False,
+) -> Dict[str, Dict[str, Any]]:
+    """将当日涨停股映射为前端兼容的 leaders 结构。"""
+    industry_set = set(industries)
+    member = raw["member"]
+    out: Dict[str, Dict[str, Any]] = {}
+    for code, v in raw["limits"].get(day, {}).items():
+        m = member.get(code)
+        l1 = m[2] if m else ""
+        l2 = m[1] if m else ""
+        display = l2 if use_secondary else l1
+        out[code] = {
+            **v,
+            "sector": display,
+            "sub_sector": l2,
+            "related_name": l1,
+            "related": l1 in industry_set,
+        }
+    return out
+
+
+def _sw_history(raw: Dict[str, Any]) -> List[Dict[str, Any]]:
+    """生成最近 60 个交易日的涨停梯队汇总指标。"""
+    all_days = sorted(set(raw["limits"].keys()) | set(raw["broken"].keys()))
+    all_days = all_days[-SW_HISTORY_DAYS:]
+    history: List[Dict[str, Any]] = []
+    for i, d in enumerate(all_days):
+        pool = raw["limits"].get(d, {})
+        limits = len(pool)
+        broken = len(raw["broken"].get(d, set()))
+        first = sum(1 for v in pool.values() if v["boards"] == 1)
+        repeat = sum(1 for v in pool.values() if v["boards"] >= 2)
+        third = sum(1 for v in pool.values() if v["boards"] >= 3)
+        height = max((v["boards"] for v in pool.values()), default=0) or None
+        caps = {
+            c: sum(1 for v in pool.values() if v["float_value"] is not None and v["float_value"] <= float(c))
+            for c in ("50", "100", "200")
+        }
+        prev_day = all_days[i - 1] if i > 0 else None
+        promotion = _fmt(100.0 * repeat / len(raw["limits"].get(prev_day, {})), 2) if prev_day and raw["limits"].get(prev_day) else None
+        prev_codes = set(raw["limits"].get(prev_day, {}).keys()) if prev_day else set()
+        pct_map = raw["stock_pct"].get(d, {})
+        wins_pct = [pct_map[c] for c in prev_codes if c in pct_map]
+        wins = _fmt(100.0 * sum(1 for x in wins_pct if x > 0) / len(wins_pct), 2) if wins_pct else None
+        history.append({
+            "day": d,
+            "limits": limits or None,
+            "broken": broken or None,
+            "seal": _fmt(100.0 * limits / (limits + broken), 2) if (limits + broken) else None,
+            "promotion": promotion,
+            "wins": wins,
+            "sample": len(wins_pct) or None,
+            "first": first or None,
+            "repeat": repeat or None,
+            "third": third or None,
+            "height": height,
+            "caps": caps,
+        })
+    return history
+
+
+def _build_sw_payload(day: Optional[str] = None, with_history: bool = False) -> Optional[Dict[str, Any]]:
+    """基于申万一级/二级与 limit_list_daily 生成短线页数据。"""
+    conn = sqlite3.connect(f"file:{DB_PATH}?mode=ro", uri=True, timeout=30)
+    try:
+        raw = _load_sw_raw(conn)
+    finally:
+        conn.close()
+
+    dates = raw["dates"]
+    if len(dates) < 2:
+        return None
+    out_dates = dates[1:]
+    if day:
+        out_dates = [d for d in out_dates if d <= day]
+        if len(out_dates) < 2:
+            return None
+    price = raw["price"]
+    hs300 = raw["hs300"]
+    l1_names = list(raw["l1_map"].values())
+    l2_codes = sorted(raw["l2_names"].keys())
+    l2_names = [raw["l2_names"][c] for c in l2_codes]
+
+    # 申万一级成交阶段
+    totals = {d: sum(v["amt"] for v in price.get(d, {}).values()) for d in dates}
+    daily_sectors: Dict[str, Dict[str, Dict[str, Any]]] = {}
+    for d in out_dates:
+        total = totals.get(d) or 0.0
+        idx = dates.index(d)
+        win = dates[max(0, idx - 10):idx]  # 不含当日的前 10 日
+        smap: Dict[str, Dict[str, Any]] = {}
+        for name in l1_names:
+            rec = price.get(d, {}).get(name)
+            amt = rec["amt"] if rec else 0.0
+            share = 100.0 * amt / total if total else 0.0
+            pct = rec["pct"] if rec else None
+            excess = (pct - hs300[d]) if (pct is not None and d in hs300) else None
+            base = _median([
+                100.0 * price.get(w, {}).get(name, {}).get("amt", 0.0) / totals[w]
+                if totals.get(w) else 0.0
+                for w in win
+            ])
+            relative = (share / base) if (base and base > 0) else None
+            smap[name] = {
+                "name": name, "amt": _fmt(amt, 2), "share": _fmt(share, 3),
+                "base": _fmt(base, 3), "relative": _fmt(relative, 3),
+                "pct": _fmt(pct, 2), "excess": _fmt(excess, 2),
+            }
+        daily_sectors[d] = smap
+
+    for i, d in enumerate(out_dates):
+        smap = daily_sectors[d]
+        prev = daily_sectors[out_dates[i - 1]] if i > 0 else {}
+        for name in l1_names:
+            rec = smap[name]
+            prev_share = prev.get(name, {}).get("share")
+            share = rec["share"] or 0.0
+            rec["change"] = _fmt(share - prev_share, 3) if prev_share is not None else None
+            s5 = daily_sectors[out_dates[max(0, i - 5)]][name]["share"] or 0.0
+            rec["shift5"] = _fmt(share - s5, 3)
+            win3 = out_dates[max(0, i - 2):i + 1]
+            ex3 = [daily_sectors[w][name].get("excess") for w in win3]
+            ex_valid = [x for x in ex3 if x is not None]
+            rec["excess3"] = _fmt(sum(ex_valid), 2) if len(ex_valid) == 3 else None
+            rec["win3"] = sum(1 for x in ex_valid if x > 0)
+            phase, reason = _phase_price(
+                rec["relative"], rec["change"], prev_share,
+                rec["excess"], rec["excess3"], rec["win3"],
+            )
+            rec["phase"] = phase
+            rec["reason"] = reason
+
+    # 申万二级涨停热度 + 逐日阶段
+    rotation: List[Dict[str, Any]] = []
+    heat_history: List[Dict[str, Dict[str, Any]]] = []
+    for d in out_dates:
+        hmap = _sw_heat_for_day(raw, d, l2_codes, rotation_heat=heat_history)
+        heat_history.append(hmap)
+        pool_total = sum(v["n"] for v in hmap.values())
+        # 按前一日热度环比与近三日路径细化阶段
+        prev_heat = heat_history[-2] if len(heat_history) > 1 else {}
+        for name in l2_names:
+            rec = hmap[name]
+            if rec["n"] == 0:
+                continue
+            prev_n = prev_heat[name]["n"] if prev_heat else None
+            phase, reason = _phase_heat(
+                rec["n"], prev_n, rec["path"], rec["repeat"], pool_total
+            )
+            rec["phase"] = phase
+            rec["reason"] = reason
+        rotation.append({
+            "day": d, "pool_total": pool_total, "pool_complete": pool_total > 0,
+            "sectors": daily_sectors[d], "heat": hmap,
+        })
+
+    as_of = rotation[-1]["day"]
+    payload: Dict[str, Any] = {
+        "as_of": as_of,
+        "days": len(rotation),
+        "industries": l1_names,
+        "heat_industries": l2_names,
+        "rotation": rotation,
+        "leaders": _sw_leaders(raw, as_of, l1_names, use_secondary=False),
+        "source": "sw",
+    }
+    if with_history:
+        payload.update({
+            "active_day": as_of,
+            "leaders_day": as_of,
+            "history": _sw_history(raw),
+            "leaders": _sw_leaders(raw, as_of, l1_names, use_secondary=True),
+        })
+    return payload
+
+
 def build_payload() -> Dict[str, Any]:
+    payload = _build_sw_payload()
+    if payload is not None:
+        return payload
     payload = _load_tdx_payload()
     if payload is not None:
         return payload
@@ -339,21 +687,6 @@ def build_payload() -> Dict[str, Any]:
 def get_payload(force: bool = False) -> Dict[str, Any]:
     with _lock:
         now = time.time()
-        if force:
-            # 手动刷新时尝试重新同步通达信快照（失败则沿用本地缓存）
-            try:
-                from scripts.fetch_tdx_sector_rotation import collect as sync_tdx
-                sync_tdx(TDX_DB_PATH, force=True)
-            except Exception:  # noqa: BLE001
-                pass
-        elif now - float(_cache.get("sync_ts") or 0) >= TDX_SYNC_INTERVAL:
-            # 本地无快照或快照过期时尝试增量同步一次（不阻塞页面太久）
-            try:
-                from scripts.fetch_tdx_sector_rotation import collect as sync_tdx
-                sync_tdx(TDX_DB_PATH)
-            except Exception:  # noqa: BLE001
-                pass
-            _cache["sync_ts"] = now
         if not force and _cache["payload"] is not None and now - _cache["ts"] < CACHE_TTL:
             return _cache["payload"]
         payload = build_payload()
@@ -493,6 +826,9 @@ def sector_phases(
 def ladder(
     day: Optional[str] = Query(None, description="观察日 YYYY-MM-DD，默认最新交易日"),
 ) -> Dict[str, Any]:
+    payload = _build_sw_payload(day, with_history=True)
+    if payload is not None:
+        return payload
     payload = _load_tdx_ladder(day)
     if payload is not None:
         return payload

@@ -375,15 +375,15 @@ export const SectorPhasePanel: React.FC<{ onJumpToLadder?: (sector: string) => v
           options={[{ label: '行业成交阶段', value: 'sectors' }, { label: '涨停热度', value: 'heat' }]}
         />
         <span className="text-[11px] text-tertiary-text">
-          观察日 {activeDay}{activeDay !== data.as_of ? '（回看）' : ''} · 最近 {rotation.length} 个交易日 · {price ? '30 个通达信一级行业' : `${industries.length} 个通达信二级行业`}
+          观察日 {activeDay}{activeDay !== data.as_of ? '（回看）' : ''} · 最近 {rotation.length} 个交易日 · {price ? `${data.industries.length} 个申万一级行业` : `${industries.length} 个申万二级行业`}
         </span>
       </div>
 
       <Panel
         title="行业演化"
         subtitle={price
-          ? '30 个通达信行业按成交份额和相对沪深 300 表现划分阶段。成交份额变化体现行业成交重心转移。'
-          : '以涨停池个股按通达信二级行业归属观察热度，连板与家数变化刻画接力强度。'}
+          ? `${data.industries.length} 个申万一级行业按成交份额和相对沪深 300 表现划分阶段。成交份额变化体现行业成交重心转移。`
+          : '以涨停池个股按申万二级行业归属观察热度，连板与家数变化刻画接力强度。'}
         right={<span className="rounded bg-sky-500/15 px-1.5 py-0.5 text-[10px] text-sky-400">最近 {rotation.length} 个交易日</span>}
       >
         <div className="mb-2 flex flex-wrap gap-1.5">
