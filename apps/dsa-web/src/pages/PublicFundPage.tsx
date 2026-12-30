@@ -968,13 +968,18 @@ const stockColumns = (
     title: '所属行业',
     dataIndex: 'industry',
     key: 'industry',
-    width: 80,
-    render: (ind: string | null | undefined) =>
-      ind ? (
-        <span className="text-sm text-secondary-text">{ind}</span>
-      ) : (
-        <span className="text-xs text-tertiary-text">--</span>
-      ),
+    width: 110,
+    render: (_ind: string | null | undefined, row: PublicFundPortfolioTopItem) => {
+      if (row.sw_l1 || row.sw_l2) {
+        return (
+          <div className="leading-tight">
+            <div className="whitespace-nowrap text-sm text-secondary-text">{row.sw_l1 || '--'}</div>
+            <div className="whitespace-nowrap text-[11px] text-tertiary-text">{row.sw_l2 || '--'}</div>
+          </div>
+        );
+      }
+      return <span className="text-sm text-secondary-text">{row.industry || '--'}</span>;
+    },
   },
   // {
   //   title: '基金市值占比',

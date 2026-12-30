@@ -5,6 +5,8 @@ export type PublicFundPortfolioTopItem = {
   symbol: string;
   name?: string | null;
   industry?: string | null;
+  sw_l1?: string | null; // 申万一级行业
+  sw_l2?: string | null; // 申万二级行业
   fund_count: number;
   total_mkv: number; // 元
   avg_stk_mkv_ratio?: number | null;

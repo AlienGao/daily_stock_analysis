@@ -1,6 +1,6 @@
 import type React from 'react';
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { Modal, Segmented, Select, Tooltip } from 'antd';
+import { Segmented, Select, Tooltip } from 'antd';
 import { fetchLadder, type LadderHistoryItem, type LadderResponse } from '../../api/ladder';
 import type { SectorLeader } from '../../api/sectorPhase';
 import {
@@ -107,7 +107,6 @@ export const LadderPanel: React.FC<{ sectorFilter?: string }> = ({ sectorFilter 
   const [sort, setSort] = useState<SortKey>('boards');
   const [chartMode, setChartMode] = useState<ChartMode>('count');
   const [range, setRange] = useState<20 | 60>(20);
-  const [detail, setDetail] = useState<SectorLeader | null>(null);
   const ladderRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
@@ -400,10 +399,10 @@ export const LadderPanel: React.FC<{ sectorFilter?: string }> = ({ sectorFilter 
                 {activeLeaders.map((v) => (
                   <tr key={v.code} className="border-t border-border/20 hover:bg-muted/25">
                     <td className="px-1.5 py-1.5">
-                      <button type="button" onClick={() => setDetail(v)} className="text-left text-foreground hover:text-primary" title={`${v.code} · 查看涨停信息`}>
+                      <div className="text-left text-foreground">
                         <span className="block whitespace-nowrap font-medium">{v.name || v.code}</span>
                         <span className="block font-mono text-[10px] text-tertiary-text">{v.code}</span>
-                      </button>
+                      </div>
                     </td>
                     <td className="px-1.5 py-1.5 whitespace-nowrap text-secondary-text">{v.sector || '—'}</td>
                     <td className="px-1.5 py-1.5"><BoardPill boards={v.boards} /></td>
@@ -422,9 +421,9 @@ export const LadderPanel: React.FC<{ sectorFilter?: string }> = ({ sectorFilter 
               <div className="py-8 text-center text-xs text-tertiary-text">该条件下没有记录，请调整行业、板数或流通市值。</div>
             ) : null}
           </div>
-          <div className="mt-2 text-[11px] text-tertiary-text">
-            {sort === 'boards' ? '连板优先时，同高度按首封时间排序。' : ''}点击股名查看当日涨停信息。
-          </div>
+          {sort === 'boards' ? (
+            <div className="mt-2 text-[11px] text-tertiary-text">连板优先时，同高度按首封时间排序。</div>
+          ) : null}
         </Panel>
         </div>
       </div>
@@ -492,39 +491,6 @@ export const LadderPanel: React.FC<{ sectorFilter?: string }> = ({ sectorFilter 
           </div>
         </Panel>
       </div>
-
-      <Modal
-        open={Boolean(detail)}
-        onCancel={() => setDetail(null)}
-        footer={null}
-        title={detail ? `${detail.name || detail.code} ${detail.code} · 涨停信息` : ''}
-        width={420}
-      >
-        {detail ? (
-          <dl className="grid grid-cols-[90px_1fr] gap-y-2 text-xs">
-            {[
-              ['交易日期', activeDay],
-              ['所属行业', detail.sector || '—'],
-              ['细分行业', detail.sub_sector || '—'],
-              ['连板高度', `${detail.boards} 板`],
-              ['涨跌幅', `${detail.pct_chg != null ? `${detail.pct_chg.toFixed(2)}%` : '—'}`],
-              ['首次封板', timeLabel(detail.first)],
-              ['最后封板', timeLabel(detail.last)],
-              ['开板次数', `${num(detail.openings, 0)} 次`],
-              ['流通市值', `${num(detail.float_value, 3)} 亿元`],
-              ['封单金额', `${num(detail.seal_amount, 3)} 亿元`],
-              ['成交额', `${num(detail.amount, 3)} 亿元`],
-              ['换手率', pctText(detail.turn, 2)],
-            ].map(([k, v]) => (
-              <React.Fragment key={k}>
-                <dt className="text-tertiary-text">{k}</dt>
-                <dd className="text-foreground">{v}</dd>
-              </React.Fragment>
-            ))}
-          </dl>
-        ) : null}
-        <div className="mt-3 text-[11px] text-tertiary-text">仅列示所选交易日的涨停池信息。横线表示该项缺测。</div>
-      </Modal>
     </div>
   );
 };

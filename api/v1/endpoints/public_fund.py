@@ -123,6 +123,8 @@ class PublicFundPortfolioTopItem(BaseModel):
     symbol: str
     name: Optional[str] = None
     industry: Optional[str] = None  # 同花顺行业分类（未映射为 None）
+    sw_l1: Optional[str] = None  # 申万一级行业（sw_index_member + sw_index_basic）
+    sw_l2: Optional[str] = None  # 申万二级行业
     fund_count: int
     total_mkv: float  # 持仓市值合计（元）
     avg_stk_mkv_ratio: Optional[float] = None  # 平均占基金股票市值比（%）
@@ -244,6 +246,30 @@ def _latest_margin_maps(session) -> tuple[str | None, dict[str, float], dict[str
 
 _TOP_CACHE: dict = {}  # key: 报告期 ISO str → (时间戳, meta dict)
 _TOP_CACHE_TTL = 600  # 秒
+_SW_MAP_CACHE: dict = {}  # 个股裸代码 → (申万一级, 申万二级)
+
+
+def _sw_industry_map(db) -> dict[str, tuple[str, str]]:
+    """个股裸代码 → (申万一级名称, 申万二级名称)，来自 sw_index_member + sw_index_basic。"""
+    cached = _SW_MAP_CACHE.get("map")
+    if cached is not None and time.time() - cached[0] < _TOP_CACHE_TTL:
+        return cached[1]
+    from src.storage import SwIndexBasic, SwIndexMember
+
+    mapping: dict[str, tuple[str, str]] = {}
+    try:
+        with db.get_session() as session:
+            rows = session.query(
+                SwIndexMember.ts_code, SwIndexBasic.parent_name, SwIndexBasic.name
+            ).join(SwIndexBasic, SwIndexMember.l2_code == SwIndexBasic.ts_code).all()
+        for code, l1_name, l2_name in rows:
+            bare = str(code or "").split(".")[0].strip()
+            if bare:
+                mapping[bare] = (l1_name or "", l2_name or "")
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("Failed to load SW industry member map: %s", exc)
+    _SW_MAP_CACHE["map"] = (time.time(), mapping)
+    return mapping
 
 
 def _latest_stock_kdj_snapshot(
@@ -631,6 +657,7 @@ def get_portfolio_top(
     kdj_map, stock_score_meta = _latest_stock_kdj_snapshot(include_intraday=True)
     corr_map = _board_correlation_map()
     risk_map = _risk_tag_map()
+    sw_map = _sw_industry_map(db)
     records = []
     seen_codes = set()
     for rec in meta["records"]:
@@ -639,8 +666,11 @@ def get_portfolio_top(
         kdj = kdj_map.get(bare_code)
         corr = corr_map.get(bare_code)
         risk = risk_map.get(bare_code)
+        sw_l1, sw_l2 = sw_map.get(bare_code, ("", ""))
         records.append({
             **rec,
+            "sw_l1": sw_l1 or None,
+            "sw_l2": sw_l2 or None,
             "kdj_score": kdj["score"] if kdj else None,
             "kdj_rating": kdj["rating"] if kdj else None,
             "trend_score": kdj["trend_score"] if kdj else None,
@@ -671,10 +701,13 @@ def get_portfolio_top(
             if bare_code in seen_codes:
                 continue
             risk = risk_map.get(bare_code)
+            sw_l1, sw_l2 = sw_map.get(bare_code, ("", ""))
             records.append({
                 "symbol": bare_code,
                 "name": _resolve_stock_name(bare_code),
                 "industry": industry_map_all.get(bare_code),
+                "sw_l1": sw_l1 or None,
+                "sw_l2": sw_l2 or None,
                 "fund_count": 0,
                 "total_mkv": 0.0,
                 "avg_stk_mkv_ratio": None,
@@ -719,6 +752,8 @@ def get_portfolio_top(
             if kw in r["symbol"].lower()
             or _kw_match_pinyin(kw, r.get("name"))
             or _kw_match_pinyin(kw, r.get("industry"))
+            or _kw_match_pinyin(kw, r.get("sw_l1"))
+            or _kw_match_pinyin(kw, r.get("sw_l2"))
         ]
         matched_symbols = len(records)
 
