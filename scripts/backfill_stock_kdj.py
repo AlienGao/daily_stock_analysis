@@ -1,9 +1,9 @@
-"""一次性回填 stock_kdj_daily：个股级 KDJ 多信号评分原始信号。
+"""一次性回填 stock_kdj_daily：A 股个股级 KDJ 多信号评分原始信号。
 
 用法：.venv/bin/python scripts/backfill_stock_kdj.py [--start-year 2022]
 - 信号列见 src/stock_kdj.py 模块注释（KDJ + BIAS20 + 距60日高低点 + 连涨跌）
 - 每年一个分块窗口（起点前推 130 自然日做预热），INSERT OR REPLACE 幂等覆盖
-- 只存 6 位主格式代码（排除上证指数与 .SZ/.SH 后缀污染）
+- 只存 A 股 6 位主格式代码（排除港股、上证指数与 .SZ/.SH 后缀污染）
 """
 import argparse
 import os
@@ -15,7 +15,12 @@ from datetime import date, timedelta
 
 from sqlalchemy import text
 
-from src.stock_kdj import compute_stock_kdj_signals, ensure_stock_kdj_table, write_stock_kdj_rows
+from src.stock_kdj import (
+    a_share_code_filter,
+    compute_stock_kdj_signals,
+    ensure_stock_kdj_table,
+    write_stock_kdj_rows,
+)
 from src.storage import DatabaseManager
 
 
@@ -40,7 +45,7 @@ def main():
             conn = s.connection()
             ensure_stock_kdj_table(conn)
             all_dates = {str(r[0]) for r in conn.execute(
-                text("SELECT DISTINCT date FROM stock_daily WHERE code NOT LIKE '%.%' "
+                text(f"SELECT DISTINCT date FROM stock_daily WHERE {a_share_code_filter()} "
                      "AND date >= :a AND date <= :b"),
                 {"a": f"{y}-01-01", "b": end}).fetchall()}
             all_dates &= sh_days

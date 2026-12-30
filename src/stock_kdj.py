@@ -17,8 +17,9 @@
 说明：单股 KDJ 存在钝化（强势股长期超买不跌），因此风险/机会侧混入
 乖离、阶段高低点距离、连涨跌等多个独立信号，避免单一 KDJ 误导。
 
-代码口径：仅 stock_daily 的 6 位主格式（code NOT LIKE '%.%'，顺带排除
-上证指数 000001.SH 与 .SZ/.SH 后缀重复个股两类污染）。
+代码口径：stock_kdj_daily 仅存 A 股 6 位主格式（GLOB 6 位数字，排除港股、
+上证指数 000001.SH 与 .SZ/.SH 后缀重复个股）。港股 KDJ 不落此表，按
+hk_stock_daily 日线在港股链路独立计算。
 """
 import math
 
@@ -26,9 +27,23 @@ import numpy as np
 import pandas as pd
 from sqlalchemy import bindparam, text
 
-_STOCK_FILTER = "code NOT LIKE '%.%'"
 _PCT_WINDOW = 250  # 分位窗口（交易日）
 _PCT_MIN = 60  # 分位最少样本（不足不评分）
+
+
+def a_share_code_filter(alias: str = "") -> str:
+    """stock_kdj_daily / stock_daily 的 A 股主格式过滤条件（仅 6 位数字代码）。"""
+    col = f"{alias}.code" if alias else "code"
+    return f"{col} GLOB '[0-9][0-9][0-9][0-9][0-9][0-9]'"
+
+
+def is_a_share_code(code: object) -> bool:
+    """是否为 A 股主格式代码（6 位数字，排除 HK 前缀、后缀代码与指数）。"""
+    value = str(code or "").strip()
+    return len(value) == 6 and value.isdigit()
+
+
+_STOCK_FILTER = a_share_code_filter()
 
 _KDJ_TABLE_DDL = """
 CREATE TABLE IF NOT EXISTS stock_kdj_daily(
@@ -132,11 +147,14 @@ def compute_stock_kdj_signals_from_frame(df: pd.DataFrame) -> pd.DataFrame:
 
 
 def write_stock_kdj_rows(connection, df: pd.DataFrame) -> int:
-    """批量写入 stock_kdj_daily（INSERT OR REPLACE，executemany 分块）。"""
+    """批量写入 stock_kdj_daily（仅 A 股，INSERT OR REPLACE，executemany 分块）。"""
     ensure_stock_kdj_table(connection)
     if df.empty:
         return 0
     out = df.copy()
+    out = out[out["code"].map(is_a_share_code)].reset_index(drop=True)
+    if out.empty:
+        return 0
     out = out.replace([np.inf, -np.inf], np.nan)
     out["date"] = out["date"].dt.strftime("%Y-%m-%d") if hasattr(out["date"].iloc[0], "strftime") else out["date"]
     out["over"] = out["over"].astype("int64")
@@ -266,8 +284,8 @@ def market_state_of(risk_pct: float | None) -> str:
     return "中性"
 
 
-# ── 推荐快照（stock_kdj_recommend_daily）──────────────────────────────────
-# 每个基准日只存第一次生成的推荐列表（INSERT OR IGNORE 冻结），
+# ── A 股推荐快照（stock_kdj_recommend_daily）──────────────────────────────
+# 每个基准日只存第一次生成的 A 股推荐列表（INSERT OR IGNORE 冻结），
 # 历史回看直接读快照，保证"当时推荐了什么"不被后续重算改写
 # （股票名称/ST 状态以推荐当日解析结果为准）。
 
@@ -319,6 +337,7 @@ def save_recommend_snapshot(
     返回实际新写入行数（0 = 该日快照已存在，保持冻结）。
     """
     ensure_recommend_table(connection)
+    items = [it for it in items if is_a_share_code(it.get("code"))]
     if not items:
         return 0
     from datetime import datetime as _dt
@@ -340,14 +359,15 @@ def save_recommend_snapshot(
 
 
 def load_recommend_snapshot(connection, trade_date: str) -> list[dict]:
-    """读取某基准日的推荐快照（按评分降序）。无快照返回空列表。"""
+    """读取某基准日的 A 股推荐快照（按评分降序）。无快照返回空列表。"""
     ensure_recommend_table(connection)
     rows = connection.execute(text(
         "SELECT code, name, industry, score, rating, risk_pct, opp_pct, "
         "risk_chg, opp_chg, close_rec, trend_score, opportunity_score, overheat_score, "
         "rule_version "
         "FROM stock_kdj_recommend_daily "
-        "WHERE trade_date = :d ORDER BY score DESC, code"
+        "WHERE trade_date = :d AND code GLOB '[0-9][0-9][0-9][0-9][0-9][0-9]' "
+        "ORDER BY score DESC, code"
     ), {"d": trade_date}).fetchall()
     keys = ["code", "name", "industry", "score", "rating",
             "risk_pct", "opp_pct", "risk_chg", "opp_chg", "close_rec",

@@ -83,7 +83,18 @@ import {
 } from '../api/publicFund';
 import { matchesPinyinKeyword as matchKw } from '../utils/pinyinSearch';
 import { prioritizeRiskAnnouncements } from '../utils/riskAnnouncements';
+import {
+  filterHkStockItems,
+  sortHkStockItems,
+  type HkStockSortField,
+  type HkStockSortOrder,
+} from '../utils/hkStockList';
 import { isAbortedRequest, useRequestGuard } from '../hooks/useRequestGuard';
+import {
+  hkStockApi,
+  type HkStockListItem,
+  type HkStockListResponse,
+} from '../api/hkMonitor';
 
 const fmtYi = (yuan: number | null | undefined) => {
   if (yuan == null || Number.isNaN(yuan)) return '--';
@@ -326,6 +337,260 @@ const StockKdjScoreCard: React.FC<{ code: string; name?: string | null }> = ({ c
         {' '}· 评分 = 机会 {data.opportunity_score ?? '--'} ×80% + 趋势确认 {data.trend_score ?? '--'} ×20% − 过热 {data.overheat_score ?? '--'} ×10%
       </div>
     </div>
+  );
+};
+
+const hkTradeDateLabel = (raw?: string | null): string => {
+  if (!raw) return '--';
+  const digits = String(raw).replaceAll('-', '');
+  return /^\d{8}$/.test(digits)
+    ? `${digits.slice(0, 4)}-${digits.slice(4, 6)}-${digits.slice(6, 8)}`
+    : String(raw);
+};
+
+const hkScoreColor = (score: number): string => (
+  score >= 70 ? '#22c55e' : score >= 50 ? '#eab308' : score >= 30 ? '#f97316' : '#ef4444'
+);
+
+const hkRatingColor = (rating?: string | null): string => (
+  rating === '积极参与'
+    ? '#22c55e'
+    : rating === '逢低布局'
+      ? '#eab308'
+      : rating === '观望'
+        ? '#f97316'
+        : '#ef4444'
+);
+
+type HkStocksTabProps = {
+  data: HkStockListResponse | null;
+  loading: boolean;
+  error: string | null;
+  keyword: string;
+};
+
+const HkStocksTab: React.FC<HkStocksTabProps> = ({
+  data,
+  loading,
+  error,
+  keyword,
+}) => {
+  const [sort, setSort] = useState<{
+    field: HkStockSortField;
+    order: HkStockSortOrder;
+  }>({ field: 'kdj_score', order: 'desc' });
+  const [page, setPage] = useState(1);
+  const [pageSize, setPageSize] = useState(50);
+
+  const filteredItems = useMemo(
+    () => filterHkStockItems(data?.items ?? [], keyword),
+    [data, keyword],
+  );
+  const sortedItems = useMemo(
+    () => sortHkStockItems(filteredItems, sort.field, sort.order),
+    [filteredItems, sort],
+  );
+
+  const columns = useMemo<ColumnsType<HkStockListItem>>(() => {
+    const sortOrderFor = (field: HkStockSortField) => {
+      if (sort.field !== field || !sort.order) return null;
+      return sort.order === 'asc' ? 'ascend' as const : 'descend' as const;
+    };
+    return [
+      {
+        title: '名称 / 代码',
+        dataIndex: 'name',
+        key: 'name',
+        width: 150,
+        render: (v: string | null | undefined, record) => (
+          <span className="block min-w-0">
+            <span
+              className="block max-w-full truncate whitespace-nowrap text-sm font-medium text-foreground"
+              title={v || undefined}
+            >
+              {v || '--'}
+            </span>
+            <span className="mt-0.5 block font-mono text-[11px] text-tertiary-text">
+              HK{record.hk_code}
+            </span>
+          </span>
+        ),
+      },
+      {
+        title: '最新价',
+        dataIndex: 'latest_price',
+        key: 'latest_price',
+        align: 'right',
+        width: 90,
+        sorter: true,
+        sortOrder: sortOrderFor('latest_price'),
+        render: (v: number | null | undefined) => (
+          <span className="font-mono tabular-nums">
+            {v == null || Number.isNaN(v) ? '--' : v.toFixed(3)}
+          </span>
+        ),
+      },
+      {
+        title: '涨跌幅',
+        dataIndex: 'pct_change',
+        key: 'pct_change',
+        align: 'right',
+        width: 90,
+        sorter: true,
+        sortOrder: sortOrderFor('pct_change'),
+        render: (v: number | null | undefined) => {
+          if (v == null || Number.isNaN(v)) {
+            return <span className="font-mono tabular-nums text-tertiary-text">--</span>;
+          }
+          const tone = v > 0
+            ? 'text-red-400'
+            : v < 0
+              ? 'text-emerald-400'
+              : 'text-secondary-text';
+          return (
+            <span className={`font-mono tabular-nums ${tone}`}>
+              {v > 0 ? '+' : ''}{v.toFixed(2)}%
+            </span>
+          );
+        },
+      },
+      {
+        title: INDICATOR_COLUMN_TITLE,
+        key: 'indicator_signals',
+        align: 'center',
+        width: 100,
+        render: (_v, record) => <IndicatorSignalIcons signals={record.indicator_signals} />,
+      },
+      {
+        title: '评分标签',
+        key: 'score_parts',
+        width: 130,
+        render: (_v, record) => (
+          <TechnicalScorePartsTags
+            parts={{
+              trend_score: record.trend_score,
+              opportunity_score: record.opportunity_score,
+              overheat_score: record.overheat_score,
+            }}
+          />
+        ),
+      },
+      {
+        title: '技术评分',
+        dataIndex: 'kdj_score',
+        key: 'kdj_score',
+        align: 'center',
+        width: 100,
+        sorter: true,
+        sortOrder: sortOrderFor('kdj_score'),
+        render: (_v, record) => {
+          const v = record.kdj_score;
+          if (v == null) return <span className="text-xs text-tertiary-text">--</span>;
+          return (
+            <TechnicalScoreBadge
+              score={v}
+              parts={{
+                trend_score: record.trend_score,
+                opportunity_score: record.opportunity_score,
+                overheat_score: record.overheat_score,
+              }}
+              color={hkScoreColor(v)}
+            />
+          );
+        },
+      },
+      {
+        title: '评级',
+        dataIndex: 'kdj_rating',
+        key: 'kdj_rating',
+        align: 'center',
+        width: 90,
+        render: (v?: string | null) => {
+          if (!v) return <span className="text-xs text-tertiary-text">--</span>;
+          return (
+            <span className="whitespace-nowrap text-xs font-medium" style={{ color: hkRatingColor(v) }}>
+              {v}
+            </span>
+          );
+        },
+      },
+    ];
+  }, [sort]);
+
+  if (error) return <EmptyState title="加载失败" description={error} />;
+  if (loading && !data) {
+    return (
+      <div className="flex items-center justify-center gap-2 py-16 text-sm text-tertiary-text">
+        <Loader2 className="h-4 w-4 animate-spin" />
+        加载港股通成份…
+      </div>
+    );
+  }
+  if (!data) {
+    return <EmptyState title="暂无港股通成份数据" description="港股通成份列表尚未就绪" />;
+  }
+  if (!data.items.length) {
+    return <EmptyState title="暂无港股通成份数据" description="当前没有可展示的港股通成份" />;
+  }
+
+  return (
+    <>
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div className="text-xs text-secondary-text">
+          当前港股通成份 <span className="font-medium text-foreground">{data.total.toLocaleString('zh-CN')}</span> 只
+          {keyword.trim() ? (
+            <> · 匹配 <span className="font-medium text-foreground">{filteredItems.length.toLocaleString('zh-CN')}</span> 只</>
+          ) : null}
+          {' '}· 最新交易日 <span className="font-mono">{hkTradeDateLabel(data.trade_date)}</span>
+          {' '}· KDJ 评分按 hk_stock_daily 最新日线计算
+        </div>
+        <span className="text-[11px] text-tertiary-text">点击行首箭头展开技术评分</span>
+      </div>
+      <Table<HkStockListItem>
+        rowKey="hk_code"
+        columns={columns}
+        dataSource={sortedItems}
+        size="small"
+        loading={loading}
+        sticky
+        scroll={{ x: 860, y: 'calc(100vh - 360px)' }}
+        expandable={{
+          expandedRowRender: (record) => (
+            <StockKdjScoreCard code={`HK${record.hk_code}`} name={record.name} />
+          ),
+        }}
+        locale={{ emptyText: keyword.trim() ? '没有匹配的港股' : '暂无港股通成份数据' }}
+        pagination={{
+          current: page,
+          pageSize,
+          total: sortedItems.length,
+          showSizeChanger: true,
+          pageSizeOptions: [20, 50, 100, 200],
+          showTotal: (t, range) => `第 ${range[0]}-${range[1]} 条，共 ${t.toLocaleString('zh-CN')} 只`,
+        }}
+        onChange={(pag, _filters, sorter) => {
+          const activeSorter = Array.isArray(sorter) ? sorter[0] : sorter;
+          const field = activeSorter?.columnKey;
+          const order = activeSorter?.order ?? null;
+          if (field === 'latest_price' || field === 'pct_change' || field === 'kdj_score') {
+            setSort({
+              field,
+              order: order === 'ascend' ? 'asc' : order === 'descend' ? 'desc' : null,
+            });
+          } else if (!order) {
+            setSort(prev => ({ ...prev, order: null }));
+          }
+          const nextPage = pag.current ?? 1;
+          const nextSize = pag.pageSize ?? pageSize;
+          if (nextPage !== page || nextSize !== pageSize) {
+            setPage(nextPage);
+            setPageSize(nextSize);
+          } else if (activeSorter) {
+            setPage(1);
+          }
+        }}
+      />
+    </>
   );
 };
 
@@ -5404,6 +5669,11 @@ const PublicFundPage: React.FC = () => {
   const [universe, setUniverse] = useState<'holdings' | 'all'>('all');
   // 个股全量：风险等级筛选（后端按公告风险标签过滤，all=不过滤）
   const [riskFilter, setRiskFilter] = useState<'all' | 'high' | 'mid' | 'low'>('all');
+  // 个股全量子 Tab：A 股（原列表）/ 港股通成份
+  const [stockMarket, setStockMarket] = useState<'a' | 'hk'>('a');
+  const [hkStocks, setHkStocks] = useState<HkStockListResponse | null>(null);
+  const [hkLoading, setHkLoading] = useState(false);
+  const [hkError, setHkError] = useState<string | null>(null);
   // 风险公告弹窗（点击风险徽标打开）
   const [riskModalReq, setRiskModalReq] = useState<RiskAnnouncementRequest | null>(null);
   // 全行业 KDJ 评分（批量端点一次拉齐，列表评分列 + 展开行卡片共用）
@@ -5474,6 +5744,7 @@ const PublicFundPage: React.FC = () => {
   const etfFetchedAtRef = useRef(0);
   // 个股全量最近拉取时间（用于定时自动刷新 KDJ 评分/评级等最新数据）
   const stocksFetchedAtRef = useRef(0);
+  const hkStocksFetchedAtRef = useRef(0);
   const setPageError = useCallback((key: PageErrorKey, message: string | null) => {
     setPageErrors((prev) => {
       if ((prev[key] ?? null) === message) return prev;
@@ -5488,6 +5759,8 @@ const PublicFundPage: React.FC = () => {
   const { begin: beginFundsScatter, isCurrent: isFundsScatterCurrent } = useRequestGuard(view === 'funds');
   const { begin: beginMargin, isCurrent: isMarginCurrent } = useRequestGuard(view === 'margin');
   const { begin: beginEtf, isCurrent: isEtfCurrent } = useRequestGuard(view === 'etf');
+  const isHkStockView = view === 'stocks' && stockMarket === 'hk';
+  const { begin: beginHkStocks, isCurrent: isHkStocksCurrent } = useRequestGuard(isHkStockView);
   // 各风格比值面板最新值的分位（key=面板缓存键 → {近1年分位%, 近3年分位%}），按两者均值升序排列面板
   // 排序弃用全量分位：趋势资产的全量分位被长周期上涨的「起点效应」抬高，短滚动窗口更贴近周期位置
   const [stylePcts, setStylePcts] = useState<Record<string, { p1: number | null; p3: number | null }>>({});
@@ -5575,13 +5848,34 @@ const PublicFundPage: React.FC = () => {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [page, pageSize, sortBy, sortOrder, keyword, universe, riskFilter, industryUniverse, beginLoad, isLoadCurrent, setPageError]);
 
+  const loadHkStocks = useCallback(async (refresh = false, silent = false) => {
+    const ticket = beginHkStocks();
+    if (!silent) {
+      setHkLoading(true);
+      setHkError(null);
+    }
+    try {
+      const resp = await hkStockApi.list({ refresh });
+      if (!isHkStocksCurrent(ticket.seq)) return;
+      setHkStocks(resp);
+      hkStocksFetchedAtRef.current = Date.now();
+      setHkError(null);
+    } catch (err) {
+      if (isAbortedRequest(err) || !isHkStocksCurrent(ticket.seq)) return;
+      if (!silent) setHkError(err instanceof Error ? err.message : '加载失败');
+    } finally {
+      if (isHkStocksCurrent(ticket.seq)) setHkLoading(false);
+    }
+  }, [beginHkStocks, isHkStocksCurrent]);
+
   useEffect(() => {
+    if (isHkStockView) return;
     void load();
-  }, [load]);
+  }, [load, isHkStockView]);
 
   // 个股全量：数据更新（如盘后 KDJ 评分）后自动静默刷新，页面不可见时跳过
   useEffect(() => {
-    if (view !== 'stocks') return;
+    if (view !== 'stocks' || isHkStockView) return;
     const refresh = () => {
       if (document.visibilityState === 'visible' && Date.now() - stocksFetchedAtRef.current > 5 * 60_000) {
         void load(true);
@@ -5594,7 +5888,32 @@ const PublicFundPage: React.FC = () => {
       clearInterval(timer);
       document.removeEventListener('visibilitychange', refresh);
     };
-  }, [view, load]);
+  }, [view, load, isHkStockView]);
+
+  // 个股全量·港股：进入子 Tab 拉取一次港股通成份与最新评分
+  useEffect(() => {
+    if (!isHkStockView) return;
+    void loadHkStocks();
+  }, [isHkStockView, loadHkStocks]);
+
+  // 个股全量·港股：与 A 股相同，超过 5 分钟自动静默刷新
+  useEffect(() => {
+    if (!isHkStockView) return;
+    const refresh = () => {
+      if (
+        document.visibilityState === 'visible'
+        && Date.now() - hkStocksFetchedAtRef.current > 5 * 60_000
+      ) {
+        void loadHkStocks(false, true);
+      }
+    };
+    const timer = setInterval(refresh, 60_000);
+    document.addEventListener('visibilitychange', refresh);
+    return () => {
+      clearInterval(timer);
+      document.removeEventListener('visibilitychange', refresh);
+    };
+  }, [isHkStockView, loadHkStocks]);
 
   const loadFunds = useCallback(async () => {
     const ticket = beginFundsNav();
@@ -5696,6 +6015,7 @@ const PublicFundPage: React.FC = () => {
   const handleStockJump = useCallback((code: string) => {
     skipClearSearchRef.current = true; // 跳转填入的代码不随切 Tab 清空
     setStockJump({ code, ts: Date.now() });
+    setStockMarket('a');
     setView('stocks');
     setSearchText(code); // 400ms 防抖后作为 keyword 触发服务端过滤，锁定该股
   }, []);
@@ -5991,25 +6311,33 @@ const PublicFundPage: React.FC = () => {
       ? marginLoading
       : view === 'etf'
         ? etfLoading
-        : view === 'stocks' || view === 'industry'
-          ? isLoading
-          : false;
+        : view === 'stocks'
+          ? (isHkStockView ? hkLoading : isLoading)
+          : view === 'industry'
+            ? isLoading
+            : false;
   const activeError = view === 'funds'
     ? pageErrors.fundsNav || pageErrors.fundsScatter || null
-    : view === 'stocks' || view === 'industry'
-      ? pageErrors.data || null
-      : view === 'margin'
-        ? pageErrors.margin || null
-        : view === 'etf'
-          ? pageErrors.etf || null
-          : null;
+    : view === 'stocks'
+      ? (isHkStockView ? null : pageErrors.data || null)
+      : view === 'industry'
+        ? pageErrors.data || null
+        : view === 'margin'
+          ? pageErrors.margin || null
+          : view === 'etf'
+            ? pageErrors.etf || null
+            : null;
   const handleRefresh = useCallback(() => {
-    if (view === 'funds') { void loadFunds(); void loadNavDevScatter(); }
+    if (view === 'stocks' && isHkStockView) void loadHkStocks(true);
+    else if (view === 'funds') { void loadFunds(); void loadNavDevScatter(); }
     else if (view === 'oprisk') { /* 机会风险与市场风控面板均自带刷新 */ }
     else if (view === 'etf') void loadEtfMargin(etfMerged);
     else if (view === 'margin') void loadMargin();
     else void load(); // stocks / industry：load 会同时刷新行业仓位数据
-  }, [view, load, loadFunds, loadMargin, loadEtfMargin, loadNavDevScatter, etfMerged]);
+  }, [
+    view, isHkStockView, loadHkStocks, load, loadFunds, loadMargin,
+    loadEtfMargin, loadNavDevScatter, etfMerged,
+  ]);
 
   // 行业仓位：前端模糊过滤行业名称（数据全量在内存，无需请求；支持拼音）
   const filteredIndustryData = useMemo(() => {
@@ -6048,7 +6376,7 @@ const PublicFundPage: React.FC = () => {
   const searchPlaceholder = view === 'funds'
     ? '搜索基金代码/名称'
     : view === 'stocks'
-        ? '搜索代码/名称/行业'
+        ? (stockMarket === 'hk' ? '搜索港股代码/名称' : '搜索代码/名称/行业')
         : view === 'etf'
           ? '搜索ETF代码/名称'
           : '搜索行业';
@@ -6097,6 +6425,27 @@ const PublicFundPage: React.FC = () => {
           </div>
         </div>
 
+        {view === 'stocks' ? (
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <Segmented<'a' | 'hk'>
+              value={stockMarket}
+              onChange={(v) => {
+                if (v === stockMarket) return;
+                setStockMarket(v);
+                setSearchText('');
+                setKeyword('');
+                setPage(1);
+                setHkError(null);
+              }}
+              options={[
+                { label: 'A股', value: 'a' },
+                { label: '港股', value: 'hk' },
+              ]}
+              size="small"
+            />
+          </div>
+        ) : null}
+
         {activeError ? (
           <EmptyState title="加载失败" description={activeError} />
         ) : view === 'oprisk' ? (
@@ -6130,7 +6479,7 @@ const PublicFundPage: React.FC = () => {
               />
             ))}
           </div>
-        ) : isLoading && !data && !industryData ? (
+        ) : isLoading && !data && !industryData && !isHkStockView ? (
           // 仅首次加载显示全屏 loading；排序/翻页触发的刷新用表格内 loading 遮罩，避免表格闪没
           <div className="flex items-center justify-center py-16 text-secondary-text">
             <Loader2 className="mr-2 h-4 w-4 animate-spin" />
@@ -6596,6 +6945,14 @@ const PublicFundPage: React.FC = () => {
               />
             </>
           )
+        ) : isHkStockView ? (
+          <HkStocksTab
+            key={keyword}
+            data={hkStocks}
+            loading={hkLoading}
+            error={hkError}
+            keyword={keyword}
+          />
         ) : !data || data.items.length === 0 ? (
           <EmptyState
             title="暂无公募持仓数据"

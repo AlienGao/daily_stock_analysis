@@ -2264,6 +2264,14 @@ _STOCK_KDJ_CACHE_TTL = 1800
 _STOCK_KDJ_POSTCLOSE_CACHE_TTL = 12 * 3600
 _STOCK_KDJ_UNIVERSE_CACHE_TTL = 6 * 3600
 _STOCK_KDJ_PCT_WINDOW = 250  # 分位窗口（交易日，近1年）
+
+
+def _a_share_code_filter(alias: str = "") -> str:
+    """A 股 6 位主格式代码过滤（stock_kdj_daily 不再包含港股）。"""
+    col = f"{alias}.code" if alias else "code"
+    return f"{col} GLOB '[0-9][0-9][0-9][0-9][0-9][0-9]'"
+
+
 _STOCK_KDJ_INCREMENTAL_LOCK = threading.Lock()
 _STOCK_KDJ_LATEST_LOCKS: dict[str, threading.Lock] = {}
 _STOCK_KDJ_LATEST_LOCKS_GUARD = threading.Lock()
@@ -2317,12 +2325,12 @@ def _load_stock_score_inputs(db, end_date: str) -> dict[str, dict]:
         with db.get_session() as session:
             conn = session.connection()
             df = _pd.read_sql(
-                text("""
+                text(f"""
                     SELECT code, date, close, volume FROM (
                         SELECT code, date, close, volume,
                                ROW_NUMBER() OVER (PARTITION BY code ORDER BY date DESC) AS rn
                         FROM stock_daily
-                        WHERE code NOT LIKE '%.%' AND date >= :start AND date <= :end
+                        WHERE {_a_share_code_filter()} AND date >= :start AND date <= :end
                     ) t
                     WHERE rn <= 180
                     ORDER BY code, date
@@ -2386,7 +2394,8 @@ def _a_stock_score_periods(code: str, end_date: str) -> dict[str, int]:
         kdj = _pd.read_sql(
             text(
                 "SELECT date, k, bias20, dist_high60, up_streak, dist_low60, down_streak "
-                "FROM stock_kdj_daily WHERE code = :c AND date <= :e ORDER BY date"
+                f"FROM stock_kdj_daily WHERE code = :c AND {_a_share_code_filter()} "
+                "AND date <= :e ORDER BY date"
             ),
             conn,
             params={"c": code, "e": str(end_date)},
@@ -2464,6 +2473,322 @@ def _hk_stock_score_periods(code: str, end_date: str) -> dict[str, int]:
         day = str(dt)[:10]
         out[day] = weighted_technical_score(base, inputs_by_date.get(day))
     return out
+
+
+_HK_KDJ_LOOKBACK_DAYS = 600
+
+
+def _stock_kdj_code_identity(code: str) -> tuple[str, Optional[str]]:
+    """解析 KDJ 查询代码：返回 (接口代码, 港股裸代码)；A 股裸代码为 None。"""
+    raw = str(code or "").strip().upper()
+    hk_suffix = raw.endswith(".HK")
+    if hk_suffix:
+        raw = raw[:-3]
+    digits: Optional[str] = None
+    if raw.startswith("HK") and raw[2:].isdigit() and 1 <= len(raw[2:]) <= 5:
+        digits = raw[2:]
+    elif hk_suffix and raw.isdigit() and 1 <= len(raw) <= 5:
+        digits = raw
+    elif raw.isdigit() and len(raw) == 5:
+        digits = raw
+    if digits is not None:
+        digits = digits.zfill(5)
+        return f"HK{digits}", digits
+    return _norm_stock_code(code), None
+
+
+def _hk_component_universe(db) -> tuple[str, dict[str, str]]:
+    """最新港股通成分；返回 (成分日期, {HK00700: 名称})。"""
+    with db.get_session() as session:
+        conn = session.connection()
+        comp_date = conn.execute(text("SELECT MAX(trade_date) FROM hk_ggt_component")).scalar()
+        if not comp_date:
+            session.commit()
+            return "", {}
+        rows = conn.execute(text(
+            "SELECT hk_code, name FROM hk_ggt_component "
+            "WHERE trade_date = :d ORDER BY hk_code"
+        ), {"d": comp_date}).fetchall()
+        session.commit()
+    names: dict[str, str] = {}
+    for hk_code, name in rows:
+        raw = str(hk_code or "").strip().zfill(5)
+        api_code = f"HK{raw}"
+        names[api_code] = str(name).strip() if name else api_code
+    return str(comp_date), names
+
+
+def _load_hk_stock_bars(
+    db,
+    raw_codes: list[str],
+    start_date: str,
+    end_date: str,
+) -> Any:
+    """读取港股通标的 hk_stock_daily 日线，返回统一 ISO 日期与 HK+5 位代码。"""
+    import pandas as _pd
+
+    codes: list[str] = []
+    for code in raw_codes:
+        value = str(code or "").strip().upper()
+        if value.startswith("HK"):
+            value = value[2:]
+        value = value.zfill(5)
+        if value.isdigit():
+            codes.append(value)
+    codes = sorted(set(codes))
+    if not codes:
+        return _pd.DataFrame(columns=["code", "date", "open", "close", "high", "low", "volume"])
+
+    start_compact = str(start_date).replace("-", "")[:8]
+    end_compact = str(end_date).replace("-", "")[:8]
+    rows: list[tuple] = []
+    with db.get_session() as session:
+        conn = session.connection()
+        for offset in range(0, len(codes), 300):
+            chunk = codes[offset:offset + 300]
+            stmt = text(
+                "SELECT hk_code, trade_date, open, close, high, low, volume "
+                "FROM hk_stock_daily "
+                "WHERE hk_code IN :codes AND trade_date >= :start AND trade_date <= :end "
+                "ORDER BY hk_code, trade_date"
+            ).bindparams(bindparam("codes", expanding=True))
+            rows.extend(conn.execute(stmt, {
+                "codes": chunk,
+                "start": start_compact,
+                "end": end_compact,
+            }).fetchall())
+        session.commit()
+
+    if not rows:
+        return _pd.DataFrame(columns=["code", "date", "open", "close", "high", "low", "volume"])
+    raw = _pd.DataFrame(
+        rows,
+        columns=["hk_code", "trade_date", "open", "close", "high", "low", "volume"],
+    )
+    raw["trade_date"] = (
+        raw["trade_date"].astype(str).str.replace("-", "", regex=False).str.slice(0, 8)
+    )
+    raw["date"] = _pd.to_datetime(raw["trade_date"], format="%Y%m%d", errors="coerce")
+    for col in ("open", "close", "high", "low", "volume"):
+        raw[col] = _pd.to_numeric(raw[col], errors="coerce")
+    raw = raw.dropna(subset=["date", "close", "high", "low"])
+    raw = raw[(raw["close"] > 0) & (raw["high"] > 0) & (raw["low"] > 0)].copy()
+    if raw.empty:
+        return _pd.DataFrame(columns=["code", "date", "open", "close", "high", "low", "volume"])
+    raw["open"] = raw["open"].where(raw["open"] > 0, raw["close"])
+    raw["volume"] = raw["volume"].fillna(0.0)
+    raw["code"] = "HK" + raw["hk_code"].astype(str).str.zfill(5)
+    raw["date"] = raw["date"].dt.strftime("%Y-%m-%d")
+    raw = (
+        raw[["code", "date", "open", "close", "high", "low", "volume"]]
+        .drop_duplicates(["code", "date"], keep="last")
+        .sort_values(["code", "date"])
+        .reset_index(drop=True)
+    )
+    return raw
+
+
+def _compute_hk_kdj_signals(bars) -> Any:
+    """按 hk_stock_daily 日线计算港股 KDJ 原始信号（与 A 股同口径）。"""
+    from src.stock_kdj import compute_stock_kdj_signals_from_frame
+
+    if bars is None or bars.empty:
+        return bars.iloc[0:0] if bars is not None else None
+    return compute_stock_kdj_signals_from_frame(
+        bars[["code", "date", "close", "high", "low"]]
+    )
+
+
+def _hk_stock_kdj_latest_items(db, end_date: str) -> list[StockKdjLatestItem]:
+    """按 end_date 从 hk_stock_daily 计算当前港股通成分的最新评分。"""
+    from src.technical_score import latest_technical_score_inputs_batch
+
+    _comp_date, names = _hk_component_universe(db)
+    if not names:
+        return []
+    raw_codes = [api_code[2:] for api_code in names]
+    start_date = (
+        date.fromisoformat(str(end_date)[:10]) - timedelta(days=_HK_KDJ_LOOKBACK_DAYS)
+    ).isoformat()
+    bars = _load_hk_stock_bars(db, raw_codes, start_date, str(end_date)[:10])
+    if bars.empty:
+        return []
+    signals = _compute_hk_kdj_signals(bars)
+    if signals is None or signals.empty:
+        return []
+    score_inputs = latest_technical_score_inputs_batch(
+        bars[["code", "date", "close", "volume"]]
+    )
+    tail = signals.groupby("code", sort=False).tail(_STOCK_KDJ_PCT_WINDOW)
+    return _stock_kdj_latest_items(tail, score_inputs)
+
+
+def _hk_latest_trade_date_for_code(
+    db, raw_code: str, end_date: Optional[str] = None
+) -> Optional[str]:
+    """返回港股 hk_stock_daily 中该代码截至 end_date 的最新交易日（ISO）。"""
+    with db.get_session() as session:
+        if end_date:
+            value = session.connection().execute(text(
+                "SELECT MAX(trade_date) FROM hk_stock_daily "
+                "WHERE hk_code = :c AND trade_date <= :e"
+            ), {"c": raw_code, "e": str(end_date).replace("-", "")[:8]}).scalar()
+        else:
+            value = session.connection().execute(text(
+                "SELECT MAX(trade_date) FROM hk_stock_daily WHERE hk_code = :c"
+            ), {"c": raw_code}).scalar()
+        session.commit()
+    if not value:
+        return None
+    digits = str(value).replace("-", "")[:8]
+    if len(digits) != 8:
+        return None
+    return f"{digits[:4]}-{digits[4:6]}-{digits[6:]}"
+
+
+def _hk_stock_kdj_detail(db, raw_code: str, end_date: str) -> Any:
+    """港股单标的逐日 KDJ 明细（含近 250 日分位、技术评分与分项）。"""
+    import pandas as _pd
+
+    from src.stock_kdj import add_pctiles_and_score
+    from src.technical_score import compute_technical_metrics, weighted_technical_score
+
+    bars = _load_hk_stock_bars(db, [raw_code], "1990-01-01", end_date)
+    if bars.empty:
+        return _pd.DataFrame()
+    signals = _compute_hk_kdj_signals(bars)
+    if signals is None or signals.empty:
+        return _pd.DataFrame()
+    scored = add_pctiles_and_score(signals, window=_STOCK_KDJ_PCT_WINDOW)
+    inputs_by_date = _technical_score_inputs_by_date(
+        compute_technical_metrics(bars[["date", "close", "volume"]])
+    )
+    base_scores = scored["score"].tolist()
+    days = [str(day)[:10] for day in scored["date"]]
+    scored["opportunity_score"] = [
+        None if _pd.isna(value) else int(round(float(value))) for value in base_scores
+    ]
+    scored["trend_score"] = [
+        inputs_by_date.get(day, {}).get("trend_score") for day in days
+    ]
+    scored["overheat_score"] = [
+        inputs_by_date.get(day, {}).get("overheat_score") for day in days
+    ]
+    scored["score"] = [
+        None if _pd.isna(base) else weighted_technical_score(base, inputs_by_date.get(day))
+        for base, day in zip(base_scores, days)
+    ]
+    return scored
+
+
+def _load_hk_indicator_signals(
+    db, raw_code: str, end_date: str
+) -> Optional[StockIndicatorSignals]:
+    """港股单标的 5 指标信号；失败时返回 None，不影响 KDJ 评分主体。"""
+    try:
+        from src.etf_flow_indicators import (
+            build_indicator_signal_items,
+            compute_etf_flow_indicator_signals,
+        )
+
+        start = (date.fromisoformat(end_date) - timedelta(days=420)).isoformat()
+        bars = _load_hk_stock_bars(db, [raw_code], start, end_date)
+        if bars.empty:
+            return None
+        frame = bars.tail(180)[["date", "open", "high", "low", "close", "volume"]].copy()
+        signals = compute_etf_flow_indicator_signals(frame)
+        return StockIndicatorSignals(
+            date=str(frame["date"].iloc[-1]),
+            items=build_indicator_signal_items(signals),
+        )
+    except Exception:  # noqa: BLE001 - optional indicator signals
+        logger.warning("HK indicator signals unavailable for %s", raw_code, exc_info=True)
+        return None
+
+
+def _get_hk_stock_kdj_score_official(
+    api_code: str,
+    raw_code: str,
+    days: int,
+    *,
+    target_date: Optional[str] = None,
+) -> StockKdjResponse:
+    """港股单股评分：从 hk_stock_daily 现算，不读取 A 股 stock_kdj_daily。"""
+    import time as _time
+
+    import pandas as _pd
+
+    from src.stock_kdj import market_state_of, rating_of
+    from src.storage import DatabaseManager
+
+    db = DatabaseManager()
+    end_date = _hk_latest_trade_date_for_code(db, raw_code, target_date)
+    if not end_date:
+        raise HTTPException(status_code=404, detail={
+            "error": "not_found",
+            "message": f"港股「{api_code}」无评分数据（未上市或窗口内无行情）",
+        })
+    cached = _STOCK_KDJ_CACHE.get((api_code, days, end_date))
+    if cached is not None and _time.time() - cached[0] < _STOCK_KDJ_CACHE_TTL:
+        return cached[1]
+
+    scored = _hk_stock_kdj_detail(db, raw_code, end_date)
+    if scored.empty:
+        raise HTTPException(status_code=404, detail={
+            "error": "not_found",
+            "message": f"港股「{api_code}」无评分数据（未上市或窗口内无行情）",
+        })
+
+    def _v(value) -> Optional[float]:
+        try:
+            number = float(value)
+        except (TypeError, ValueError):
+            return None
+        return round(number, 2) if _pd.notna(number) and number == number else None
+
+    def _i(value) -> Optional[int]:
+        if value is None or value != value:
+            return None
+        try:
+            return int(value)
+        except (TypeError, ValueError):
+            return None
+
+    n = min(days, len(scored))
+    points: list[StockKdjPoint] = []
+    for row in scored.tail(n).itertuples():
+        points.append(StockKdjPoint(
+            date=str(row.date)[:10],
+            close=_v(row.close),
+            score=_i(row.score),
+            trend_score=_i(row.trend_score),
+            opportunity_score=_i(row.opportunity_score),
+            overheat_score=_i(row.overheat_score),
+            risk_pct=_v(row.risk_pct),
+            opp_pct=_v(row.opp_pct),
+            k=_v(row.k), d=_v(row.d), j=_v(row.j),
+            bias20=_v(row.bias20),
+            dist_high60=_v(row.dist_high60), dist_low60=_v(row.dist_low60),
+            up_streak=_i(row.up_streak), down_streak=_i(row.down_streak),
+        ))
+    last = points[-1]
+    score = last.score or 50
+    resp = StockKdjResponse(
+        code=api_code,
+        latest_date=last.date,
+        score=score,
+        trend_score=last.trend_score,
+        opportunity_score=last.opportunity_score,
+        overheat_score=last.overheat_score,
+        risk_pct=last.risk_pct,
+        opp_pct=last.opp_pct,
+        market_state=market_state_of(last.risk_pct),
+        rating=rating_of(score),
+        points=points,
+        indicator_signals=_load_hk_indicator_signals(db, raw_code, end_date),
+    )
+    _STOCK_KDJ_CACHE[(api_code, days, end_date)] = (_time.time(), resp)
+    return resp
 
 
 def _stock_score_periods(market: str, code: str, end_date: str) -> dict[str, int]:
@@ -2629,20 +2954,20 @@ def _a_share_daily_coverage(conn) -> Optional[_AShareDailyCoverage]:
     比较，达到 98% 才视为完整；否则继续使用最后一个完整交易日作为正式口径基线。
     """
     latest_raw = conn.execute(text(
-        "SELECT MAX(date) FROM stock_daily WHERE code NOT LIKE '%.%'"
+        f"SELECT MAX(date) FROM stock_daily WHERE {_a_share_code_filter()}"
     )).scalar()
     if not latest_raw:
         return None
     latest_date = _stock_date_iso(latest_raw)
     count_sql = text(
-        "SELECT COUNT(DISTINCT code) FROM stock_daily "
-        "WHERE date = :d AND code NOT LIKE '%.%'"
+        f"SELECT COUNT(DISTINCT code) FROM stock_daily "
+        f"WHERE date = :d AND {_a_share_code_filter()}"
     )
     current_count = int(conn.execute(count_sql, {"d": latest_date}).scalar() or 0)
 
-    prior_rows = conn.execute(text("""
+    prior_rows = conn.execute(text(f"""
         SELECT DISTINCT date FROM stock_daily
-        WHERE code NOT LIKE '%.%' AND date < :d
+        WHERE {_a_share_code_filter()} AND date < :d
         ORDER BY date DESC LIMIT :n
     """), {"d": latest_date, "n": _STOCK_DAILY_COMPLETE_LOOKBACK_DAYS}).fetchall()
     prior_counts = []
@@ -2708,11 +3033,11 @@ def _a_share_intraday_snapshot(db) -> Optional[_AShareIntradaySnapshot]:
             session.commit()
             return None
         bars = _pd.read_sql(
-            text("""
+            text(f"""
                 SELECT code, open_price AS open, high, low, price AS close, volume
                 FROM realtime_spot
                 WHERE trade_date = :d
-                  AND code NOT LIKE '%.%'
+                  AND {_a_share_code_filter()}
                   AND open_price > 0 AND high > 0 AND low > 0 AND price > 0
                   AND volume > 0
             """),
@@ -2759,7 +3084,7 @@ def _load_recent_a_daily_bars(
             SELECT code, date, close, high, low, volume,
                    ROW_NUMBER() OVER (PARTITION BY code ORDER BY date DESC) AS rn
             FROM stock_daily
-            WHERE code NOT LIKE '%.%'
+            WHERE {_a_share_code_filter()}
               AND date >= :start AND date <= :end
               AND close > 0 AND high > 0 AND low > 0
               {code_filter}
@@ -2900,11 +3225,13 @@ def _stock_kdj_incremental_locked(db, target_date: Optional[str] = None) -> str:
             latest_str = str(target_date)[:10]
         else:
             latest_str = conn.execute(text(
-                "SELECT MAX(date) FROM stock_daily WHERE code NOT LIKE '%.%'"
+                f"SELECT MAX(date) FROM stock_daily WHERE {_a_share_code_filter()}"
             )).scalar()
         if not latest_str:
             raise HTTPException(status_code=500, detail={"error": "internal_error", "message": "stock_daily 无数据"})
-        have_str = conn.execute(text("SELECT MAX(date) FROM stock_kdj_daily")).scalar()
+        have_str = conn.execute(text(
+            f"SELECT MAX(date) FROM stock_kdj_daily WHERE {_a_share_code_filter()}"
+        )).scalar()
         session.commit()
     latest_str = str(latest_str)
 
@@ -2929,10 +3256,10 @@ def _stock_kdj_incremental_locked(db, target_date: Optional[str] = None) -> str:
     missing_codes: set[str] = set()
     with db.get_session() as session:
         conn = session.connection()
-        rows = conn.execute(text("""
+        rows = conn.execute(text(f"""
             SELECT DISTINCT d.code FROM stock_daily d
             WHERE d.date = :have
-              AND d.code NOT LIKE '%.%'
+              AND {_a_share_code_filter('d')}
               AND d.close > 0 AND d.high > 0 AND d.low > 0
               AND NOT EXISTS (
                   SELECT 1 FROM stock_kdj_daily k
@@ -2990,7 +3317,13 @@ def _get_stock_kdj_score_official(
     *,
     target_date: Optional[str] = None,
 ) -> StockKdjResponse:
-    """单只个股截至指定交易日的评分（默认最新官方日线口径，带缓存）。"""
+    """单只个股截至指定交易日的评分（A 股读 KDJ 表，港股读 hk_stock_daily 现算）。"""
+    api_code, hk_raw = _stock_kdj_code_identity(code)
+    if hk_raw is not None:
+        return _get_hk_stock_kdj_score_official(
+            api_code, hk_raw, days, target_date=target_date,
+        )
+
     import math as _math
     import time as _time
 
@@ -3007,7 +3340,7 @@ def _get_stock_kdj_score_official(
     )
     from src.storage import DatabaseManager
 
-    code = _norm_stock_code(code)
+    code = api_code
     db = DatabaseManager()
     latest_str = _stock_kdj_incremental(db, target_date=target_date)
 
@@ -3020,7 +3353,7 @@ def _get_stock_kdj_score_official(
         df = _pd.read_sql(
             text(
                 "SELECT * FROM stock_kdj_daily "
-                "WHERE code = :c AND date <= :e ORDER BY date"
+                f"WHERE code = :c AND {_a_share_code_filter()} AND date <= :e ORDER BY date"
             ),
             conn,
             params={"c": code, "e": latest_str},
@@ -3142,10 +3475,10 @@ def _get_stock_kdj_score_intraday(
     with db.get_session() as session:
         conn = session.connection()
         hist = _pd.read_sql(
-            text("""
+            text(f"""
                 SELECT date, k, bias20, dist_high60, dist_low60, up_streak, down_streak
                 FROM stock_kdj_daily
-                WHERE code = :c AND date < :e
+                WHERE code = :c AND {_a_share_code_filter()} AND date < :e
                 ORDER BY date DESC LIMIT 250
             """),
             conn,
@@ -3226,13 +3559,16 @@ def _get_stock_kdj_score_intraday(
     "/stock-kdj-score",
     response_model=StockKdjResponse,
     responses={404: {"model": ErrorResponse}, 500: {"model": ErrorResponse}},
-    summary="个股技术评分（机会 80% + 趋势确认 20% - 过热扣分）",
+    summary="A股/港股单股技术评分（机会 80% + 趋势确认 20% - 过热扣分）",
 )
 def get_stock_kdj_score(
-    code: str = Query(..., min_length=5, max_length=12, description="个股代码，支持 000001 / 000001.SZ"),
+    code: str = Query(..., min_length=5, max_length=12, description="A 股代码（000001 / 000001.SZ）或港股代码（HK00700 / 00700.HK）"),
     days: int = Query(250, ge=30, le=750, description="返回序列长度（交易日）"),
     include_intraday: bool = False,
 ) -> StockKdjResponse:
+    _api_code, hk_raw = _stock_kdj_code_identity(code)
+    if hk_raw is not None:
+        return _get_stock_kdj_score_official(code, days)
     if include_intraday:
         try:
             from src.storage import DatabaseManager
@@ -3252,7 +3588,10 @@ def get_stock_kdj_score(
 
 
 def _get_stock_kdj_scores_latest_official(db, latest_str: str) -> StockKdjLatestResponse:
-    """全市场最新完整交易日评分（官方日线口径，带缓存；同日期并发请求只算一次）。"""
+    """A 股 + 当前港股通成分最新评分（官方日线口径，带缓存；同日期并发请求只算一次）。
+
+    港股不读 stock_kdj_daily，按 hk_stock_daily 日线截断到同一个 latest_str 计算。
+    """
     import time as _time
     from datetime import timedelta as _timedelta
 
@@ -3272,9 +3611,10 @@ def _get_stock_kdj_scores_latest_official(db, latest_str: str) -> StockKdjLatest
         with db.get_session() as session:
             conn = session.connection()
             df = _pd.read_sql(
-                text("""
+                text(f"""
                     SELECT code, date, k, bias20, dist_high60, dist_low60, up_streak, down_streak
-                    FROM stock_kdj_daily WHERE date >= :ws ORDER BY code, date
+                    FROM stock_kdj_daily
+                    WHERE {_a_share_code_filter()} AND date >= :ws ORDER BY code, date
                 """),
                 conn,
                 params={"ws": cutoff},
@@ -3289,6 +3629,10 @@ def _get_stock_kdj_scores_latest_official(db, latest_str: str) -> StockKdjLatest
         tail = df.groupby("code", sort=False).tail(_STOCK_KDJ_PCT_WINDOW)
         score_inputs = _load_stock_score_inputs(db, latest_str)
         items = _stock_kdj_latest_items(tail, score_inputs)
+        try:
+            items = items + _hk_stock_kdj_latest_items(db, latest_str)
+        except Exception:  # noqa: BLE001 - HK data failure must not break A-share scores
+            logger.warning("HK KDJ latest scores unavailable for %s", latest_str, exc_info=True)
         resp = StockKdjLatestResponse(latest_date=latest_str, total=len(items), items=items)
         _STOCK_KDJ_LATEST_CACHE.clear()
         _STOCK_KDJ_LATEST_CACHE[latest_str] = (_time.time(), resp)
@@ -3307,9 +3651,9 @@ def _stock_kdj_universe_codes(db, end_date: str) -> tuple[str, ...]:
     with db.get_session() as session:
         conn = session.connection()
         rows = conn.execute(
-            text("""
+            text(f"""
                 SELECT DISTINCT code FROM stock_kdj_daily
-                WHERE date >= :ws AND date <= :we
+                WHERE {_a_share_code_filter()} AND date >= :ws AND date <= :we
             """),
             {"ws": window_start, "we": end_date},
         ).scalars().all()
@@ -3374,9 +3718,10 @@ def _compute_stock_kdj_scores_latest_intraday(
     with db.get_session() as session:
         conn = session.connection()
         hist = _pd.read_sql(
-            text("""
+            text(f"""
                 SELECT code, date, k, bias20, dist_high60, dist_low60, up_streak, down_streak
-                FROM stock_kdj_daily WHERE date >= :ws ORDER BY code, date
+                FROM stock_kdj_daily
+                WHERE {_a_share_code_filter()} AND date >= :ws ORDER BY code, date
             """),
             conn,
             params={"ws": cutoff},
@@ -3408,6 +3753,12 @@ def _compute_stock_kdj_scores_latest_intraday(
     for code in _stock_kdj_universe_codes(db, snapshot.official_date):
         merged.append(provisional.pop(code, None) or StockKdjLatestItem(code=code))
     merged.extend(provisional.values())
+    try:
+        merged.extend(_hk_stock_kdj_latest_items(db, snapshot.official_date))
+    except Exception:  # noqa: BLE001 - HK data failure must not break A-share scores
+        logger.warning(
+            "HK KDJ latest scores unavailable for %s", snapshot.official_date, exc_info=True
+        )
 
     return StockKdjLatestResponse(
         latest_date=snapshot.trade_date,
@@ -3422,11 +3773,12 @@ def _compute_stock_kdj_scores_latest_intraday(
     "/stock-kdj-scores-latest",
     response_model=StockKdjLatestResponse,
     responses={500: {"model": ErrorResponse}},
-    summary="全市场个股技术评分（最新日批量，个股全量列表用）",
+    summary="A股+当前港股通成份最新日批量技术评分",
 )
 def get_stock_kdj_scores_latest(
     include_intraday: bool = False,
 ) -> StockKdjLatestResponse:
+    """A 股读 stock_kdj_daily，港股通按 hk_stock_daily 截断到同一最新交易日计算。"""
     from src.storage import DatabaseManager
 
     db = DatabaseManager()
@@ -3502,56 +3854,18 @@ def prewarm_stock_kdj_scores_cache() -> bool:
 _STOCK_KDJ_RECOMMEND_CACHE: dict = {}  # key: latest → (时间戳, StockKdjRecommendResponse)
 
 
-def _compute_stock_kdj_recommend(db, anchor: str, latest_str: str, name_resolver) -> tuple[str, str, list]:
-    """推荐核心计算（接口与每日快照脚本共用）：返回 (anchor_eff, latest_str, 全量 items 评分降序)。
-
-    - 分位窗口：每股近 _STOCK_KDJ_PCT_WINDOW 交易日自身历史分位
-    - 范围：全市场（不再限定基金持仓；是否持仓由接口后处理标记 in_holdings）
-    - 筛选：评分≥60、趋势确认≥62、机会分≥50、过热<50、风险环比↑ 机会环比↓；
-      名称含 ST 排除（解析失败保留）
-    - 效果统计：close_rec / pct_1d / pct_5d / pct_since（anchor=最新交易日时为 None）
-    """
-    import pandas as _pd
-
-    from datetime import date as _dt_date
-    from datetime import timedelta as _timedelta
-
+def _recommend_items_from_kdj_frame(
+    df,
+    ind_map: dict[str, str],
+    score_inputs: dict[str, dict],
+    name_resolver,
+    anchor_eff: str,
+    latest_str: str,
+) -> list[StockKdjRecommendItem]:
+    """对已加载的逐日 KDJ 数据执行推荐筛选；A 股与港股共用同一规则。"""
     from src.stock_kdj import rating_of
     from src.technical_score import weighted_technical_score
 
-    cutoff = (_dt_date.fromisoformat(anchor) - _timedelta(days=430)).isoformat()
-
-    with db.get_session() as session:
-        conn = session.connection()
-        df = _pd.read_sql(
-            text("""
-                SELECT code, date, close, k, bias20, dist_high60, dist_low60, up_streak, down_streak
-                FROM stock_kdj_daily WHERE date >= :ws ORDER BY code, date
-            """),
-            conn,
-            params={"ws": cutoff},
-        )
-        ind_df = _pd.read_sql(
-            text("SELECT stock_code, industry_name FROM ths_industry_map"),
-            conn,
-        )
-        session.commit()
-    if df.empty:
-        raise HTTPException(status_code=500, detail={"error": "internal_error", "message": "stock_kdj_daily 无数据"})
-
-    ind_map: dict[str, str] = {}
-    for r in ind_df.itertuples(index=False):
-        ind_map.setdefault(str(r.stock_code), str(r.industry_name))
-
-    df["date"] = df["date"].astype(str).str.slice(0, 10)
-    # 基准日必须落在数据范围内：非交易日/未来日期回退到 <= anchor 的最近交易日
-    all_dates = sorted(df["date"].unique())
-    if all_dates[0] > anchor:
-        raise HTTPException(status_code=400, detail={"error": "bad_request", "message": f"回看日期过早（数据最早 {all_dates[0]}）"})
-    anchor_eff = anchor if anchor in set(all_dates) else max(d for d in all_dates if d <= anchor)
-    score_inputs = _load_stock_score_inputs(db, anchor_eff)
-
-    # 推荐筛选基于基准日（截止 anchor_eff），后续效果统计用同一 df 的 anchor_eff 之后数据
     df_hist = df[df["date"] <= anchor_eff].sort_values(["code", "date"])
     tail = df_hist.groupby("code", sort=False).tail(_STOCK_KDJ_PCT_WINDOW)
     for col in ("k", "bias20", "dist_high60", "up_streak", "dist_low60", "down_streak"):
@@ -3632,7 +3946,101 @@ def _compute_stock_kdj_recommend(db, anchor: str, latest_str: str, name_resolver
             pct_since=pct_since,
         ))
     items.sort(key=lambda x: x.score, reverse=True)
+    return items
+
+
+def _compute_stock_kdj_recommend(db, anchor: str, latest_str: str, name_resolver) -> tuple[str, str, list]:
+    """A 股推荐核心（接口与每日快照脚本共用）：返回 (anchor_eff, latest_str, 全量 items)。
+
+    推荐快照表 stock_kdj_recommend_daily 只冻结 A 股；港股推荐在接口读取时按
+    hk_stock_daily 独立计算，再与 A 股结果合并。
+    """
+    import pandas as _pd
+
+    from datetime import date as _dt_date
+    from datetime import timedelta as _timedelta
+
+    cutoff = (_dt_date.fromisoformat(anchor) - _timedelta(days=430)).isoformat()
+
+    with db.get_session() as session:
+        conn = session.connection()
+        df = _pd.read_sql(
+            text(f"""
+                SELECT code, date, close, k, bias20, dist_high60, dist_low60, up_streak, down_streak
+                FROM stock_kdj_daily
+                WHERE {_a_share_code_filter()} AND date >= :ws ORDER BY code, date
+            """),
+            conn,
+            params={"ws": cutoff},
+        )
+        ind_df = _pd.read_sql(
+            text("SELECT stock_code, industry_name FROM ths_industry_map"),
+            conn,
+        )
+        session.commit()
+    if df.empty:
+        raise HTTPException(status_code=500, detail={"error": "internal_error", "message": "stock_kdj_daily 无数据"})
+
+    ind_map: dict[str, str] = {}
+    for r in ind_df.itertuples(index=False):
+        ind_map.setdefault(str(r.stock_code), str(r.industry_name))
+
+    df["date"] = df["date"].astype(str).str.slice(0, 10)
+    # 基准日必须落在数据范围内：非交易日/未来日期回退到 <= anchor 的最近交易日
+    all_dates = sorted(df["date"].unique())
+    if all_dates[0] > anchor:
+        raise HTTPException(status_code=400, detail={"error": "bad_request", "message": f"回看日期过早（数据最早 {all_dates[0]}）"})
+    anchor_eff = anchor if anchor in set(all_dates) else max(d for d in all_dates if d <= anchor)
+    score_inputs = _load_stock_score_inputs(db, anchor_eff)
+    items = _recommend_items_from_kdj_frame(
+        df, ind_map, score_inputs, name_resolver, anchor_eff, latest_str,
+    )
     return anchor_eff, latest_str, items
+
+
+def _compute_hk_stock_kdj_recommend(
+    db, anchor: str, latest_str: str
+) -> list[StockKdjRecommendItem]:
+    """按 hk_stock_daily 计算当前港股通成份推荐；不写入 A 股推荐快照。"""
+    from datetime import date as _dt_date
+    from datetime import timedelta as _timedelta
+
+    from src.technical_score import latest_technical_score_inputs_batch
+
+    _comp_date, hk_names = _hk_component_universe(db)
+    if not hk_names:
+        return []
+    raw_codes = [api_code[2:] for api_code in hk_names]
+    start = (
+        _dt_date.fromisoformat(anchor) - _timedelta(days=_HK_KDJ_LOOKBACK_DAYS)
+    ).isoformat()
+    bars = _load_hk_stock_bars(db, raw_codes, start, latest_str)
+    if bars.empty:
+        return []
+    signals = _compute_hk_kdj_signals(bars)
+    if signals is None or signals.empty:
+        return []
+    cutoff = (_dt_date.fromisoformat(anchor) - _timedelta(days=430)).isoformat()
+    hk_df = signals[signals["date"] >= cutoff].copy()
+    if hk_df.empty:
+        return []
+    all_dates = sorted(hk_df["date"].unique())
+    if all_dates[0] > anchor:
+        return []
+    anchor_eff = anchor if anchor in set(all_dates) else max(d for d in all_dates if d <= anchor)
+    bars_hist = bars[bars["date"] <= anchor_eff]
+    if bars_hist.empty:
+        return []
+    score_inputs = latest_technical_score_inputs_batch(
+        bars_hist[["code", "date", "close", "volume"]]
+    )
+
+    def _resolve_name(code: str) -> Optional[str]:
+        return hk_names.get(str(code))
+
+    return _recommend_items_from_kdj_frame(
+        hk_df, {}, score_inputs, _resolve_name, anchor_eff, latest_str,
+    )
 
 
 def _recommend_resp_from_snapshot(db, anchor: str, rows: list[dict], limit: int) -> StockKdjRecommendResponse:
@@ -3643,7 +4051,9 @@ def _recommend_resp_from_snapshot(db, anchor: str, rows: list[dict], limit: int)
 
     with db.get_session() as session:
         conn = session.connection()
-        latest_str = conn.execute(text("SELECT MAX(date) FROM stock_kdj_daily")).scalar()
+        latest_str = conn.execute(text(
+            f"SELECT MAX(date) FROM stock_kdj_daily WHERE {_a_share_code_filter()}"
+        )).scalar()
         fdf = _pd_read_closes(conn, anchor)
         session.commit()
     latest_str = str(latest_str) if latest_str else anchor
@@ -3706,7 +4116,10 @@ def _pd_read_closes(conn, anchor: str):
     import pandas as _pd
 
     fdf = _pd.read_sql(
-        text("SELECT code, date, close FROM stock_kdj_daily WHERE date >= :a ORDER BY code, date"),
+        text(
+            "SELECT code, date, close FROM stock_kdj_daily "
+            f"WHERE {_a_share_code_filter()} AND date >= :a ORDER BY code, date"
+        ),
         conn,
         params={"a": anchor},
     )
@@ -3728,7 +4141,7 @@ def _fund_held_codes(db) -> set[str]:
 
 
 def _volume_ratio_map(db, anchor: str, codes: list[str], window: int = 5) -> dict[str, float]:
-    """量比 = anchor 日成交量 / 此前 window 个交易日均量（stock_daily 实时计算）。
+    """量比 = anchor 日成交量 / 此前 window 个交易日均量（A 股 / 港股各自日线现算）。
 
     说明：stock_daily 预计算的 volume_ratio 字段仅零星个股有值，不可用，故此处按代码批量现算。
     历史不足 3 日或当日停牌无量的个股不在返回 map 中（前端显示 --）。
@@ -3738,33 +4151,79 @@ def _volume_ratio_map(db, anchor: str, codes: list[str], window: int = 5) -> dic
     from datetime import date as _dt_date
     from datetime import timedelta as _timedelta
 
-    codes = [c for c in dict.fromkeys(codes) if c]
+    codes = [str(c) for c in dict.fromkeys(codes) if c]
     if not codes:
         return {}
     since = (_dt_date.fromisoformat(anchor) - _timedelta(days=window * 3 + 10)).isoformat()
-    ph = ",".join(f":c{i}" for i in range(len(codes)))
-    params: dict = {"since": since, "anchor": anchor}
-    params.update({f"c{i}": c for i, c in enumerate(codes)})
-    with db.get_session() as session:
-        df = _pd.read_sql(
-            text(f"SELECT code, date, volume FROM stock_daily "
-                 f"WHERE code IN ({ph}) AND date >= :since AND date <= :anchor AND volume IS NOT NULL "
-                 f"ORDER BY code, date"),
-            session.connection(),
-            params=params,
-        )
-        session.commit()
     out: dict[str, float] = {}
-    if df.empty:
-        return out
-    df["date"] = df["date"].astype(str).str.slice(0, 10)
-    for code, grp in df.groupby("code", sort=False):
-        vols = grp.sort_values("date")["volume"].astype(float).tolist()
-        if not vols or vols[-1] <= 0:
-            continue
-        hist = [v for v in vols[-1 - window:-1] if v > 0] if len(vols) >= window + 1 else [v for v in vols[:-1] if v > 0]
-        if len(hist) >= 3:
-            out[str(code)] = round(vols[-1] / (sum(hist) / len(hist)), 2)
+
+    def _collect(df) -> None:
+        if df.empty:
+            return
+        df = df.copy()
+        df["date"] = df["date"].astype(str).str.slice(0, 10)
+        for code, grp in df.groupby("code", sort=False):
+            vols = grp.sort_values("date")["volume"].astype(float).tolist()
+            if not vols or vols[-1] <= 0:
+                continue
+            hist = (
+                [v for v in vols[-1 - window:-1] if v > 0]
+                if len(vols) >= window + 1
+                else [v for v in vols[:-1] if v > 0]
+            )
+            if len(hist) >= 3:
+                out[str(code)] = round(vols[-1] / (sum(hist) / len(hist)), 2)
+
+    a_codes = [c for c in codes if not c.upper().startswith("HK")]
+    hk_codes = [c for c in codes if c.upper().startswith("HK")]
+    if a_codes:
+        ph = ",".join(f":c{i}" for i in range(len(a_codes)))
+        params: dict = {"since": since, "anchor": anchor}
+        params.update({f"c{i}": c for i, c in enumerate(a_codes)})
+        with db.get_session() as session:
+            df = _pd.read_sql(
+                text(f"SELECT code, date, volume FROM stock_daily "
+                     f"WHERE code IN ({ph}) AND date >= :since AND date <= :anchor AND volume IS NOT NULL "
+                     f"ORDER BY code, date"),
+                session.connection(),
+                params=params,
+            )
+            session.commit()
+        _collect(df)
+    if hk_codes:
+        pairs = []
+        for code in hk_codes:
+            raw = str(code).strip().upper()
+            raw = raw[2:] if raw.startswith("HK") else raw
+            if raw.isdigit() and len(raw) <= 5:
+                pairs.append((f"HK{raw.zfill(5)}", raw.zfill(5)))
+        if pairs:
+            raw_codes = [raw for _api, raw in pairs]
+            ph = ",".join(f":c{i}" for i in range(len(raw_codes)))
+            params = {
+                "since": since.replace("-", ""),
+                "anchor": anchor.replace("-", ""),
+            }
+            params.update({f"c{i}": c for i, c in enumerate(raw_codes)})
+            with db.get_session() as session:
+                hk_df = _pd.read_sql(
+                    text(f"SELECT hk_code, trade_date, volume FROM hk_stock_daily "
+                         f"WHERE hk_code IN ({ph}) AND trade_date >= :since AND trade_date <= :anchor "
+                         f"AND volume IS NOT NULL ORDER BY hk_code, trade_date"),
+                    session.connection(),
+                    params=params,
+                )
+                session.commit()
+            if not hk_df.empty:
+                hk_df["date"] = (
+                    hk_df["trade_date"].astype(str).str.replace("-", "", regex=False).str.slice(0, 8)
+                )
+                hk_df["date"] = _pd.to_datetime(
+                    hk_df["date"], format="%Y%m%d", errors="coerce"
+                ).dt.strftime("%Y-%m-%d")
+                hk_df["code"] = "HK" + hk_df["hk_code"].astype(str).str.zfill(5)
+                hk_df = hk_df.dropna(subset=["date"]).copy()
+                _collect(hk_df[["code", "date", "volume"]])
     return out
 
 
@@ -3772,20 +4231,20 @@ def _volume_ratio_map(db, anchor: str, codes: list[str], window: int = 5) -> dic
     "/stock-kdj-recommend",
     response_model=StockKdjRecommendResponse,
     responses={500: {"model": ErrorResponse}},
-    summary="当日个股推荐：机会/趋势/过热三分项筛选 + 风险值环比上升 + 机会值环比下降；支持历史回看",
+    summary="A股+港股通个股推荐：机会/趋势/过热三分项筛选 + 风险值环比上升 + 机会值环比下降；支持历史回看",
 )
 def get_stock_kdj_recommend(
     date: str | None = Query(None, description="回看基准日 YYYY-MM-DD（默认=最新交易日）"),
     limit: int = Query(50, ge=1, le=200),
 ) -> StockKdjRecommendResponse:
-    """行业仓位「个股推荐」：范围=全市场个股（不再限定基金持仓），
+    """行业仓位「个股推荐」：范围=A 股全市场 + 当前港股通全部成份，
     技术评分≥60、趋势确认≥62、机会分≥50、过热<50，且风险值较上一交易日上升、
     机会值较上一交易日下降（超卖修复 + 右侧资金进场特征）。按评分降序，缓存 30 分钟。
     每只个股标记 in_holdings（是否属于最新报告期基金持仓）供前端区分展示。
 
-    快照机制：每个基准日的推荐列表首次生成后写入 stock_kdj_recommend_daily 冻结
-    （INSERT OR IGNORE），之后回看该日直接读快照——"当时推荐了什么"不被重算改写
-    （名称/ST 过滤以推荐当日为准）。效果统计始终按最新行情实时计算。
+    快照机制：A 股推荐首次生成后写入 stock_kdj_recommend_daily 冻结
+    （INSERT OR IGNORE），之后回看该日直接读快照；港股不写 A 股快照，每次从
+    hk_stock_daily 按同一基准日独立计算后合并。效果统计始终按最新行情实时计算。
     传 date 时以该日为基准回看历史推荐，并对每只个股计算推荐日后的效果
     （次日 / 第 5 交易日 / 至今累计涨跌幅，相对推荐日收盘）。
     """
@@ -3832,6 +4291,16 @@ def get_stock_kdj_recommend(
             anchor_date=anchor_eff, latest_date=latest_str_c, total=len(items), items=items,
             from_snapshot=False, rule_version=_RECOMMEND_RULE_VERSION,
         )
+
+    # 港股推荐不混入 A 股推荐快照，按 hk_stock_daily 单独计算后合并排序。
+    try:
+        hk_items = _compute_hk_stock_kdj_recommend(db, resp.anchor_date, resp.latest_date)
+        if hk_items:
+            combined = sorted([*resp.items, *hk_items], key=lambda x: x.score, reverse=True)
+            resp.items = combined[:limit]
+            resp.total = len(resp.items)
+    except Exception:  # noqa: BLE001 - HK data failure must not break A-share recommendations
+        logger.warning("HK KDJ recommendations unavailable for %s", resp.anchor_date, exc_info=True)
 
     if len(_STOCK_KDJ_RECOMMEND_CACHE) > 30:
         _STOCK_KDJ_RECOMMEND_CACHE.clear()
@@ -6682,7 +7151,7 @@ def _build_oprisk_rise_rankings(
     try:
         a_resp = get_stock_kdj_scores_latest()
         for it in a_resp.items:
-            if it.score is None:
+            if it.score is None or str(it.code).upper().startswith("HK"):
                 continue
             a_scores[str(it.code)] = float(it.score)
             a_components[str(it.code)] = {

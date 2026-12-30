@@ -1,7 +1,8 @@
-"""生成当日个股推荐快照（stock_kdj_recommend_daily）。
+"""生成当日 A 股个股推荐快照（stock_kdj_recommend_daily）。
 
 用法：.venv/bin/python scripts/snapshot_stock_kdj_recommend.py [--date YYYY-MM-DD]
 - 与 /api/v1/market/stock-kdj-recommend 共用同一计算核心（评分/趋势/机会/过热分项筛选 + 风险环比↑ + 机会环比↓，排除 ST）
+- 仅冻结 A 股推荐；港股推荐在接口读取时按 hk_stock_daily 独立计算后合并，不写入此表
 - INSERT OR IGNORE：每个基准日只保留第一次生成的推荐（快照冻结，重复执行不覆盖）
 - 每日收盘数据同步后执行一次即可（如 18:00 定时任务）；也可只靠首次页面查询懒生成
 """

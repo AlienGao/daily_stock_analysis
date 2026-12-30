@@ -451,6 +451,11 @@ def test_stock_kdj_incremental_fills_resumed_stock_missing_latest_day(tmp_path):
                     "INSERT INTO stock_daily (code, date, open, high, low, close) "
                     "VALUES (:c, :d, :o, :h, :l, :cl)"
                 ), {"c": code, "d": d, "o": px, "h": px + 0.2, "l": px - 0.2, "cl": px})
+            # 混入 stock_daily 的港股代码不得进入 A 股 KDJ 增量表
+            conn.execute(text(
+                "INSERT INTO stock_daily (code, date, open, high, low, close) "
+                "VALUES ('HK00700', :d, 10, 10.2, 9.8, 10)"
+            ), {"d": d})
             if i >= len(dates) - 3:
                 # 新股只有 3 根日线，尚不足以产出 KDJ，不应写入
                 conn.execute(text(

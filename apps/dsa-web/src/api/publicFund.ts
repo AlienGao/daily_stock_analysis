@@ -985,7 +985,7 @@ export async function fetchStockKdjScore(
 
 // ── 个股技术评分（最新日批量，行业仓位展开个股列表用） ──
 export type StockKdjLatestItem = {
-  code: string; // 6 位裸代码
+  code: string; // A 股 6 位裸代码 / 港股 HK+5 位
   score: number | null;
   rating: string | null;
   trend_score?: number | null;
@@ -1010,7 +1010,7 @@ export async function fetchStockKdjScoresLatest(): Promise<StockKdjLatestRespons
 
 // ── 当日个股推荐（行业仓位顶部）：新评分三分项筛选 + 风险值环比↑、机会值环比↓；支持历史回看 ──
 export type StockKdjRecommendItem = {
-  code: string; // 6 位裸代码
+  code: string; // A 股 6 位裸代码 / 港股 HK+5 位
   name: string | null;
   industry: string | null; // 同花顺行业（未映射为 null）
   score: number;

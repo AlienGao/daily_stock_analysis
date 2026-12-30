@@ -269,6 +269,7 @@ def _latest_stock_kdj_snapshot(
                 "overheat_score": item.overheat_score,
             }
             for item in kdj_resp.items
+            if not str(item.code).upper().startswith("HK")
         }
         meta = {
             "date": kdj_resp.latest_date,

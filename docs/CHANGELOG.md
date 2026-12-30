@@ -8,6 +8,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 > Release notes are generated from merged PRs and archived here by version. For the published notes, see [GitHub Releases](https://github.com/ZhuLinsen/daily_stock_analysis/releases).
 
 ## [Unreleased]
+- [改进] 公募「个股全量」新增「A股 / 港股」子 Tab（默认 A股）：港股通过 `GET /api/v1/market/hk-stocks` 展示当前港股通成份的名称/代码、最新价、涨跌幅、技术指标信号、评分标签、技术评分与评级，支持代码/名称/拼音搜索、排序、分页、手动刷新、5 分钟自动刷新及展开技术评分卡（复用 `StockKdjScoreCard`）；A 股原持仓视角/全市场视角、风险筛选与跳转定位逻辑保持不变
+- [改进] KDJ 数据按市场分表读取：`stock_kdj_daily` 仅保留 A 股 6 位代码，港股评分改由 `hk_stock_daily` 日线独立计算；批量最新技术评分和个股推荐纳入当前全部港股通成份（约667只），A 股推荐快照保持 A 股专用，港股推荐在接口读取时单独计算后合并；单股 `GET /api/v1/market/stock-kdj-score` 支持 `HK00700` / `00700.HK` 港股代码
 - [改进] 机会风险「个股评分排行」抽屉顶部改为四套固定筛选策略：分别在创业板/科创板排行的收益榜、胜率榜每个上升段开始日重算平均盈利时段占比 TOP5 并选当日技术评分最高个股；卡片展示最近上升段选股、策略近一年逐段复利收益、胜率、收益×胜率的四卡 rank 与比重（非负收益策略的收益×胜率合计为分母，负收益策略不参与分母且比重记 0），左上角 rank 徽标按名次分色（金/银/铜橙/蓝），鼠标移入卡片展示近一年各上升段的选股与段收益，点击可叠加；新增两个 Tab 切换“上升段选股 / 最新最高分”：有任一板块当前处于上升段时默认显示上升段选股，否则默认最新最高分（3年/5年/全量窗口平均盈利时段占比 TOP5 中当前评分最高），可手动切换；新增 `GET /api/v1/market/oprisk-strategy-summaries` 并随盘后快照重建
 - [修复] 个股全量风险公告弹窗未直接展示风险栏所示标签（如「立案」）对应公告：按点击徽标的首个风险标签将相关公告稳定置顶，并在弹窗顶部说明命中数量；其余公告仍按日期倒序
 - [修复] 机会风险「个股评分排行」搜索无法命中评分持平个股（如 300461）：搜索时新增评分持平命中表，默认升降两张表不变；无上一交易日评分的仍不列入

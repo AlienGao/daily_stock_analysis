@@ -1,0 +1,16 @@
+﻿metric,value
+window_start,2021-12-29
+window_end,2026-12-29
+initial_equity,1.0
+ending_equity,38.57724322951779
+total_return_pct,3757.724322951779
+annualized_return_pct,107.63935693293965
+annualized_trading_day_pct,113.17990591368941
+max_drawdown_pct,27.22228756294921
+sharpe,2.3734647869219785
+average_stock_exposure_pct,42.29964683739884
+average_holdings,1.502467105263158
+max_single_stock_weight_pct,100.0
+periods,165
+periods_with_positions,110
+trading_days,1217

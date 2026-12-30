@@ -831,7 +831,7 @@ class StockKdjResponse(BaseModel):
 
 
 class StockKdjLatestItem(BaseModel):
-    code: str  # 6 位裸代码
+    code: str  # A 股 6 位裸代码 / 港股 HK+5 位
     score: Optional[int] = None
     trend_score: Optional[int] = None
     opportunity_score: Optional[int] = None
@@ -850,7 +850,7 @@ class StockKdjLatestResponse(BaseModel):
 
 
 class StockKdjRecommendItem(BaseModel):
-    code: str  # 6 位裸代码
+    code: str  # A 股 6 位裸代码 / 港股 HK+5 位
     name: Optional[str] = None
     industry: Optional[str] = None  # 同花顺行业（未映射为 None）
     score: int
@@ -876,9 +876,9 @@ class StockKdjRecommendItem(BaseModel):
 class StockKdjRecommendResponse(BaseModel):
     anchor_date: str  # 推荐基准日（回看时可能与 latest 不同）
     latest_date: str  # 最新交易日（效果统计截至日）
-    total: int  # 满足条件的推荐个股数
+    total: int  # 满足条件的推荐个股数（A 股 + 港股通）
     items: List[StockKdjRecommendItem]
-    from_snapshot: bool = False  # True=读取已冻结的当日快照；False=实时计算（并已落快照）
+    from_snapshot: bool = False  # True=A 股读取已冻结快照（港股仍按 hk_stock_daily 独立计算）
     rule_version: int = 1  # 1=旧「评分≥70+风险↑机会↓」快照；2=机会/趋势/过热三维规则
 
 
