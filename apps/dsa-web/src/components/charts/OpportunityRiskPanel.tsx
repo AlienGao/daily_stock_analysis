@@ -45,7 +45,7 @@ import {
   pickHighestScoredProfitTop,
   type OpriskRankMode,
 } from '../../utils/opportunityRiskAppearances';
-import { TechnicalScorePartsTags, TechnicalScoreTooltipContent } from '../common';
+import { TechnicalScoreBadge, TechnicalScorePartsTags, TechnicalScoreTooltipContent } from '../common';
 
 echarts.use([CanvasRenderer, LineChart, GridComponent, DataZoomComponent, TooltipComponent, LegendComponent, MarkAreaComponent, MarkPointComponent]);
 
@@ -272,6 +272,7 @@ const compoundPcts = (pcts: number[]): number | null =>
 
 // 收藏表格行：一只个股 × 各板块模式下的 { 上升段, 下降段 } 复利收益
 type FavScoreParts = {
+  score?: number | null;
   trend_score?: number | null;
   opportunity_score?: number | null;
   overheat_score?: number | null;
@@ -485,14 +486,19 @@ const LOSS_COLUMN: FavTableColumn = {
   },
 };
 
-// 个股列：名称+代码两行左对齐，点击切换叠加；isCur 返回该行是否为当前叠加标的
+// 与港股/公募评分徽标同源的分档配色
+const favScoreColor = (v: number): string => (
+  v >= 70 ? '#22c55e' : v >= 50 ? '#eab308' : v >= 30 ? '#f97316' : '#ef4444'
+);
+
+// 个股列：名称+最新评分+代码两行左对齐，点击切换叠加；isCur 返回该行是否为当前叠加标的
 const stockColumn = (
   isCur: (r: FavRow) => boolean,
   onPick: (f: FavStock) => void,
   pickTitle = '点击切换叠加该标的',
 ): FavTableColumn => ({
   title: '个股',
-  width: 140,
+  width: 176,
   render: (_, r) => {
     const cur = isCur(r);
     return (
@@ -502,8 +508,22 @@ const stockColumn = (
         onClick={() => onPick(r.fav)}
         title={pickTitle}
       >
-        <span className="flex items-center justify-between gap-1.5">
-          <span className="truncate text-secondary-text">{r.fav.name}</span>
+        <span className="flex items-center gap-1">
+          <span className="min-w-0 truncate text-secondary-text">{r.fav.name}</span>
+          {r.score != null ? (
+            <span onClick={(e) => e.stopPropagation()} className="shrink-0">
+              <TechnicalScoreBadge
+                score={r.score}
+                parts={{
+                  trend_score: r.trend_score,
+                  opportunity_score: r.opportunity_score,
+                  overheat_score: r.overheat_score,
+                }}
+                color={favScoreColor(r.score)}
+                className="!px-1 !py-0 !text-[10px] !font-medium"
+              />
+            </span>
+          ) : null}
           {cur && <span className="shrink-0 rounded bg-amber-500/25 px-1 text-[10px] text-amber-300">当前</span>}
         </span>
         <span className="flex items-center gap-1.5">
@@ -1533,6 +1553,7 @@ const OpportunityRiskPanel: React.FC<{
         for (const it of aRes.value.items) {
           if (it.code) {
             scores.set(favScoreKey('A', it.code), {
+              score: it.score,
               trend_score: it.trend_score,
               opportunity_score: it.opportunity_score,
               overheat_score: it.overheat_score,
@@ -1545,6 +1566,7 @@ const OpportunityRiskPanel: React.FC<{
         for (const it of hkRes.value.items) {
           if (it.hk_code) {
             scores.set(favScoreKey('HK', it.hk_code), {
+              score: it.kdj_score,
               trend_score: it.trend_score,
               opportunity_score: it.opportunity_score,
               overheat_score: it.overheat_score,
@@ -2534,7 +2556,7 @@ const OpportunityRiskPanel: React.FC<{
           </div>
           <div className="text-[11px] leading-4 text-tertiary-text">
             {favScoreLoading ? '评分标签加载中…' : (
-              <>评分标签取最新交易日技术评分分项（趋势/机会/过热；A 股 {favScoreSnapshot?.dateA ?? '--'} · 港股 {favScoreSnapshot?.dateHk ?? '--'}），0 分项不展示。</>
+              <>个股名称后展示最新技术评分（悬停查看评分构成）；评分标签取最新交易日技术评分分项（趋势/机会/过热；A 股 {favScoreSnapshot?.dateA ?? '--'} · 港股 {favScoreSnapshot?.dateHk ?? '--'}），0 分项不展示。</>
             )}
           </div>
           <Table<FavRow>
@@ -2722,7 +2744,7 @@ const OpportunityRiskPanel: React.FC<{
                             <span>胜率 {year.win_rate.toFixed(1)}%</span>
                             {year.product != null ? <span>收益×胜率 {year.product.toFixed(2)}</span> : null}
                             {year.weight_pct != null ? (
-                              <span>比重 {year.weight_pct.toFixed(1)}%</span>
+                              <span>比重 <span style={{ color: year.return_pct >= 0 ? UP : DOWN }}>{year.weight_pct.toFixed(1)}%</span></span>
                             ) : null}
                             <span className="text-tertiary-text">
                               {year.valid_segments_count}/{year.segments_count} 段

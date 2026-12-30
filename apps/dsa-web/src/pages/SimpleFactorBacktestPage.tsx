@@ -868,6 +868,12 @@ const SimpleFactorBacktestPage: React.FC = () => {
     });
   }, [chartData]);
 
+  // 资金曲线显示窗口：由下方独立刷选条驱动，避免 Brush 与 syncId 组合时把索引二次同步给 VIX 图
+  const visibleChartData = useMemo(() => {
+    if (!brushRange || chartData.length === 0) return chartData;
+    return chartData.slice(brushRange.startIndex, brushRange.endIndex + 1);
+  }, [chartData, brushRange]);
+
   // 恐慌曲线只显示刷选窗口内的数据（与资金曲线联动）
   const visibleVixData = useMemo(() => {
     if (!vixCurve?.length) return [];
@@ -1668,9 +1674,13 @@ const SimpleFactorBacktestPage: React.FC = () => {
                   </div>
                 )}
                 {chartData.length > 0 ? (
+                  <>
                   <ResponsiveContainer width="100%" height={300}>
-                    {/* syncId + syncMethod="value"：与美股恐慌曲线 tooltip 按日期联动 */}
-                    <LineChart data={chartData} syncId="capital-vix-sync" syncMethod="value">
+                    <LineChart
+                      data={visibleChartData}
+                      syncId="capital-vix-sync"
+                      syncMethod="value"
+                    >
                       <CartesianGrid strokeDasharray="3 3" stroke="#2a2a3e" />
                       <XAxis
                         dataKey="date"
@@ -1739,9 +1749,26 @@ const SimpleFactorBacktestPage: React.FC = () => {
                           hide={hiddenLines.has('benchmark')}
                         />
                       )}
+                    </LineChart>
+                  </ResponsiveContainer>
+                  {/* 独立时间刷选条：不设 syncId，避免 recharts v3 的 BRUSH_SYNC_EVENT 把索引
+                      同步给 VIX 图后二次裁空；两主图通过 syncId + syncMethod="value" 按日期联动 tooltip */}
+                  <ResponsiveContainer width="100%" height={28}>
+                    <LineChart data={chartData} margin={{ top: 0, right: 0, bottom: 0, left: 0 }}>
+                      {holdDays.map((hd, i) => (
+                        <Line
+                          key={hd}
+                          type="monotone"
+                          dataKey={`hd${hd}`}
+                          stroke={CAPITAL_COLORS[i % CAPITAL_COLORS.length]}
+                          dot={false}
+                          strokeWidth={1}
+                          hide={hiddenLines.has(`hd${hd}`)}
+                        />
+                      ))}
                       <Brush
                         dataKey="date"
-                        height={24}
+                        height={26}
                         stroke="#444"
                         fill="#1a1a2e"
                         alwaysShowText
@@ -1755,6 +1782,7 @@ const SimpleFactorBacktestPage: React.FC = () => {
                       />
                     </LineChart>
                   </ResponsiveContainer>
+                  </>
                 ) : (
                   <div className="text-secondary-text text-sm py-8 text-center">无数据</div>
                 )}
@@ -1779,8 +1807,13 @@ const SimpleFactorBacktestPage: React.FC = () => {
               {visibleVixData.length > 0 && (
                 <Card title="美股恐慌曲线 (VIX)">
                   <ResponsiveContainer width="100%" height={180}>
-                    {/* syncId + syncMethod="value"：与资金曲线 tooltip 按日期联动 */}
-                    <LineChart data={visibleVixData} syncId="capital-vix-sync" syncMethod="value">
+                    {/* 与资金曲线共享 syncId + syncMethod="value" 做同日期 tooltip 联动；
+                        时间窗口联动由 brushRange → visibleVixData 过滤实现，Brush 已独立且不带 syncId */}
+                    <LineChart
+                      data={visibleVixData}
+                      syncId="capital-vix-sync"
+                      syncMethod="value"
+                    >
                       <CartesianGrid strokeDasharray="3 3" stroke="#2a2a3e" />
                       <XAxis
                         dataKey="date"
@@ -1880,27 +1913,55 @@ const SimpleFactorBacktestPage: React.FC = () => {
                           }}
                         />
                       )}
-                      {/* 恐慌标记点：单日大涨/突破阈值/历史事件（自动检测 + 手工事件表） */}
+                      {/* 恐慌标记点：单日大涨/突破阈值/历史事件（自动检测 + 手工事件表）；
+                          最新日期点直接标注当前 VIX 数值，无需悬停即可读取 */}
                       <Line
                         type="monotone"
                         dataKey="close"
                         stroke="#fbbf24"
                         strokeWidth={1.2}
-                        dot={(props: { cx?: number; cy?: number; payload?: { date?: string } }) => {
+                        dot={(props: {
+                          cx?: number;
+                          cy?: number;
+                          index?: number;
+                          payload?: { date?: string; close?: number };
+                        }) => {
                           const date = props.payload?.date;
+                          const lastVix = visibleVixData[visibleVixData.length - 1];
+                          const isLast = date != null && date === lastVix?.date;
                           const m = date ? vixMarkers.get(date) : undefined;
-                          if (!m || props.cx == null || props.cy == null) return null;
-                          const crisis = m.evt.some((s) => s.includes('40'));
+                          if ((!isLast && !m) || props.cx == null || props.cy == null) return null;
+                          const crisis = m?.evt.some((s) => s.includes('40'));
+                          const label = isLast && props.payload?.close != null
+                            ? Number(props.payload.close).toFixed(2)
+                            : null;
+                          const labelY = props.cy < 26 ? props.cy + 18 : props.cy - 10;
                           return (
-                            <circle
-                              key={date}
-                              cx={props.cx}
-                              cy={props.cy}
-                              r={crisis ? 4.5 : 3.5}
-                              fill={crisis ? '#dc2626' : '#ef4444'}
-                              stroke="#fbbf24"
-                              strokeWidth={1}
-                            />
+                            <g key={date ?? `dot-${props.index}`}>
+                              <circle
+                                cx={props.cx}
+                                cy={props.cy}
+                                r={isLast ? 4 : crisis ? 4.5 : 3.5}
+                                fill={crisis ? '#dc2626' : '#fbbf24'}
+                                stroke={isLast ? '#fff' : '#fbbf24'}
+                                strokeWidth={isLast ? 1.5 : 1}
+                              />
+                              {label ? (
+                                <text
+                                  x={props.cx - 8}
+                                  y={labelY}
+                                  textAnchor="end"
+                                  fill="#fbbf24"
+                                  fontSize={11}
+                                  fontWeight={700}
+                                  stroke="#1a1a2e"
+                                  strokeWidth={3}
+                                  style={{ paintOrder: 'stroke' }}
+                                >
+                                  {label}
+                                </text>
+                              ) : null}
+                            </g>
                           );
                         }}
                       />
