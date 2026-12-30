@@ -164,6 +164,40 @@ def _load_raw(conn: sqlite3.Connection) -> Dict[str, Any]:
     return {"dates": dates, "price": price, "hs300": hs300, "heat": heat, "leaders": leaders}
 
 
+def _transform_leaders(
+    payload_json: Optional[str],
+    industry_set: set[str],
+    use_secondary: bool = False,
+) -> Dict[str, Any]:
+    leaders: Dict[str, Any] = {}
+    if not payload_json:
+        return leaders
+    for code, v in json.loads(payload_json).items():
+        related = v.get("related")
+        secondary = v.get("sector")
+        # 涨停梯队页按参考站口径以二级行业作为「所属行业」，与涨停热度矩阵一致；
+        # 行业阶段页沿用一级行业（related）匹配 30 个通达信一级行业。
+        display_sector = secondary if use_secondary else related
+        leaders[code] = {
+            "code": code,
+            "name": v.get("name"),
+            "sector": display_sector,
+            "sub_sector": secondary,
+            "related": related in industry_set,
+            "related_name": related,
+            "boards": int(v.get("boards") or 1),
+            "first": v.get("first"),
+            "last": v.get("last"),
+            "openings": int(v.get("openings") or 0),
+            "float_value": _fmt(v.get("floatValue"), 2),
+            "seal_amount": _fmt(v.get("sealed"), 2),
+            "amount": _fmt(v.get("amount"), 2),
+            "pct_chg": _fmt(v.get("pct"), 2),
+            "turn": _fmt(v.get("turn"), 2),
+        }
+    return leaders
+
+
 def _load_tdx_payload() -> Optional[Dict[str, Any]]:
     """读取本地同步的通达信行业盘后快照（scripts/fetch_tdx_sector_rotation.py）。
 
@@ -204,32 +238,88 @@ def _load_tdx_payload() -> Optional[Dict[str, Any]]:
         leader_row = conn.execute(
             "SELECT payload_json FROM leaders ORDER BY day DESC LIMIT 1"
         ).fetchone()
-        leaders: Dict[str, Any] = {}
-        if leader_row:
-            for code, v in json.loads(leader_row[0]).items():
-                related = v.get("related")
-                leaders[code] = {
-                    "code": code,
-                    "name": v.get("name"),
-                    "sector": related,
-                    "sub_sector": v.get("sector"),
-                    "boards": int(v.get("boards") or 1),
-                    "first": v.get("first"),
-                    "last": v.get("last"),
-                    "openings": int(v.get("openings") or 0),
-                    "float_value": _fmt(v.get("floatValue"), 2),
-                    "seal_amount": _fmt(v.get("sealed"), 2),
-                    "amount": _fmt(v.get("amount"), 2),
-                    "pct_chg": _fmt(v.get("pct"), 2),
-                    "turn": _fmt(v.get("turn"), 2),
-                    "related": related in industry_set,
-                }
+        leaders = _transform_leaders(leader_row[0] if leader_row else None, industry_set)
         return {
             "as_of": last["day"],
             "days": len(rotation),
             "industries": industries,
             "heat_industries": heat_industries,
             "rotation": rotation,
+            "leaders": leaders,
+            "source": "tdx",
+        }
+    except sqlite3.Error:
+        return None
+    finally:
+        conn.close()
+
+
+def _load_tdx_ladder(day: Optional[str] = None) -> Optional[Dict[str, Any]]:
+    """读取涨停梯队指标与每日涨停名单（复刻参考站 #ladder）。"""
+    if not TDX_DB_PATH.exists():
+        return None
+    conn = sqlite3.connect(f"file:{TDX_DB_PATH}?mode=ro", uri=True, timeout=15)
+    try:
+        ladder_rows = conn.execute(
+            "SELECT day, direct_json, ladder_json FROM ladder ORDER BY day"
+        ).fetchall()
+        valid_days = {r[0] for r in ladder_rows}
+        active_day = day if day in valid_days else None
+        rot_end = active_day or "9999-12-31"
+        rows = conn.execute(
+            "SELECT day, sectors_json, heat_json, pool_complete FROM rotation "
+            "WHERE day <= ? ORDER BY day DESC LIMIT ?",
+            (rot_end, DAYS),
+        ).fetchall()
+        if len(rows) < 2:
+            return None
+        rows.reverse()
+        rotation: List[Dict[str, Any]] = []
+        for d, sectors_json, heat_json, pool_complete in rows:
+            sectors_raw = json.loads(sectors_json)
+            heat_raw = json.loads(heat_json)
+            rotation.append({
+                "day": d,
+                "pool_total": sum(int(v.get("n") or 0) for v in heat_raw.values()),
+                "pool_complete": bool(pool_complete),
+                "sectors": {v["name"]: v for v in sectors_raw.values()},
+                "heat": {v["name"]: v for v in heat_raw.values()},
+            })
+        last = rotation[-1]
+        active_day = last["day"]
+        industry_set = set(last["sectors"].keys())
+        history: List[Dict[str, Any]] = []
+        for d, direct_json, ladder_json in ladder_rows:
+            direct = json.loads(direct_json) if direct_json else {}
+            lad = json.loads(ladder_json) if ladder_json else {}
+            history.append({
+                "day": d,
+                "limits": direct.get("limits"),
+                "broken": direct.get("broken"),
+                "seal": _fmt(direct.get("seal"), 2),
+                "promotion": _fmt(direct.get("promotion"), 2),
+                "wins": _fmt(direct.get("wins"), 2),
+                "sample": direct.get("sample"),
+                "first": lad.get("first"),
+                "repeat": lad.get("repeat"),
+                "third": lad.get("third"),
+                "height": lad.get("height"),
+                "caps": lad.get("caps") or {},
+            })
+        leader_row = conn.execute(
+            "SELECT day, payload_json FROM leaders WHERE day <= ? ORDER BY day DESC LIMIT 1",
+            (active_day,),
+        ).fetchone()
+        leaders = _transform_leaders(leader_row[1] if leader_row else None, industry_set, use_secondary=True)
+        return {
+            "as_of": last["day"],
+            "active_day": active_day,
+            "leaders_day": leader_row[0] if leader_row else None,
+            "days": len(rotation),
+            "industries": list(last["sectors"].keys()),
+            "heat_industries": list(last["heat"].keys()),
+            "rotation": rotation,
+            "history": history,
             "leaders": leaders,
             "source": "tdx",
         }
@@ -397,3 +487,24 @@ def sector_phases(
     force: bool = Query(False, description="跳过进程内缓存重算"),
 ) -> Dict[str, Any]:
     return get_payload(force=force)
+
+
+@router.get("/ladder")
+def ladder(
+    day: Optional[str] = Query(None, description="观察日 YYYY-MM-DD，默认最新交易日"),
+) -> Dict[str, Any]:
+    payload = _load_tdx_ladder(day)
+    if payload is not None:
+        return payload
+    return {
+        "as_of": None,
+        "active_day": None,
+        "leaders_day": None,
+        "days": 0,
+        "industries": [],
+        "heat_industries": [],
+        "rotation": [],
+        "history": [],
+        "leaders": {},
+        "source": "none",
+    }

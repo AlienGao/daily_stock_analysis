@@ -72,6 +72,22 @@ const kdjScoreColor = (v: number) => (
   v >= 70 ? '#22c55e' : v >= 50 ? '#eab308' : v >= 30 ? '#f97316' : '#ef4444'
 );
 
+// 右侧面板列表复用主表最新交易日技术评分，hover 可见趋势/机会/过热分项
+const ScoreBadgeCell: React.FC<{ item?: HkStockListItem; className?: string }> = ({ item, className = '' }) => (
+  item?.kdj_score != null ? (
+    <TechnicalScoreBadge
+      score={item.kdj_score}
+      parts={{
+        trend_score: item.trend_score,
+        opportunity_score: item.opportunity_score,
+        overheat_score: item.overheat_score,
+      }}
+      color={kdjScoreColor(item.kdj_score)}
+      className={`!shrink-0 !px-1 !py-0 !text-[10px] !font-medium ${className}`}
+    />
+  ) : null
+);
+
 const kdjRatingColor = (v: string) => (
   v === '积极参与' ? '#22c55e' : v === '逢低布局' ? '#eab308' : v === '观望' ? '#f97316' : '#ef4444'
 );
@@ -251,8 +267,9 @@ const mapBandBg: Record<string, string> = {
 const BollPickCard: React.FC<{
   item: HkBollPickItem;
   active: boolean;
+  scoreItem?: HkStockListItem;
   onSelect: (hkCode: string) => void;
-}> = ({ item, active, onSelect }) => (
+}> = ({ item, active, scoreItem, onSelect }) => (
   <button
     type="button"
     onClick={() => onSelect(item.hk_code)}
@@ -262,7 +279,10 @@ const BollPickCard: React.FC<{
         : 'border-border/15 bg-muted/20 hover:border-border/30 hover:bg-muted/35'
     }`}
   >
-    <div className="truncate text-xs font-medium text-foreground">{item.name}</div>
+    <div className="flex min-w-0 items-center gap-1">
+      <span className="min-w-0 truncate text-xs font-medium text-foreground">{item.name}</span>
+      <ScoreBadgeCell item={scoreItem} />
+    </div>
     <div className="font-mono text-[10px] text-tertiary-text">{item.hk_code}</div>
     <div className="mt-1 flex items-center justify-between gap-2 text-[10px]">
       <span className="text-tertiary-text">现价</span>
@@ -287,8 +307,9 @@ const BollPickColumn: React.FC<{
   loading: boolean;
   emptyText: string;
   activeHkCode: string;
+  scoreByCode: Map<string, HkStockListItem>;
   onSelect: (hkCode: string) => void;
-}> = ({ title, titleClass, items, loading, emptyText, activeHkCode, onSelect }) => (
+}> = ({ title, titleClass, items, loading, emptyText, activeHkCode, scoreByCode, onSelect }) => (
   <div className="flex h-full min-h-0 flex-col overflow-hidden rounded-lg border border-border/15 bg-muted/10">
     <div className={`shrink-0 border-b border-border/15 px-2 py-1.5 text-[11px] font-medium ${titleClass}`}>
       {title} <span className="ml-1 font-normal text-tertiary-text">({items.length})</span>
@@ -303,7 +324,13 @@ const BollPickColumn: React.FC<{
       ) : (
         <div className="space-y-1">
           {items.map(item => (
-            <BollPickCard key={item.hk_code} item={item} active={activeHkCode === item.hk_code} onSelect={onSelect} />
+            <BollPickCard
+              key={item.hk_code}
+              item={item}
+              active={activeHkCode === item.hk_code}
+              scoreItem={scoreByCode.get(item.hk_code)}
+              onSelect={onSelect}
+            />
           ))}
         </div>
       )}
@@ -339,6 +366,12 @@ const BollPickPanel: React.FC<{
     () => filterRecentGains(drawdownItems, recentTradeDates),
     [drawdownItems, recentTradeDates],
   );
+  // 主表最新评分索引，供 BOLL 推荐 / 最近回撤 / 最大涨幅 / 近3日止跌共用
+  const scoreByCode = useMemo(() => {
+    const map = new Map<string, HkStockListItem>();
+    for (const item of drawdownItems) map.set(item.hk_code, item);
+    return map;
+  }, [drawdownItems]);
   // 只记录首次突破的时刻，按首次突破时间倒序（最近突破在最上）；用副本排序，避免就地改 state
   const afternoonRiserRows = useMemo(
     () => [...afternoonRisers].sort((a, b) => b.first_cross_time.localeCompare(a.first_cross_time)),
@@ -363,9 +396,9 @@ const BollPickPanel: React.FC<{
                   收盘价距 BOLL(20,2) 轨道 ±1.5%
                 </div>
                 <div className="grid min-h-0 flex-1 grid-cols-3 grid-rows-1 gap-2 overflow-hidden p-2">
-                  <BollPickColumn title="上轨附近" titleClass="text-orange-400" items={upperPicks} loading={loading} emptyText="暂无" activeHkCode={activeHkCode} onSelect={onSelect} />
-                  <BollPickColumn title="中轨附近" titleClass="text-sky-400" items={midPicks} loading={loading} emptyText="暂无" activeHkCode={activeHkCode} onSelect={onSelect} />
-                  <BollPickColumn title="下轨附近" titleClass="text-pink-400" items={lowerPicks} loading={loading} emptyText="暂无" activeHkCode={activeHkCode} onSelect={onSelect} />
+                  <BollPickColumn title="上轨附近" titleClass="text-orange-400" items={upperPicks} loading={loading} emptyText="暂无" activeHkCode={activeHkCode} scoreByCode={scoreByCode} onSelect={onSelect} />
+                  <BollPickColumn title="中轨附近" titleClass="text-sky-400" items={midPicks} loading={loading} emptyText="暂无" activeHkCode={activeHkCode} scoreByCode={scoreByCode} onSelect={onSelect} />
+                  <BollPickColumn title="下轨附近" titleClass="text-pink-400" items={lowerPicks} loading={loading} emptyText="暂无" activeHkCode={activeHkCode} scoreByCode={scoreByCode} onSelect={onSelect} />
                 </div>
               </div>
             ),
@@ -509,8 +542,11 @@ const BollPickPanel: React.FC<{
                   </div>
                   <div className="mt-1 space-y-1">
                     {recentDrawdowns.length ? recentDrawdowns.map(item => (
-                      <button type="button" key={item.hk_code} onClick={() => onSelect(item.hk_code)} className="grid w-full grid-cols-3 items-center gap-2 rounded px-1 py-0.5 text-left text-[10px] hover:bg-muted/30">
-                        <span className="min-w-0 truncate text-foreground">{item.name || item.hk_code}</span>
+                      <button type="button" key={item.hk_code} onClick={() => onSelect(item.hk_code)} className="grid w-full grid-cols-[minmax(0,1fr)_180px_56px] items-center gap-2 rounded px-1 py-0.5 text-left text-[10px] hover:bg-muted/30">
+                        <span className="flex min-w-0 items-center gap-1 text-foreground">
+                          <span className="min-w-0 truncate">{item.name || item.hk_code}</span>
+                          <ScoreBadgeCell item={scoreByCode.get(item.hk_code)} />
+                        </span>
                         <span className="truncate whitespace-nowrap text-center font-mono text-[9px] text-tertiary-text">
                           {item.latest_consecutive_drawdown_start_date || '--'} ~ {item.latest_consecutive_drawdown_end_date || '--'}
                         </span>
@@ -534,8 +570,11 @@ const BollPickPanel: React.FC<{
                   </div>
                   <div className="mt-1 space-y-1">
                     {recentGains.length ? recentGains.map(item => (
-                      <button type="button" key={item.hk_code} onClick={() => onSelect(item.hk_code)} className="grid w-full grid-cols-3 items-center gap-2 rounded px-1 py-0.5 text-left text-[10px] hover:bg-muted/30">
-                        <span className="min-w-0 truncate text-foreground">{item.name || item.hk_code}</span>
+                      <button type="button" key={item.hk_code} onClick={() => onSelect(item.hk_code)} className="grid w-full grid-cols-[minmax(0,1fr)_180px_56px] items-center gap-2 rounded px-1 py-0.5 text-left text-[10px] hover:bg-muted/30">
+                        <span className="flex min-w-0 items-center gap-1 text-foreground">
+                          <span className="min-w-0 truncate">{item.name || item.hk_code}</span>
+                          <ScoreBadgeCell item={scoreByCode.get(item.hk_code)} />
+                        </span>
                         <span className="truncate whitespace-nowrap text-center font-mono text-[9px] text-tertiary-text">
                           {item.latest_consecutive_gain_start_date || '--'} ~ {item.latest_consecutive_gain_end_date || '--'}
                         </span>
@@ -571,9 +610,12 @@ const BollPickPanel: React.FC<{
                         key={item.hk_code}
                         onClick={() => onSelect(item.hk_code)}
                         title={`连跌 ${item.decline_days} 个交易日：${fullDateLabel(item.start_date)} 至 ${fullDateLabel(item.end_date)}，止跌后 ${item.rebound_days} 个交易日${item.rebound_pct != null ? `反弹 ${fmtPct(item.rebound_pct)}` : ''}`}
-                        className="grid w-full grid-cols-[minmax(0,1fr)_120px_110px] items-center gap-1 rounded px-1 py-0.5 text-left text-[10px] hover:bg-muted/30"
+                        className="grid w-full grid-cols-[minmax(0,1fr)_114px_104px] items-center gap-1 rounded px-1 py-0.5 text-left text-[10px] hover:bg-muted/30"
                       >
-                        <span className="min-w-0 truncate text-foreground">{item.name || item.hk_code}</span>
+                        <span className="flex min-w-0 items-center gap-1 text-foreground">
+                          <span className="min-w-0 truncate">{item.name || item.hk_code}</span>
+                          <ScoreBadgeCell item={scoreByCode.get(item.hk_code)} />
+                        </span>
                         <span className="truncate whitespace-nowrap text-center font-mono text-[9px] text-tertiary-text">
                           连跌{item.decline_days}天 · {shortDateLabel(item.start_date)}→{shortDateLabel(item.end_date)}
                         </span>

@@ -70,6 +70,11 @@ def _init_db(conn: sqlite3.Connection) -> None:
             day TEXT PRIMARY KEY,
             payload_json TEXT NOT NULL
         );
+        CREATE TABLE IF NOT EXISTS ladder (
+            day TEXT PRIMARY KEY,
+            direct_json TEXT NOT NULL,
+            ladder_json TEXT NOT NULL
+        );
         CREATE TABLE IF NOT EXISTS meta (
             key TEXT PRIMARY KEY,
             value TEXT NOT NULL
@@ -127,10 +132,14 @@ def collect(db_path: Path = DEFAULT_DB, force: bool = False) -> Dict[str, Any]:
         latest_month = latest_day[:7]
         month_keys = sorted(k for k in months.keys() if k <= latest_month)[-3:]
         rotation_keys = []
+        trend_keys = []
         for mk in month_keys:
-            key = (months.get(mk) or {}).get("rotation")
-            if key and key not in rotation_keys:
-                rotation_keys.append(key)
+            rk = (months.get(mk) or {}).get("rotation")
+            if rk and rk not in rotation_keys:
+                rotation_keys.append(rk)
+            tk = (months.get(mk) or {}).get("trend")
+            if tk and tk not in trend_keys:
+                trend_keys.append(tk)
 
         records: Dict[str, Dict[str, Any]] = {}
         for key in rotation_keys:
@@ -150,11 +159,50 @@ def collect(db_path: Path = DEFAULT_DB, force: bool = False) -> Dict[str, Any]:
         if not records:
             raise RuntimeError("未取到任何行业演化记录")
 
-        detail_key = daily[latest_day].get("detail")
-        leaders_payload: Dict[str, Any] = {}
-        if detail_key:
-            detail = _get_json(f"{BASE_URL}/data/{detail_key}.json")
-            leaders_payload = detail.get("leaders") or {}
+        # 涨停梯队汇总指标（涨停池/炸板/封板率/晋级率/首板连板高度与流通市值分档）
+        ladder_records: Dict[str, Dict[str, Any]] = {}
+        for key in trend_keys:
+            try:
+                part = _get_json(f"{BASE_URL}/data/{key}.json")
+            except Exception as exc:  # noqa: BLE001
+                logger.debug("trend 快照 %s 获取失败: %s", key, exc)
+                continue
+            if not isinstance(part, list):
+                continue
+            for item in part:
+                day = item.get("day")
+                if not day:
+                    continue
+                direct = item.get("direct") or {}
+                ladder_records[day] = {
+                    "direct": {
+                        k: direct.get(k)
+                        for k in ("limits", "broken", "seal", "promotion", "wins", "sample", "promoted")
+                    },
+                    "ladder": item.get("ladder") or {},
+                }
+
+        # 同步最近 20 个交易日的涨停明细，供历史观察日切换与涨停梯队复刻
+        from concurrent.futures import ThreadPoolExecutor
+
+        leader_by_day: Dict[str, Dict[str, Any]] = {}
+        detail_days = days_all[-20:]
+
+        def _fetch_detail(day: str) -> tuple[str, Dict[str, Any]]:
+            dk = (daily.get(day) or {}).get("detail")
+            if not dk:
+                return day, {}
+            try:
+                payload = _get_json(f"{BASE_URL}/data/{dk}.json", timeout=20, retries=1)
+                return day, payload.get("leaders") or {}
+            except Exception as exc:  # noqa: BLE001
+                logger.debug("detail 快照 %s 获取失败: %s", day, exc)
+                return day, {}
+
+        with ThreadPoolExecutor(max_workers=3) as pool:
+            for day, payload in pool.map(_fetch_detail, detail_days):
+                if payload:
+                    leader_by_day[day] = payload
 
         with conn:
             for day, rec in records.items():
@@ -171,11 +219,22 @@ def collect(db_path: Path = DEFAULT_DB, force: bool = False) -> Dict[str, Any]:
                         1 if rec["pool_complete"] else 0,
                     ),
                 )
-            if leaders_payload:
+            for day, rec in ladder_records.items():
+                conn.execute(
+                    "INSERT INTO ladder(day, direct_json, ladder_json) VALUES(?, ?, ?) "
+                    "ON CONFLICT(day) DO UPDATE SET "
+                    "direct_json=excluded.direct_json, ladder_json=excluded.ladder_json",
+                    (
+                        day,
+                        json.dumps(rec["direct"], ensure_ascii=False, separators=(",", ":")),
+                        json.dumps(rec["ladder"], ensure_ascii=False, separators=(",", ":")),
+                    ),
+                )
+            for day, payload in leader_by_day.items():
                 conn.execute(
                     "INSERT INTO leaders(day, payload_json) VALUES(?, ?) "
                     "ON CONFLICT(day) DO UPDATE SET payload_json=excluded.payload_json",
-                    (latest_day, json.dumps(leaders_payload, ensure_ascii=False, separators=(",", ":"))),
+                    (day, json.dumps(payload, ensure_ascii=False, separators=(",", ":"))),
                 )
             # 只保留最近 KEEP_DAYS 个交易日，控制文件体积（基于库内全部日期，避免截断历史）
             all_days = sorted({r[0] for r in conn.execute("SELECT day FROM rotation")})
@@ -183,6 +242,7 @@ def collect(db_path: Path = DEFAULT_DB, force: bool = False) -> Dict[str, Any]:
             if keep:
                 conn.execute("DELETE FROM rotation WHERE day < ?", (keep[0],))
                 conn.execute("DELETE FROM leaders WHERE day < ?", (keep[0],))
+                conn.execute("DELETE FROM ladder WHERE day < ?", (keep[0],))
             _set_meta(conn, "index_key", index_key)
             _set_meta(conn, "as_of", max(records.keys()))
             _set_meta(conn, "built", str(manifest.get("built") or ""))
@@ -194,7 +254,9 @@ def collect(db_path: Path = DEFAULT_DB, force: bool = False) -> Dict[str, Any]:
             "days": conn.execute("SELECT COUNT(*) FROM rotation").fetchone()[0],
             "as_of": _meta(conn, "as_of"),
             "index_key": index_key,
-            "leaders": len(leaders_payload),
+            "ladder_days": len(ladder_records),
+            "leader_days": len(leader_by_day),
+            "leaders": len(leader_by_day.get(latest_day) or {}),
         }
     finally:
         conn.close()

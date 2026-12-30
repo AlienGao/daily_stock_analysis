@@ -31,6 +31,7 @@ const PublicFundPage = lazy(() => import('./pages/PublicFundPage'));
 const InstitutionSurveyPage = lazy(() => import('./pages/InstitutionSurveyPage'));
 const HfqNewHighPage = lazy(() => import('./pages/HfqNewHighPage'));
 const EtfNewHighPage = lazy(() => import('./pages/EtfNewHighPage'));
+const ShortTermPage = lazy(() => import('./pages/ShortTermPage'));
 const HkMonitorPage = lazy(() => import('./pages/HkMonitorPage'));
 const MarketOverlayPage = lazy(() => import('./pages/MarketOverlayPage'));
 const SimpleFactorBacktestPage = lazy(() => import('./pages/SimpleFactorBacktestPage'));
@@ -113,6 +114,7 @@ const routeChildren = [
   { path: '/new-highs', element: <HfqNewHighPage /> },
   { path: '/etf-new-highs', element: <EtfNewHighPage /> },
   { path: '/market-overlay', element: <MarketOverlayPage /> },
+  { path: '/short-term', element: <ShortTermPage /> },
   { path: '/hk-monitor', element: <HkMonitorPage /> },
   { path: '/portfolio', element: <PortfolioPage /> },
   { path: '/decision-signals', element: <DecisionSignalsPage /> },

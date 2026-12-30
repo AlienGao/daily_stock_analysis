@@ -21,7 +21,6 @@ import {
 import { CandlestickMiniChart } from '../components/charts/CandlestickMiniChart';
 import OpportunityRiskPanel from '../components/charts/OpportunityRiskPanel';
 import MarketRiskCurve from '../components/charts/MarketRiskCurve';
-import { SectorPhasePanel } from '../components/charts/SectorPhasePanel';
 import SwQuadrantPanel from '../components/charts/SwQuadrantPanel';
 import FundFlowBoard from '../components/charts/FundFlowBoard';
 import DailyFlowStack from '../components/charts/DailyFlowStack';
@@ -1063,7 +1062,7 @@ const navColumns: ColumnsType<PublicFundNavItem> = [
   },
 ];
 
-type ViewKey = 'oprisk' | 'mratio' | 'style' | 'flow' | 'funds' | 'stocks' | 'industry' | 'swind' | 'margin' | 'etf' | 'sectors';
+type ViewKey = 'oprisk' | 'mratio' | 'style' | 'flow' | 'funds' | 'stocks' | 'industry' | 'swind' | 'margin' | 'etf';
 type PageErrorKey = 'data' | 'fundsNav' | 'fundsScatter' | 'margin' | 'etf';
 
 // ── 基金展开：最近 4 个报告期重仓股变化 ──────────────────────
@@ -6007,7 +6006,6 @@ const PublicFundPage: React.FC = () => {
   const handleRefresh = useCallback(() => {
     if (view === 'funds') { void loadFunds(); void loadNavDevScatter(); }
     else if (view === 'oprisk') { /* 机会风险与市场风控面板均自带刷新 */ }
-    else if (view === 'sectors') { /* 行业阶段面板自带数据 */ }
     else if (view === 'etf') void loadEtfMargin(etfMerged);
     else if (view === 'margin') void loadMargin();
     else void load(); // stocks / industry：load 会同时刷新行业仓位数据
@@ -6077,7 +6075,6 @@ const PublicFundPage: React.FC = () => {
                 { label: 'ETF两融', value: 'etf' },
                 { label: '担保比例', value: 'mratio' },
                 { label: '行业两融', value: 'margin' },
-                { label: '行业阶段', value: 'sectors' },
                 { label: '申万行业', value: 'swind' },
                 { label: '行业仓位', value: 'industry' },
                 { label: '个股全量', value: 'stocks' },
@@ -6111,9 +6108,6 @@ const PublicFundPage: React.FC = () => {
         ) : view === 'mratio' ? (
           // 担保比例独立 Tab：不依赖组合/两融数据
           <MarginRatioPanel />
-        ) : view === 'sectors' ? (
-          // 行业阶段独立 Tab：行业成交阶段与涨停热度演化，自带数据加载
-          <SectorPhasePanel />
         ) : view === 'style' ? (
           // 风格比值独立 Tab：不依赖组合/两融数据；面板按最新值近 1 年分位升序动态排列
           <div className="flex flex-col gap-2">

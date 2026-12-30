@@ -1,6 +1,6 @@
 import type React from 'react';
 import { Fragment, useEffect, useMemo, useRef, useState } from 'react';
-import { Input, message, Segmented, Select, Tooltip } from 'antd';
+import { Input, Segmented, Select, Tooltip } from 'antd';
 import * as echarts from 'echarts/core';
 import { BarChart, LineChart } from 'echarts/charts';
 import { GridComponent, LegendComponent, MarkPointComponent, TooltipComponent } from 'echarts/components';
@@ -16,8 +16,8 @@ import {
 
 echarts.use([LineChart, BarChart, GridComponent, LegendComponent, MarkPointComponent, TooltipComponent, CanvasRenderer]);
 
-const STAGES: string[] = ['启动期', '持续走强', '高潮期', '退潮期', '观察中', '资料不足'];
-const STAGE_COLORS: Record<string, string> = {
+export const STAGES: string[] = ['启动期', '持续走强', '高潮期', '退潮期', '观察中', '资料不足'];
+export const STAGE_COLORS: Record<string, string> = {
   启动期: '#ffb99f',
   持续走强: '#ff858a',
   高潮期: '#ff6369',
@@ -26,7 +26,7 @@ const STAGE_COLORS: Record<string, string> = {
   未上榜: '#64748b',
   资料不足: '#475569',
 };
-const STAGE_BG: Record<string, string> = {
+export const STAGE_BG: Record<string, string> = {
   启动期: 'rgba(255,185,159,0.20)',
   持续走强: 'rgba(255,133,138,0.24)',
   高潮期: 'rgba(255,99,105,0.32)',
@@ -35,7 +35,7 @@ const STAGE_BG: Record<string, string> = {
   未上榜: 'rgba(148,163,184,0.04)',
   资料不足: 'rgba(148,163,184,0.05)',
 };
-const STAGE_CHAR: Record<string, string> = {
+export const STAGE_CHAR: Record<string, string> = {
   启动期: '启',
   持续走强: '续',
   高潮期: '高',
@@ -45,13 +45,13 @@ const STAGE_CHAR: Record<string, string> = {
   资料不足: '?',
 };
 
-const C = { blue: '#38bdf8', gold: '#f5b942', violet: '#a78bfa', pos: '#f87171', neg: '#4ade80', flat: '#94a3b8' };
+export const C = { blue: '#38bdf8', gold: '#f5b942', violet: '#a78bfa', pos: '#f87171', neg: '#4ade80', flat: '#94a3b8' };
 const tone = (v: number | null | undefined) => (!v ? C.flat : v > 0 ? C.pos : C.neg);
-const num = (v: number | null | undefined, d = 2, sign = false) =>
+export const num = (v: number | null | undefined, d = 2, sign = false) =>
   v == null || !Number.isFinite(v) ? '—' : `${sign && v > 0 ? '+' : ''}${v.toFixed(d)}`;
-const pctText = (v: number | null | undefined, d = 1) => (v == null || !Number.isFinite(v) ? '—' : `${v.toFixed(d)}%`);
+export const pctText = (v: number | null | undefined, d = 1) => (v == null || !Number.isFinite(v) ? '—' : `${v.toFixed(d)}%`);
 
-const StageTag: React.FC<{ stage: string }> = ({ stage }) => (
+export const StageTag: React.FC<{ stage: string }> = ({ stage }) => (
   <span
     className="rounded px-1.5 py-0.5 text-[10px] font-medium whitespace-nowrap"
     style={{ color: STAGE_COLORS[stage] ?? C.flat, background: STAGE_BG[stage] ?? 'transparent' }}
@@ -61,7 +61,7 @@ const StageTag: React.FC<{ stage: string }> = ({ stage }) => (
 );
 
 // 结论句和小字行里的带符号数值按红涨绿跌着色（与参考站 withChanges / chg 一致）
-const HighlightChanges: React.FC<{ text: string }> = ({ text }) => (
+export const HighlightChanges: React.FC<{ text: string }> = ({ text }) => (
   <>
     {text.split(/([+-]\d+(?:\.\d+)?(?:%| pp)?)/g).map((part, i) => {
       if (i % 2 === 1) {
@@ -75,7 +75,7 @@ const HighlightChanges: React.FC<{ text: string }> = ({ text }) => (
   </>
 );
 
-type MiniSeries = {
+export type MiniSeries = {
   name: string;
   values: (number | null)[];
   color: string;
@@ -86,7 +86,7 @@ type MiniSeries = {
 };
 
 // 参考站外置方形图例：8×8 圆角色块 + 系列名
-const PlotLegend: React.FC<{ series: MiniSeries[] }> = ({ series }) => (
+export const PlotLegend: React.FC<{ series: MiniSeries[] }> = ({ series }) => (
   <div className="mb-2.5 flex flex-wrap items-center gap-x-4 gap-y-1 text-[12px] text-secondary-text">
     {series.map((s) => (
       <span key={s.name} className="inline-flex items-center gap-1.5">
@@ -97,7 +97,7 @@ const PlotLegend: React.FC<{ series: MiniSeries[] }> = ({ series }) => (
   </div>
 );
 
-const MiniPlot: React.FC<{
+export const MiniPlot: React.FC<{
   days: string[];
   series: MiniSeries[];
   height?: number;
@@ -229,7 +229,7 @@ const MiniPlot: React.FC<{
   return <div ref={ref} style={{ width: '100%', height }} />;
 };
 
-const Panel: React.FC<{
+export const Panel: React.FC<{
   title: React.ReactNode;
   right?: React.ReactNode;
   subtitle?: string;
@@ -248,7 +248,7 @@ const Panel: React.FC<{
   </section>
 );
 
-export const SectorPhasePanel: React.FC = () => {
+export const SectorPhasePanel: React.FC<{ onJumpToLadder?: (sector: string) => void }> = ({ onJumpToLadder }) => {
   const [data, setData] = useState<SectorPhasesResponse | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
@@ -521,7 +521,7 @@ export const SectorPhasePanel: React.FC = () => {
                 {price ? '关联' : '行业'}涨停股{activeLeaders.length ? ` · ${activeLeaders.length} 家` : ''}
               </div>
               {activeLeaders.length ? (
-                <button type="button" onClick={() => message.info('涨停梯队页暂未接入，当前展示该行业的关联涨停股')}
+                <button type="button" onClick={() => onJumpToLadder?.(activeName)}
                   className="text-[12px] text-[#f3ca86] hover:underline">
                   筛选涨停梯队 →
                 </button>

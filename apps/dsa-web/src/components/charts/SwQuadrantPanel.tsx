@@ -27,6 +27,7 @@ echarts.use([CanvasRenderer, ScatterChart, LinesChart, GridComponent, TooltipCom
 
 const DOT_BLUE = '#60a5fa';
 const ORANGE = '#f59e0b';
+const GOLD = '#f3ca86';
 const AXIS_TEXT = '#64748b';
 const SPLIT_LINE = 'rgba(148,163,184,0.12)';
 
@@ -140,7 +141,7 @@ const QuadrantChart: React.FC<{
       const selName = industries[sel.code] ?? sel.code;
       const selCoords: [number, number][] = [];
       const selDots: { value: [number, number]; code: string; name: string; date: string }[] = [];
-      let lastPt: { x: number; y: number; date: string } | null = null;
+      const selPts: { x: number; y: number; date: string }[] = [];
       for (const v of sel.vals) {
         const x = v[xi];
         const y = v[yi];
@@ -148,13 +149,40 @@ const QuadrantChart: React.FC<{
         const date = fmtDate(v[0]);
         selCoords.push([x, y]);
         selDots.push({ value: [x, y], code: sel.code, name: selName, date });
-        lastPt = { x, y, date };
+        selPts.push({ x, y, date });
       }
+      const lastPt = selPts[selPts.length - 1] ?? null;
       if (selCoords.length >= 2) {
+        // 历史连线（不含最后一段）
+        const histCoords = selCoords.slice(0, -1);
+        if (histCoords.length >= 2) {
+          seriesList.push({
+            type: 'lines', coordinateSystem: 'cartesian2d', polyline: true, z: 6,
+            data: [{ coords: histCoords }],
+            lineStyle: { color: DOT_BLUE, opacity: 0.35, width: 0.8 },
+          });
+        }
+        // 最新一段：金色箭头，起点金色光晕圆点，箭头尖端停在最新点前
+        const prev = selPts[selPts.length - 2];
+        const last = selPts[selPts.length - 1];
+        const plotW = Math.max(100, (ref.current?.clientWidth ?? 680) - 64);
+        const plotH = Math.max(100, (ref.current?.clientHeight ?? 300) - 58);
+        const dx = last.x - prev.x;
+        const dy = last.y - prev.y;
+        const segPx = Math.hypot((dx * plotW) / 100, (dy * plotH) / 100);
+        const ratio = segPx > 0 ? Math.max(0.55, 1 - Math.min(9, segPx * 0.35) / segPx) : 1;
+        const arrowEnd: [number, number] = [prev.x + dx * ratio, prev.y + dy * ratio];
         seriesList.push({
-          type: 'lines', coordinateSystem: 'cartesian2d', polyline: true, z: 6,
-          data: [{ coords: selCoords }],
-          lineStyle: { color: DOT_BLUE, opacity: 0.35, width: 0.8 },
+          type: 'lines', coordinateSystem: 'cartesian2d', polyline: false, z: 10, silent: true,
+          symbol: ['none', 'arrow'], symbolSize: [0, 12],
+          data: [{ coords: [[prev.x, prev.y], arrowEnd] }],
+          lineStyle: { color: GOLD, opacity: 0.98, width: 2.4, cap: 'round' },
+        });
+        seriesList.push({
+          type: 'scatter', z: 8, silent: true,
+          data: [{ value: [prev.x, prev.y] }],
+          symbolSize: 10,
+          itemStyle: { color: GOLD, borderColor: 'rgba(243,202,134,0.28)', borderWidth: 7 },
         });
       }
       if (selDots.length > 1) {
