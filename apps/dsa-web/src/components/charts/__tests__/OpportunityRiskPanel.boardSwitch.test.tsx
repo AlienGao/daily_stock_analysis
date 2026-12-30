@@ -6,6 +6,7 @@ const apiMocks = vi.hoisted(() => ({
   fetchKdjBreadth: vi.fn(),
   fetchOpriskScorePercentiles: vi.fn(),
   fetchOpriskRiseRankings: vi.fn(),
+  fetchOpriskStrategySummaries: vi.fn(),
   fetchStockKdjScoresLatest: vi.fn(),
   fetchStockPeriodSeries: vi.fn(),
   fetchTopMovers: vi.fn(),
@@ -116,6 +117,13 @@ beforeEach(() => {
     limit_a: 10,
     limit_hk: 5,
     boards: [],
+  });
+  apiMocks.fetchOpriskStrategySummaries.mockResolvedValue({
+    latest_date: '2026-12-25',
+    window_start: DATES[0],
+    any_board_rising: false,
+    rising_boards: [],
+    strategies: [],
   });
   apiMocks.fetchOpriskScorePercentiles.mockResolvedValue({
     latest_date: '2026-12-25',
@@ -835,102 +843,74 @@ describe('机会风险个股评分排行抽屉', () => {
   });
 });
 
-describe('机会风险个股评分排行顶部盈利时段 TOP5 摘要', () => {
-  it('同时展示收益榜与胜率榜平均盈利时段占比 TOP5 中评分最高个股', async () => {
-    const seg = (pct: number) => ({ start: '2026-01-01', end: '2026-01-02', pct });
-    const rankItem = (
-      code: string, name: string, market: 'A' | 'HK', pct: number, segPcts: number[],
+describe('机会风险个股评分排行顶部策略卡片', () => {
+  it('展示四套固定策略的最近上升段选股与策略级近一年业绩、rank 和收益×胜率比重', async () => {
+    const strategy = (
+      key: string,
+      board: 'cyb' | 'star',
+      board_label: string,
+      mode: 'return' | 'win_rate',
+      mode_label: string,
+      code: string,
+      name: string,
+      score: number,
+      top5_rank: number,
+      year: {
+        return_pct: number;
+        win_rate: number;
+        product: number;
+        rank: number;
+        weight_pct: number;
+      },
     ) => ({
-      code,
-      name,
-      market,
-      pct,
-      days: segPcts.length,
-      segs_total: segPcts.length,
-      win_rate: 80,
-      segments: segPcts.map(seg),
-    });
-    const scoreItem = (
-      code: string, name: string, market: 'A' | 'HK', score: number,
-    ) => ({
-      code,
-      name,
-      market,
-      score,
-      previous_score: score,
-      score_change: 0,
-      trend_score: 0,
-      opportunity_score: 0,
-      overheat_score: 0,
-      return_rank: true,
-      win_rate_rank: false,
+      key,
+      board,
+      board_label,
+      mode,
+      mode_label,
+      segments: [
+        {
+          start: '2026-06-01', end: '2026-06-15',
+          code: '600000', name: '浦发银行', market: 'A',
+          score: 60, top5_rank: 5, avg_profit_ratio: 80.0, stage_return_pct: 1.0,
+        },
+        {
+          start: DATES[0], end: DATES[DATES.length - 1],
+          code, name, market: 'A', score, top5_rank,
+          avg_profit_ratio: 50.0, stage_return_pct: 2.0,
+        },
+      ],
+      year: {
+        return_pct: year.return_pct,
+        win_rate: year.win_rate,
+        product: year.product,
+        segments_count: 10,
+        valid_segments_count: 10,
+        rank: year.rank,
+        weight_pct: year.weight_pct,
+      },
     });
     apiMocks.fetchKdjBreadth.mockResolvedValue(allResponse);
-    apiMocks.fetchOpriskRiseRankings.mockResolvedValue({
+    apiMocks.fetchOpriskStrategySummaries.mockResolvedValue({
       latest_date: DATES[DATES.length - 1],
-      limit_a: 10,
-      limit_hk: 5,
-      snapshot_version: 7,
-      boards: [{
-        board: 'cyb',
-        label: '创业板',
-        windows: [{
-          key: '3y',
-          label: '3年',
-          start: DATES[0],
-          end: DATES[DATES.length - 1],
-          items: [
-            rankItem('600519', '贵州茅台', 'A', 10, [1, 1]),
-            rankItem('000001', '平安银行', 'A', 20, [1, -1]),
-          ],
-          win_rate_items: [
-            rankItem('000002', '万科A', 'A', 5, [1, 1]),
-            rankItem('09988', '阿里巴巴', 'HK', 8, [1, -1]),
-          ],
-        }],
-      }, {
-        board: 'star',
-        label: '科创板',
-        windows: [{
-          key: '3y',
-          label: '3年',
-          start: DATES[0],
-          end: DATES[DATES.length - 1],
-          items: [
-            rankItem('600036', '招商银行', 'A', 10, [1, 1]),
-            rankItem('300750', '宁德时代', 'A', 20, [1, -1]),
-          ],
-          win_rate_items: [
-            rankItem('601318', '中国平安', 'A', 5, [1, 1]),
-            rankItem('002594', '比亚迪', 'A', 8, [1, -1]),
-          ],
-        }],
-      }],
-      score_ranking_all: [
-        scoreItem('600519', '贵州茅台', 'A', 80),
-        scoreItem('000001', '平安银行', 'A', 95),
-        scoreItem('000002', '万科A', 'A', 88),
-        scoreItem('09988', '阿里巴巴', 'HK', 99),
-        scoreItem('600036', '招商银行', 'A', 70),
-        scoreItem('300750', '宁德时代', 'A', 91),
-        scoreItem('601318', '中国平安', 'A', 60),
-        scoreItem('002594', '比亚迪', 'A', 93),
+      window_start: DATES[0],
+      any_board_rising: true,
+      rising_boards: ['cyb'],
+      strategies: [
+        strategy('cyb-return', 'cyb', '创业板', 'return', '收益榜', '000001', '平安银行', 95, 2, {
+          return_pct: 44, win_rate: 100, product: 44, rank: 1, weight_pct: 73.3,
+        }),
+        strategy('cyb-win', 'cyb', '创业板', 'win_rate', '胜率榜', '09988', '阿里巴巴', 99, 2, {
+          return_pct: 20, win_rate: 80, product: 16, rank: 2, weight_pct: 26.7,
+        }),
+        strategy('star-return', 'star', '科创板', 'return', '收益榜', '300750', '宁德时代', 91, 2, {
+          return_pct: -4, win_rate: 50, product: -2, rank: 3, weight_pct: 0,
+        }),
+        strategy('star-win', 'star', '科创板', 'win_rate', '胜率榜', '002594', '比亚迪', 93, 2, {
+          return_pct: -20, win_rate: 40, product: -8, rank: 4, weight_pct: 0,
+        }),
       ],
     });
-    apiMocks.fetchStockPeriodSeries.mockImplementation(async (code: string, _start: string, _end: string, market: 'A' | 'HK') => ({
-      code,
-      name: ({
-        '000001': '平安银行',
-        '09988': '阿里巴巴',
-        '300750': '宁德时代',
-        '002594': '比亚迪',
-      } as Record<string, string>)[code] ?? code,
-      market,
-      points: [
-        { date: DATES[0], close: 1 },
-        { date: DATES[DATES.length - 1], close: 2 },
-      ],
-    }));
 
     render(<OpportunityRiskPanel />);
     await screen.findByText('上升段指数累计涨幅');
@@ -942,6 +922,7 @@ describe('机会风险个股评分排行顶部盈利时段 TOP5 摘要', () => {
     const banner = await view.findByTestId('score-profit-top-picks');
     const b = within(banner);
 
+    expect(b.getByText('创业板处于上升段，默认展示上升段选股')).toBeInTheDocument();
     expect(await b.findByText('平安银行')).toBeInTheDocument();
     expect(b.getByText('95分')).toBeInTheDocument();
     expect(await b.findByText('阿里巴巴')).toBeInTheDocument();
@@ -956,18 +937,188 @@ describe('机会风险个股评分排行顶部盈利时段 TOP5 摘要', () => {
     expect(b.getByText('科创板 · 胜率榜 · 平均盈利时段占比 TOP5')).toBeInTheDocument();
     expect(b.getAllByText('榜内第 2 名')).toHaveLength(4);
     expect(b.getAllByText('平均盈利时段占比 50.0%')).toHaveLength(4);
-    // 各板块、各榜单均按当前技术评分选最高，而不是取平均盈利时段占比第一名。
-    expect(b.queryByText('贵州茅台')).not.toBeInTheDocument();
-    expect(b.queryByText('万科A')).not.toBeInTheDocument();
-    expect(b.queryByText('招商银行')).not.toBeInTheDocument();
-    expect(b.queryByText('中国平安')).not.toBeInTheDocument();
+    expect(b.getAllByText('最近上升段 2026-12-20 → 2026-12-25')).toHaveLength(4);
+    // 卡片只展示最近上升段选出的个股，不应再按当前快照或个股自身区间行情重算。
+    expect(b.queryByText('浦发银行')).not.toBeInTheDocument();
+    expect(apiMocks.fetchOpriskStrategySummaries).toHaveBeenCalledTimes(1);
+    expect(apiMocks.fetchStockPeriodSeries).not.toHaveBeenCalled();
 
-    fireEvent.click(b.getByRole('button', { name: '叠加 创业板 收益榜 平安银行 到机会风险曲线' }));
+    const pinganCard = b.getByRole('button', { name: '叠加 创业板 收益榜 平安银行 到机会风险曲线' });
+    expect(await within(pinganCard).findByText('#1')).toBeInTheDocument();
+    expect(within(pinganCard).getByText('+44.00%')).toBeInTheDocument();
+    expect(within(pinganCard).getByText('胜率 100.0%')).toBeInTheDocument();
+    expect(within(pinganCard).getByText('收益×胜率 44.00')).toBeInTheDocument();
+    expect(within(pinganCard).getByText('比重 73.3%')).toBeInTheDocument();
+    const alibabaCard = b.getByRole('button', { name: '叠加 创业板 胜率榜 阿里巴巴 到机会风险曲线' });
+    expect(await within(alibabaCard).findByText('#2')).toBeInTheDocument();
+    expect(within(alibabaCard).getByText('收益×胜率 16.00')).toBeInTheDocument();
+    expect(within(alibabaCard).getByText('比重 26.7%')).toBeInTheDocument();
+    const catlCard = b.getByRole('button', { name: '叠加 科创板 收益榜 宁德时代 到机会风险曲线' });
+    expect(await within(catlCard).findByText('#3')).toBeInTheDocument();
+    expect(within(catlCard).getByText('-4.00%')).toBeInTheDocument();
+    expect(within(catlCard).getByText('胜率 50.0%')).toBeInTheDocument();
+    expect(within(catlCard).getByText('收益×胜率 -2.00')).toBeInTheDocument();
+    expect(within(catlCard).getByText('比重 0.0%')).toBeInTheDocument();
+    const bydCard = b.getByRole('button', { name: '叠加 科创板 胜率榜 比亚迪 到机会风险曲线' });
+    expect(await within(bydCard).findByText('#4')).toBeInTheDocument();
+    expect(within(bydCard).getByText('比重 0.0%')).toBeInTheDocument();
+    const rankBadges = [1, 2, 3, 4].map((rank) => (
+      b.getByLabelText(`四卡排名第 ${rank} 名`) as HTMLElement
+    ));
+    expect(new Set(rankBadges.map((badge) => badge.style.color)).size).toBe(4);
+    expect(new Set(rankBadges.map((badge) => badge.style.backgroundColor)).size).toBe(4);
+
+    fireEvent.mouseEnter(pinganCard);
+    const tooltipTitle = await screen.findByText('近一年上升段选股明细');
+    const tooltip = tooltipTitle.closest('.ant-tooltip') as HTMLElement | null;
+    expect(tooltip).not.toBeNull();
+    const tooltipView = within(tooltip!);
+    expect(tooltipView.getByText('浦发银行')).toBeInTheDocument();
+    expect(tooltipView.getByText('2026-06-01 → 2026-06-15')).toBeInTheDocument();
+    expect(tooltipView.getByText('+1.00%')).toBeInTheDocument();
+    expect(tooltipView.getByText('2026-12-20 → 2026-12-25')).toBeInTheDocument();
+    expect(tooltipView.getByText('+2.00%')).toBeInTheDocument();
+    expect(tooltip!.textContent!.indexOf('平安银行'))
+      .toBeLessThan(tooltip!.textContent!.indexOf('浦发银行'));
+
+    fireEvent.click(pinganCard);
     await waitFor(() => {
       expect(apiMocks.fetchStockPeriodSeries).toHaveBeenLastCalledWith(
         '000001', DATES[0], DATES[DATES.length - 1], 'A', true,
       );
     });
+  });
+
+  it('无板块处于上升段时默认展示最新最高分，并可手动切换到上升段选股', async () => {
+    const latestItem = (code: string, name: string) => ({
+      code,
+      name,
+      market: 'A',
+      pct: 10,
+      days: 1,
+      segs_total: 1,
+      win_rate: 100,
+      segments: [{ start: '2026-01-01', end: '2026-01-02', pct: 1 }],
+    });
+    const scoreItem = (code: string, name: string, score: number) => ({
+      code,
+      name,
+      market: 'A',
+      score,
+      previous_score: score,
+      score_change: 0,
+      trend_score: 0,
+      opportunity_score: 0,
+      overheat_score: 0,
+      return_rank: true,
+      win_rate_rank: false,
+    });
+    const strategy = (
+      key: string,
+      board: 'cyb' | 'star',
+      board_label: string,
+      mode: 'return' | 'win_rate',
+      mode_label: string,
+      code: string,
+      name: string,
+      score: number,
+      top5_rank: number,
+    ) => ({
+      key,
+      board,
+      board_label,
+      mode,
+      mode_label,
+      segments: [{
+        start: DATES[0], end: DATES[DATES.length - 1],
+        code, name, market: 'A', score, top5_rank,
+        avg_profit_ratio: 50.0, stage_return_pct: 2.0,
+      }],
+      year: {
+        return_pct: 10, win_rate: 100, product: 10, segments_count: 1,
+        valid_segments_count: 1, rank: 1, weight_pct: 25,
+      },
+    });
+    apiMocks.fetchKdjBreadth.mockResolvedValue(allResponse);
+    apiMocks.fetchOpriskRiseRankings.mockResolvedValue({
+      latest_date: DATES[DATES.length - 1],
+      limit_a: 10,
+      limit_hk: 5,
+      snapshot_version: 7,
+      score_date_a: DATES[DATES.length - 1],
+      score_date_hk: DATES[DATES.length - 1],
+      boards: [
+        {
+          board: 'cyb',
+          label: '创业板',
+          windows: [{
+            key: '3y', label: '3年', start: DATES[0], end: DATES[DATES.length - 1],
+            items: [latestItem('600519', '贵州茅台')],
+            win_rate_items: [latestItem('000002', '万科A')],
+          }],
+        },
+        {
+          board: 'star',
+          label: '科创板',
+          windows: [{
+            key: '3y', label: '3年', start: DATES[0], end: DATES[DATES.length - 1],
+            items: [latestItem('600036', '招商银行')],
+            win_rate_items: [latestItem('601318', '中国平安')],
+          }],
+        },
+      ],
+      score_ranking_all: [
+        scoreItem('600519', '贵州茅台', 99),
+        scoreItem('000002', '万科A', 98),
+        scoreItem('600036', '招商银行', 97),
+        scoreItem('601318', '中国平安', 96),
+      ],
+    });
+    apiMocks.fetchOpriskStrategySummaries.mockResolvedValue({
+      latest_date: DATES[DATES.length - 1],
+      window_start: DATES[0],
+      any_board_rising: false,
+      rising_boards: [],
+      strategies: [
+        strategy('cyb-return', 'cyb', '创业板', 'return', '收益榜', '000001', '平安银行', 95, 2),
+        strategy('cyb-win', 'cyb', '创业板', 'win_rate', '胜率榜', '09988', '阿里巴巴', 99, 2),
+        strategy('star-return', 'star', '科创板', 'return', '收益榜', '300750', '宁德时代', 91, 2),
+        strategy('star-win', 'star', '科创板', 'win_rate', '胜率榜', '002594', '比亚迪', 93, 2),
+      ],
+    });
+
+    render(<OpportunityRiskPanel />);
+    await screen.findByText('上升段指数累计涨幅');
+    fireEvent.click(screen.getByTitle('个股评分排行'));
+    const drawer = (await screen.findByText('个股评分排行（较上一交易日）'))
+      .closest('.ant-drawer') as HTMLElement | null;
+    expect(drawer).not.toBeNull();
+    const view = within(drawer!);
+    const banner = await view.findByTestId('score-profit-top-picks');
+    const b = within(banner);
+
+    expect(await b.findByText('贵州茅台')).toBeInTheDocument();
+    expect(b.getByText('99分')).toBeInTheDocument();
+    expect(b.getByText('万科A')).toBeInTheDocument();
+    expect(b.getByText('招商银行')).toBeInTheDocument();
+    expect(b.getByText('中国平安')).toBeInTheDocument();
+    expect(b.getByText('当前无板块处于上升段，默认展示最新最高分')).toBeInTheDocument();
+    expect(b.getAllByText('最新最高分 · 当前评分（评分日 2026-12-25）')).toHaveLength(4);
+    expect(b.queryByText('平安银行')).not.toBeInTheDocument();
+
+    fireEvent.click(b.getByText('上升段选股', { exact: true }));
+    expect(await b.findByText('平安银行')).toBeInTheDocument();
+    expect(b.getByText('阿里巴巴')).toBeInTheDocument();
+    expect(b.getByText('宁德时代')).toBeInTheDocument();
+    expect(b.getByText('比亚迪')).toBeInTheDocument();
+    expect(b.queryByText('贵州茅台')).not.toBeInTheDocument();
+    expect(b.getAllByText('最近上升段 2026-12-20 → 2026-12-25')).toHaveLength(4);
+
+    fireEvent.click(b.getByText('最新最高分', { exact: true }));
+    expect(await b.findByText('贵州茅台')).toBeInTheDocument();
+    expect(b.queryByText('平安银行')).not.toBeInTheDocument();
+    expect(b.getByRole('button', { name: '叠加 创业板 收益榜 贵州茅台 到机会风险曲线' }))
+      .toBeInTheDocument();
   });
 });
 

@@ -1166,3 +1166,65 @@ class OpriskScorePercentilesResponse(BaseModel):
     start: str
     end: str
     items: List[OpriskScorePercentileItem] = []
+
+
+class OpriskStrategySegment(BaseModel):
+    """固定筛选策略在单个上升段开始日选出的个股及该段收益。"""
+
+    start: str
+    end: str
+    code: Optional[str] = None
+    name: Optional[str] = None
+    market: Optional[str] = Field(None, description="A / HK")
+    score: Optional[float] = Field(None, description="上升段开始日技术评分")
+    top5_rank: Optional[int] = Field(None, description="当日平均盈利时段占比 TOP5 中的名次")
+    avg_profit_ratio: Optional[float] = Field(
+        None, description="当日该板块榜单的平均盈利时段占比均值 %"
+    )
+    stage_return_pct: Optional[float] = Field(
+        None, description="选中个股在该上升段内的首末收盘涨跌 %"
+    )
+
+
+class OpriskStrategyYearMetric(BaseModel):
+    """策略级近一年业绩，按近一年每个上升段开始日重新选股后逐段复利。"""
+
+    return_pct: Optional[float] = Field(None, description="近一年上升段逐段复利收益 %")
+    win_rate: Optional[float] = Field(None, description="盈利上升段数 / 有效上升段数 %")
+    product: Optional[float] = Field(None, description="近一年收益 % × 胜率小数")
+    segments_count: int = 0
+    valid_segments_count: int = 0
+    rank: Optional[int] = Field(None, description="四套策略中按收益×胜率降序的名次")
+    weight_pct: Optional[float] = Field(
+        None,
+        description="收益×胜率占四套策略中非负收益策略乘积合计的比重 %；负收益策略记为 0",
+    )
+
+
+class OpriskStrategySummary(BaseModel):
+    """一套固定筛选策略的近期选股与近一年策略业绩。"""
+
+    key: str
+    board: str = Field(..., description="cyb / star")
+    board_label: str
+    mode: str = Field(..., description="return / win_rate")
+    mode_label: str
+    segments: List[OpriskStrategySegment] = []
+    year: OpriskStrategyYearMetric
+
+
+class OpriskStrategySummariesResponse(BaseModel):
+    latest_date: str
+    window_start: Optional[str] = None
+    snapshot_version: int = Field(
+        1,
+        description="策略快照结构版本；2 起以非负收益策略乘积合计计算 weight_pct",
+    )
+    any_board_rising: bool = Field(
+        False,
+        description="创业板或科创板当前是否处于风险上升段（决定卡片默认显示口径）",
+    )
+    rising_boards: List[str] = Field(
+        default=[], description="当前处于风险上升段的板块列表：cyb / star"
+    )
+    strategies: List[OpriskStrategySummary] = []

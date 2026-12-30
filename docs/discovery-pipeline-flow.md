@@ -128,7 +128,8 @@ ensure_postmarket_scan(tushare_fetcher, akshare_fetcher)
 │   ├─ 补齐 market_kdj_daily 最新交易日（KDJ breadth 增量回填）
 │   ├─ 刷新 hk_stock_daily（港股通成份股日线，供港股 KDJ 评分）
 │   ├─ 重建三板块曲线快照 market_oprisk_board_snapshot（/api/v1/market/kdj-breadth 优先读取）
-│   └─ 重建 market_oprisk_rise_rank 最新快照，含收益/胜率榜与评分排行 score_ranking（/api/v1/market/oprisk-rise-rankings 优先读取）
+│   ├─ 重建 market_oprisk_rise_rank 最新快照，含收益/胜率榜与评分排行 score_ranking（/api/v1/market/oprisk-rise-rankings 优先读取）
+│   └─ 重放近一年上升段并重建四套固定筛选策略快照 market_oprisk_strategy_summary（/api/v1/market/oprisk-strategy-summaries 优先读取；响应按当前板块风险曲线补充 any_board_rising/rising_boards 供卡片 Tab 默认态）
 │
 ├─ Step 5: engine.discover(mode="postmarket")
 │   └─ 详见第四节「核心发现引擎」

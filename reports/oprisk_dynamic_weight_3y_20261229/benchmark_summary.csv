@@ -1,0 +1,3 @@
+﻿strategy,label,total_return_pct,annualized_calendar_pct,annualized_252d_pct,max_drawdown_pct,sharpe,average_stock_exposure_pct,average_holdings,max_single_stock_weight_pct
+dynamic_weight,四策略动态权重（策略比重上限）,2874.856783,209.772828,222.588260,26.611095,3.094749,48.192494,1.895890,79.745988
+equal_weight,四策略等权（各25%，不在场份额留现金）,2662.077408,202.205501,214.428940,21.798332,3.287039,48.698630,1.901370,75.000000

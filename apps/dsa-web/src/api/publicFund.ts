@@ -794,6 +794,56 @@ export async function fetchOpriskRiseRankings(): Promise<OpriskRiseRankingsRespo
   return resp.data;
 }
 
+export type OpriskStrategySegment = {
+  start: string;
+  end: string;
+  code?: string | null;
+  name?: string | null;
+  market?: 'A' | 'HK' | null;
+  score?: number | null;
+  top5_rank?: number | null;
+  avg_profit_ratio?: number | null;
+  stage_return_pct?: number | null;
+};
+
+export type OpriskStrategyYearMetric = {
+  return_pct?: number | null;
+  win_rate?: number | null;
+  product?: number | null;
+  segments_count: number;
+  valid_segments_count: number;
+  rank?: number | null;
+  weight_pct?: number | null;
+};
+
+export type OpriskStrategySummary = {
+  key: string;
+  board: 'cyb' | 'star';
+  board_label: string;
+  mode: 'return' | 'win_rate';
+  mode_label: string;
+  segments: OpriskStrategySegment[];
+  year: OpriskStrategyYearMetric;
+};
+
+export type OpriskStrategySummariesResponse = {
+  latest_date: string;
+  window_start?: string | null;
+  snapshot_version?: number;
+  any_board_rising?: boolean;
+  rising_boards?: Array<'cyb' | 'star'>;
+  strategies: OpriskStrategySummary[];
+};
+
+/** 机会风险·四套固定筛选策略近一年业绩与最近上升段选股 */
+export async function fetchOpriskStrategySummaries(): Promise<OpriskStrategySummariesResponse> {
+  const resp = await apiClient.get<OpriskStrategySummariesResponse>(
+    '/api/v1/market/oprisk-strategy-summaries',
+    { timeout: 300_000 }, // 首次重放需载入全量行情，给足超时
+  );
+  return resp.data;
+}
+
 export type OpriskScorePercentileItem = {
   code: string;
   market: 'A' | 'HK';

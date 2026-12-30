@@ -467,3 +467,254 @@ def test_attach_rank_scores_sets_current_score_for_all_rank_items():
     first, hk = window.items[0], window.items[2]
     assert (first.trend_score, first.opportunity_score, first.overheat_score) == (62, 80, 10)
     assert (hk.trend_score, hk.opportunity_score, hk.overheat_score) == (31, 65, 20)
+
+
+def test_strategy_summaries_replay_segments_and_pick_highest_scored_top5(monkeypatch):
+    from types import SimpleNamespace
+
+    dates = [
+        "2024-12-02", "2024-12-03", "2024-12-04", "2024-12-05", "2024-12-06",
+        "2024-12-09", "2024-12-10", "2025-12-29", "2025-12-30", "2025-12-31",
+        "2026-01-02", "2026-01-05", "2026-01-06", "2026-01-07", "2026-01-08",
+        "2026-01-09", "2026-01-12", "2026-01-13", "2026-01-14",
+    ]
+    # 创业板近一年上升段：2025-12-30→2026-01-05、2026-01-08→2026-01-14；
+    # 科创板只包含其中第一段，用于验证四套策略 rank / 分位与并列取中位秩。
+    cyb_points = [1, 1, 1, 4, 4, 4, 1, 1, 1, 1, 4, 4, 4, 1, 1, 1, 4, 4, 4]
+    star_points = [1, 1, 1, 4, 4, 4, 1, 1, 1, 1, 4, 4, 4, 1, 1, 1, 1, 1, 1]
+    stock_returns = {
+        "000001": (0.10, 0.10, 0.10),
+        "000002": (0.05, 0.05, 0.05),
+        "000003": (-0.01, 0.10, 0.10),
+        "000004": (-0.05, -0.02, -0.02),
+        "000005": (0.02, 0.01, 0.01),
+        "000006": (0.20, 0.20, 0.20),
+    }
+    scores = {
+        "000001": 70, "000002": 60, "000003": 50,
+        "000004": 99,  # 评分最高但不在当日 TOP5，不能被选中
+        "000005": 80, "000006": 40,
+    }
+    names = {
+        "000001": "甲", "000002": "乙", "000003": "丙",
+        "000004": "丁", "000005": "戊", "000006": "己",
+    }
+    price_columns = {}
+    for code, (prior_ret, first_ret, second_ret) in stock_returns.items():
+        prior_end = 100.0 * (1 + prior_ret)
+        first_end = prior_end * (1 + first_ret)
+        second_end = first_end * (1 + second_ret)
+        price_columns[code] = [
+            100.0 if day <= "2024-12-05"
+            else prior_end if day <= "2025-12-30"
+            else first_end if day <= "2026-01-08"
+            else second_end
+            for day in dates
+        ]
+    matrix = pd.DataFrame(price_columns, index=dates)
+    histories = {
+        "A": {
+            code: {"2025-12-30": scores[code], "2026-01-08": scores[code]}
+            for code in scores
+        },
+        "HK": {},
+    }
+
+    def fake_breadth(board: str):
+        values = star_points if board == "star" else cyb_points
+        return SimpleNamespace(points=[
+            SimpleNamespace(date=day, over_pct=value)
+            for day, value in zip(dates, values)
+        ])
+
+    loaded = {}
+
+    def fake_matrices(start_date: str, end_date: str):
+        loaded["args"] = (start_date, end_date)
+        return matrix, pd.DataFrame(), names, {}
+
+    monkeypatch.setattr(market_endpoint, "_board_kdj_breadth", fake_breadth)
+    monkeypatch.setattr(market_endpoint, "_load_oprisk_rank_matrices", fake_matrices)
+    monkeypatch.setattr(
+        market_endpoint, "_load_oprisk_score_histories", lambda latest: histories,
+    )
+    monkeypatch.setattr(
+        market_endpoint,
+        "_stock_score_periods",
+        lambda *args: (_ for _ in ()).throw(AssertionError("sidecar 已覆盖评分")),
+    )
+
+    resp = market_endpoint._build_oprisk_strategy_summaries("2026-01-14")
+
+    assert loaded["args"] == ("2024-12-02", "2026-01-14")
+    assert resp.latest_date == "2026-01-14"
+    assert resp.window_start == "2025-12-29"
+    by_key = {item.key: item for item in resp.strategies}
+    assert [item.key for item in resp.strategies] == [
+        "cyb-return", "cyb-win", "star-return", "star-win",
+    ]
+
+    cyb_return = by_key["cyb-return"]
+    assert [
+        (seg.start, seg.end, seg.code, seg.name, seg.score, seg.top5_rank, seg.stage_return_pct)
+        for seg in cyb_return.segments
+    ] == [
+        ("2025-12-30", "2026-01-05", "000005", "戊", 80.0, 4, 1.0),
+        ("2026-01-08", "2026-01-14", "000005", "戊", 80.0, 4, 1.0),
+    ]
+    # 000004 评分 99 但不在 TOP5，四套策略都只能从 TOP5 中选最高分 000005。
+    assert all(
+        seg.code == "000005"
+        for item in resp.strategies
+        for seg in item.segments
+    )
+    assert all(
+        seg.code != "000004"
+        for item in resp.strategies
+        for seg in item.segments
+    )
+
+    assert cyb_return.year.model_dump() == {
+        "return_pct": 2.01,
+        "win_rate": 100.0,
+        "product": 2.01,
+        "segments_count": 2,
+        "valid_segments_count": 2,
+        "rank": 1,
+        "weight_pct": 33.4,
+    }
+    assert by_key["cyb-win"].year.rank == 2
+    assert by_key["cyb-win"].year.weight_pct == 33.4
+    assert by_key["star-return"].year.model_dump() == {
+        "return_pct": 1.0,
+        "win_rate": 100.0,
+        "product": 1.0,
+        "segments_count": 1,
+        "valid_segments_count": 1,
+        "rank": 3,
+        "weight_pct": 16.6,
+    }
+    assert by_key["star-win"].year.rank == 4
+    assert by_key["star-win"].year.weight_pct == 16.6
+
+
+def test_strategy_score_computes_missing_sidecar_score_once(monkeypatch):
+    calls = []
+
+    def fake_periods(market: str, code: str, end_date: str):
+        calls.append((market, code, end_date))
+        return {"2026-01-08": 88}
+
+    monkeypatch.setattr(market_endpoint, "_stock_score_periods", fake_periods)
+    cache: dict = {}
+    assert market_endpoint._oprisk_strategy_score(
+        "A", "000005", "2026-01-08", {}, cache, "2026-01-14",
+    ) == 88.0
+    assert market_endpoint._oprisk_strategy_score(
+        "A", "000005", "2026-01-08", {}, cache, "2026-01-14",
+    ) == 88.0
+    assert calls == [("A", "000005", "2026-01-14")]
+    assert market_endpoint._oprisk_strategy_score(
+        "A", "000005", "2026-01-09", {}, cache, "2026-01-14",
+    ) is None
+
+
+def test_strategy_weight_excludes_negative_return_and_sets_zero():
+    from api.v1.schemas.market import OpriskStrategySummary, OpriskStrategyYearMetric
+
+    def summary(key: str, return_pct: float, product):
+        return OpriskStrategySummary(
+            key=key,
+            board="cyb",
+            board_label="创业板",
+            mode="return",
+            mode_label="收益榜",
+            year=OpriskStrategyYearMetric(return_pct=return_pct, product=product),
+        )
+
+    summaries = [
+        summary("positive-a", 100.0, 50.0),
+        summary("negative", -50.0, -20.0),
+        summary("zero-return", 0.0, 0.0),
+        summary("positive-b", 200.0, 150.0),
+        summary("no-product", 30.0, None),
+    ]
+    products = {
+        "positive-a": 50.0,
+        "negative": -20.0,
+        "zero-return": 0.0,
+        "positive-b": 150.0,
+        "no-product": None,
+    }
+    returns = {
+        "positive-a": 100.0,
+        "negative": -50.0,
+        "zero-return": 0.0,
+        "positive-b": 200.0,
+        "no-product": 30.0,
+    }
+
+    market_endpoint._apply_oprisk_strategy_weights(summaries, products, returns)
+
+    assert [item.year.weight_pct for item in summaries] == [25.0, 0.0, 0.0, 75.0, 0.0]
+
+
+def test_strategy_snapshot_roundtrip_and_replaces_old_snapshot(monkeypatch):
+    import src.storage as storage
+    from src.storage import DatabaseManager
+    from api.v1.schemas.market import OpriskStrategySummariesResponse
+
+    DatabaseManager.reset_instance()
+    db = DatabaseManager(db_url="sqlite:///:memory:")
+    try:
+        monkeypatch.setattr(storage, "DatabaseManager", lambda: db)
+        resp = OpriskStrategySummariesResponse(latest_date="2026-01-14", snapshot_version=2)
+        market_endpoint._save_oprisk_strategy_snapshot(resp)
+        assert market_endpoint._load_oprisk_strategy_snapshot("2026-01-14") == resp
+        assert market_endpoint._load_oprisk_strategy_snapshot("2026-01-13") is None
+
+        newer = OpriskStrategySummariesResponse(latest_date="2026-01-15", snapshot_version=2)
+        market_endpoint._save_oprisk_strategy_snapshot(newer)
+        assert market_endpoint._load_oprisk_strategy_snapshot("2026-01-14") is None
+        assert market_endpoint._load_oprisk_strategy_snapshot("2026-01-15") == newer
+    finally:
+        DatabaseManager.reset_instance()
+
+
+def test_rise_state_reports_current_trend_and_rising_boards():
+    cycling = [1, 1, 1, 4, 4, 4, 1, 1, 1, 4, 4, 4]
+    rise, trend = market_endpoint._oprisk_rank_rise_state([float(v) for v in cycling])
+    assert rise == [(0, 4), (7, 11)]
+    assert trend == 1
+    _rise, falling_trend = market_endpoint._oprisk_rank_rise_state(
+        [float(v) for v in [1, 1, 1, 4, 4, 4, 1, 1, 1]]
+    )
+    assert falling_trend == -1
+
+    days = [f"2026-01-{i + 1:02d}" for i in range(len(cycling))]
+    board_points = {
+        "cyb": list(zip(days, [float(v) for v in cycling])),
+        "star": list(zip(days, [float(v) for v in [1, 1, 1, 4, 4, 4, 1, 1, 1, 1, 1, 1]])),
+    }
+    assert market_endpoint._oprisk_rising_boards_from_points(board_points) == ["cyb"]
+
+
+def test_strategy_snapshot_response_adds_current_rising_state(monkeypatch):
+    from types import SimpleNamespace
+    from api.v1.schemas.market import OpriskStrategySummariesResponse
+
+    rising_points = [1, 1, 1, 4, 4, 4]
+    falling_points = [1, 1, 1, 4, 4, 4, 1, 1, 1]
+
+    def fake_breadth(board: str):
+        values = rising_points if board == "cyb" else falling_points
+        return SimpleNamespace(points=[
+            SimpleNamespace(date=f"2026-01-{i + 1:02d}", over_pct=float(v))
+            for i, v in enumerate(values)
+        ])
+
+    monkeypatch.setattr(market_endpoint, "_board_kdj_breadth", fake_breadth)
+    resp = OpriskStrategySummariesResponse(latest_date="2026-01-06", snapshot_version=2)
+    out = market_endpoint._with_current_oprisk_rising(resp)
+    assert out.any_board_rising is True
+    assert out.rising_boards == ["cyb"]
