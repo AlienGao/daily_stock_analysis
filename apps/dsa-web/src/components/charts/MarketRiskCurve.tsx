@@ -3,12 +3,13 @@
 //        经参考看板验证：2026 窗口像素提取全曲线 corr 0.965 / MAE 4.5，5 个 tooltip 零误差锚点差 ≤3.2；
 //        参数扫描 (12,26,9) 最优（更快参数锚点/全曲线均劣化）；旧 v5.3 五成分加权退役（百分位抹平极值、2025-06 前缺金叉失真）
 // 黄线 = 过去 20 个交易日累计收益跑赢上证指数的个股占比（「贝塔与阿尔法」口径，衡量赚钱效应宽度）
+// 下方「风控趋势与均线系统」：风控原值 + MA5/MA10/MA20（交易日简单移动平均）+ 上证指数右轴
 import type React from 'react';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { Card, Spin } from 'antd';
-import { Loader2, RefreshCw, TrendingUp } from 'lucide-react';
+import { Crosshair, Loader2, RefreshCw, TrendingUp } from 'lucide-react';
 import * as echarts from 'echarts/core';
-import { LineChart } from 'echarts/charts';
+import { LineChart, ScatterChart } from 'echarts/charts';
 import {
   GridComponent,
   DataZoomComponent,
@@ -17,16 +18,25 @@ import {
 } from 'echarts/components';
 import { CanvasRenderer } from 'echarts/renderers';
 import { fetchIndexRiskCurve, type IndexRiskCurveResponse } from '../../api/publicFund';
+import { findAboveMaPeriods, findMaCrossEvents, movingAverage } from '../../utils/marketRiskMa';
 
-echarts.use([CanvasRenderer, LineChart, GridComponent, DataZoomComponent, TooltipComponent, LegendComponent]);
+echarts.use([CanvasRenderer, LineChart, ScatterChart, GridComponent, DataZoomComponent, TooltipComponent, LegendComponent]);
 
 const RISK_COLOR = '#f43f5e'; // 风控值红
 const OUT_COLOR = '#facc15'; // 跑赢占比黄
 const SH_COLOR = '#94a3b8'; // 上证灰
+const MA5_COLOR = '#38bdf8';
+const MA10_COLOR = '#22c55e';
+const MA20_COLOR = '#f59e0b';
+const GOLDEN_CROSS_COLOR = '#f43f5e';
+const DEATH_CROSS_COLOR = '#22c55e';
 
 type RangeKey = '1m' | '3m' | '1y' | '3y';
 const RANGE_DAYS: Record<RangeKey, number> = { '1m': 31, '3m': 92, '1y': 366, '3y': 1096 };
 const RANGE_LABEL: Record<RangeKey, string> = { '1m': '1月', '3m': '3月', '1y': '1年', '3y': '3年' };
+type MaRangeKey = '3m' | '6m' | '1y' | '3y';
+const MA_RANGE_DAYS: Record<MaRangeKey, number> = { '3m': 92, '6m': 183, '1y': 366, '3y': 1096 };
+const MA_RANGE_LABEL: Record<MaRangeKey, string> = { '3m': '3月', '6m': '半年', '1y': '1年', '3y': '3年' };
 
 // 曲线下方说明卡的小节标题
 const NoteSection: React.FC<{ color: string; title: string }> = ({ color, title }) => (
@@ -39,11 +49,16 @@ const NoteSection: React.FC<{ color: string; title: string }> = ({ color, title 
 const MarketRiskCurve: React.FC = () => {
   const containerRef = useRef<HTMLDivElement>(null);
   const chartRef = useRef<echarts.ECharts | null>(null);
+  const maContainerRef = useRef<HTMLDivElement>(null);
+  const maChartRef = useRef<echarts.ECharts | null>(null);
   const [data, setData] = useState<IndexRiskCurveResponse | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [range, setRange] = useState<RangeKey>('1y');
+  const [maRange, setMaRange] = useState<MaRangeKey>('1y');
   const [showPhases, setShowPhases] = useState(true);
+  const [maShowPhases, setMaShowPhases] = useState(true);
+  const [maShowCrosses, setMaShowCrosses] = useState(false);
 
   const load = async () => {
     setLoading(true);
@@ -74,6 +89,88 @@ const MarketRiskCurve: React.FC = () => {
     const si = all.findIndex((p) => p.date >= cutoff);
     return si < 0 ? all : all.slice(si);
   }, [data]);
+
+  const allPts = useMemo(() => data?.points ?? [], [data]);
+
+  // MA 用完整历史序列计算，再与展示序列对齐：区间最左端也能拿到区间前的预热样本
+  const riskMa = useMemo(() => {
+    const risk = allPts.map((p) => p.risk);
+    return {
+      ma5: movingAverage(risk, 5),
+      ma10: movingAverage(risk, 10),
+      ma20: movingAverage(risk, 20),
+    };
+  }, [allPts]);
+
+  const maRows = useMemo(() => {
+    if (!pts.length) return [];
+    const posByDate = new Map(allPts.map((p, i) => [p.date, i]));
+    return pts.map((p) => {
+      const idx = posByDate.get(p.date);
+      return {
+        ...p,
+        ma5: idx == null ? null : riskMa.ma5[idx] ?? null,
+        ma10: idx == null ? null : riskMa.ma10[idx] ?? null,
+        ma20: idx == null ? null : riskMa.ma20[idx] ?? null,
+      };
+    });
+  }, [pts, allPts, riskMa]);
+
+  // 底部时间滑块的预设窗口（与主图 dataZoom 同口径）；滑块可在此基础上继续拖动缩放
+  const maRangeWindow = useMemo(() => {
+    if (!maRows.length) return null;
+    const lastDate = maRows[maRows.length - 1].date;
+    const startFrom = new Date(
+      new Date(`${lastDate}T00:00:00`).getTime() - MA_RANGE_DAYS[maRange] * 86400_000,
+    )
+      .toISOString()
+      .slice(0, 10);
+    const si = maRows.findIndex((p) => p.date >= startFrom);
+    return { start: si < 0 ? maRows[0].date : maRows[si].date, end: lastDate };
+  }, [maRows, maRange]);
+
+  // 红色背景：相邻金叉买入→死叉卖出（风控原值上穿 MA10 至下穿 MA10）的连续时段
+  // 基于完整序列计算，再裁剪到当前可见范围
+  const maBackgroundSegments = useMemo(
+    () => findAboveMaPeriods(allPts, riskMa.ma10),
+    [allPts, riskMa],
+  );
+
+  // 金叉→死叉阶段的阶段涨跌：按阶段首末上证收盘计算；亏损阶段使用绿色背景
+  const maStagePeriods = useMemo(() => {
+    if (!maBackgroundSegments.length || !maRows.length || !allPts.length) return [];
+    const closeByDate = new Map(allPts.map((p) => [p.date, p.sh_close]));
+    const firstDate = maRows[0].date;
+    const lastDate = maRows[maRows.length - 1].date;
+    return maBackgroundSegments
+      .filter((s) => s.end >= firstDate && s.start <= lastDate)
+      .map((s) => {
+        const startClose = closeByDate.get(s.start);
+        const endClose = closeByDate.get(s.end);
+        const pct = startClose != null && endClose != null && startClose > 0
+          ? (endClose / startClose - 1) * 100
+          : null;
+        return {
+          start: s.start,
+          end: s.end,
+          pct,
+          drawStart: s.start < firstDate ? firstDate : s.start,
+          drawEnd: s.end > lastDate ? lastDate : s.end,
+        };
+      });
+  }, [maBackgroundSegments, maRows, allPts]);
+
+  const maCrossEvents = useMemo(
+    () => findMaCrossEvents(allPts, riskMa.ma10),
+    [allPts, riskMa],
+  );
+
+  const maVisibleCrossEvents = useMemo(() => {
+    if (!maRows.length) return [];
+    const firstDate = maRows[0].date;
+    const lastDate = maRows[maRows.length - 1].date;
+    return maCrossEvents.filter((e) => e.date >= firstDate && e.date <= lastDate);
+  }, [maCrossEvents, maRows]);
 
   // 当前时间范围的起始日期（dataZoom 预设窗口）
   const rangeWindow = useMemo(() => {
@@ -216,7 +313,7 @@ const MarketRiskCurve: React.FC = () => {
         textStyle: { color: '#e2e8f0', fontSize: 12 },
         formatter: (params: unknown) => {
           const arr = (params as { name: string; value: number | null; seriesName: string }[]).filter(
-            (q) => q.value != null,
+            (q) => q.value != null && q.seriesName !== '金叉死叉',
           );
           const idx = dates.indexOf(arr[0]?.name ?? '');
           const p = pts[idx];
@@ -274,8 +371,7 @@ const MarketRiskCurve: React.FC = () => {
           type: 'value',
           name: '上证指数',
           nameTextStyle: { fontSize: 10, color: '#64748b' },
-          min: 2500,
-          max: 5000,
+          scale: true,
           axisLabel: { fontSize: 10, formatter: (v: number) => Math.round(v).toLocaleString('zh-CN') },
           splitLine: { show: false },
         },
@@ -324,7 +420,7 @@ const MarketRiskCurve: React.FC = () => {
               ];
             }),
           } : undefined,
-          // 参考线：低风险 20%（绿）/ 机会 30%（黄）/ 高风险 80%（红）
+          // 参考线：低风险 20%（绿）/ 机会 30%（黄）/ 警戒 70%（粉红）/ 高风险 80%（红）
           markLine: {
             silent: true,
             symbol: 'none',
@@ -332,6 +428,7 @@ const MarketRiskCurve: React.FC = () => {
             data: [
               { yAxis: 20, lineStyle: { color: '#22c55e', type: 'dashed', width: 1, opacity: 0.7 }, label: { show: true, position: 'end', distance: 2, formatter: '低风险 20', color: '#4ade80', fontSize: 10, backgroundColor: 'rgba(15,23,42,0.75)', padding: [1, 3], borderRadius: 2 } },
               { yAxis: 30, lineStyle: { color: '#eab308', type: 'dashed', width: 1, opacity: 0.7 }, label: { show: true, position: 'end', distance: 2, formatter: '机会 30', color: '#facc15', fontSize: 10, backgroundColor: 'rgba(15,23,42,0.75)', padding: [1, 3], borderRadius: 2 } },
+              { yAxis: 70, lineStyle: { color: '#fb7185', type: 'dashed', width: 1, opacity: 0.6 }, label: { show: true, position: 'end', distance: 2, formatter: '警戒 70', color: '#fda4af', fontSize: 10, backgroundColor: 'rgba(15,23,42,0.75)', padding: [1, 3], borderRadius: 2 } },
               { yAxis: 80, lineStyle: { color: '#ef4444', type: 'dashed', width: 1, opacity: 0.7 }, label: { show: true, position: 'end', distance: 2, formatter: '高风险 80', color: '#f87171', fontSize: 10, backgroundColor: 'rgba(15,23,42,0.75)', padding: [1, 3], borderRadius: 2 } },
             ],
           },
@@ -362,6 +459,228 @@ const MarketRiskCurve: React.FC = () => {
     };
   }, [pts, rangeWindow, showPhases, rallyPhases, pctRank, dayDelta]);
 
+  const maOption = useMemo(() => {
+    if (!maRows.length) return null;
+    const rows = maRows;
+    const dates = rows.map((p) => p.date);
+    return {
+      grid: { left: 48, right: 64, top: 36, bottom: 56 },
+      legend: {
+        top: 0,
+        textStyle: { fontSize: 11 },
+        itemWidth: 14,
+        itemHeight: 8,
+        data: ['风控原值', 'MA5', 'MA10', 'MA20', '上证指数'],
+      },
+      tooltip: {
+        trigger: 'axis',
+        confine: true,
+        backgroundColor: 'rgba(15,20,30,0.95)',
+        borderColor: 'rgba(255,255,255,0.15)',
+        textStyle: { color: '#e2e8f0', fontSize: 12 },
+        formatter: (params: unknown) => {
+          const arr = (params as { name: string; value: number | null; seriesName: string }[]).filter(
+            (q) => q.value != null,
+          );
+          const hoverDate = arr[0]?.name ?? '';
+          if (!hoverDate) return '';
+          const point = rows.find((p) => p.date === hoverDate);
+          const byName = new Map(arr.map((q) => [q.seriesName, q.value]));
+          const line = (name: string, color: string, value: number | null | undefined) =>
+            `<div>${name} <span style="color:${color};font-weight:600">${value == null ? '—' : value.toFixed(2)}</span></div>`;
+          let html = `<div style="font-weight:600;margin-bottom:4px">${hoverDate}</div>`;
+          html += line('风控原值', RISK_COLOR, byName.get('风控原值'));
+          html += line('MA5', MA5_COLOR, byName.get('MA5'));
+          html += line('MA10', MA10_COLOR, byName.get('MA10'));
+          html += line('MA20', MA20_COLOR, byName.get('MA20'));
+          const sh = byName.get('上证指数');
+          const pct = point?.sh_pct;
+          const pctHtml = pct != null
+            ? ` <span style="color:${pct >= 0 ? '#f87171' : '#4ade80'};font-size:11px">（${pct >= 0 ? '+' : ''}${pct.toFixed(2)}%）</span>`
+            : '';
+          html += `<div>上证指数 <span style="color:#fde68a;font-weight:600">${sh == null ? '—' : sh.toFixed(2)}</span>${sh == null ? '' : pctHtml}</div>`;
+          const stage = maShowPhases
+            ? maStagePeriods.find((s) => hoverDate >= s.start && hoverDate <= s.end)
+            : undefined;
+          if (stage) {
+            const up = (stage.pct ?? 0) >= 0;
+            const tone = stage.pct == null ? '#94a3b8' : up ? '#f87171' : '#4ade80';
+            const pctText = stage.pct == null ? '—' : `${up ? '+' : ''}${stage.pct.toFixed(1)}%`;
+            html += `<div style="margin-top:5px;padding-top:5px;border-top:1px solid rgba(255,255,255,0.12);font-size:11px">阶段涨跌 <span style="font-weight:600">${stage.start} → ${stage.end}</span> · 上证 <span style="color:${tone};font-weight:600">${pctText}</span></div>`;
+          } else {
+            const period = maBackgroundSegments.find((s) => hoverDate >= s.start && hoverDate <= s.end);
+            if (period) {
+              html += `<div style="margin-top:5px;padding-top:5px;border-top:1px solid rgba(255,255,255,0.12);font-size:11px">连续时段 <span style="font-weight:600">${period.start} → ${period.end}</span></div>`;
+            }
+          }
+          return html;
+        },
+      },
+      xAxis: {
+        type: 'category',
+        data: dates,
+        axisLabel: { fontSize: 10, formatter: (v: string) => v.slice(2) },
+        boundaryGap: false,
+      },
+      dataZoom: [
+        { type: 'inside', startValue: maRangeWindow?.start, endValue: maRangeWindow?.end },
+        {
+          type: 'slider',
+          height: 18,
+          bottom: 8,
+          startValue: maRangeWindow?.start,
+          endValue: maRangeWindow?.end,
+          labelFormatter: (v: string | number) => String(v).slice(2),
+        },
+      ],
+      yAxis: [
+        {
+          type: 'value',
+          min: 0,
+          max: 100,
+          axisLabel: { fontSize: 10 },
+          splitLine: { lineStyle: { color: 'rgba(255,255,255,0.08)' } },
+        },
+        {
+          type: 'value',
+          name: '上证指数',
+          nameTextStyle: { fontSize: 10, color: '#64748b' },
+          scale: true,
+          axisLabel: { fontSize: 10, formatter: (v: number) => Math.round(v).toLocaleString('zh-CN') },
+          splitLine: { show: false },
+        },
+      ],
+      series: [
+        {
+          name: '风控原值',
+          type: 'line',
+          yAxisIndex: 0,
+          data: rows.map((p) => p.risk ?? null),
+          symbol: 'none',
+          connectNulls: true,
+          lineStyle: { color: RISK_COLOR, width: 1.8 },
+          itemStyle: { color: RISK_COLOR },
+          markArea: maShowPhases && maStagePeriods.length ? {
+            silent: true,
+            data: maStagePeriods.map((s) => {
+              const up = (s.pct ?? 0) >= 0;
+              const bg = s.pct == null
+                ? 'rgba(148,163,184,0.10)'
+                : up ? 'rgba(244,63,94,0.14)' : 'rgba(34,197,94,0.16)';
+              const labelColor = s.pct == null ? '#94a3b8' : up ? '#f87171' : '#4ade80';
+              const pctText = s.pct == null ? '—' : `${up ? '+' : ''}${s.pct.toFixed(1)}%`;
+              return [
+                {
+                  xAxis: s.drawStart,
+                  itemStyle: { color: bg },
+                  label: {
+                    show: true,
+                    formatter: pctText,
+                    color: labelColor,
+                    fontSize: 10,
+                    position: 'insideTop',
+                    distance: 3,
+                  },
+                },
+                { xAxis: s.drawEnd },
+              ];
+            }),
+          } : undefined,
+          z: 4,
+          // 参考线：低风险 20 / 机会 30 / 警戒 70 / 高风险 80
+          markLine: {
+            silent: true,
+            symbol: 'none',
+            animation: false,
+            data: [
+              { yAxis: 80, lineStyle: { color: '#ef4444', type: 'dashed', width: 1, opacity: 0.65 }, label: { show: true, position: 'end', distance: 2, formatter: '高风险 80', color: '#f87171', fontSize: 10, backgroundColor: 'rgba(15,23,42,0.75)', padding: [1, 3], borderRadius: 2 } },
+              { yAxis: 70, lineStyle: { color: '#fb7185', type: 'dashed', width: 1, opacity: 0.55 }, label: { show: true, position: 'end', distance: 2, formatter: '警戒 70', color: '#fda4af', fontSize: 10, backgroundColor: 'rgba(15,23,42,0.75)', padding: [1, 3], borderRadius: 2 } },
+              { yAxis: 30, lineStyle: { color: '#eab308', type: 'dashed', width: 1, opacity: 0.65 }, label: { show: true, position: 'end', distance: 2, formatter: '机会 30', color: '#facc15', fontSize: 10, backgroundColor: 'rgba(15,23,42,0.75)', padding: [1, 3], borderRadius: 2 } },
+              { yAxis: 20, lineStyle: { color: '#22c55e', type: 'dashed', width: 1, opacity: 0.65 }, label: { show: true, position: 'end', distance: 2, formatter: '低风险 20', color: '#4ade80', fontSize: 10, backgroundColor: 'rgba(15,23,42,0.75)', padding: [1, 3], borderRadius: 2 } },
+            ],
+          },
+        },
+        {
+          name: 'MA5',
+          type: 'line',
+          yAxisIndex: 0,
+          data: rows.map((p) => p.ma5),
+          symbol: 'none',
+          connectNulls: false,
+          lineStyle: { color: MA5_COLOR, width: 1.3 },
+          itemStyle: { color: MA5_COLOR },
+          z: 3,
+        },
+        {
+          name: 'MA10',
+          type: 'line',
+          yAxisIndex: 0,
+          data: rows.map((p) => p.ma10),
+          symbol: 'none',
+          connectNulls: false,
+          lineStyle: { color: MA10_COLOR, width: 1.3 },
+          itemStyle: { color: MA10_COLOR },
+          z: 2,
+        },
+        {
+          name: 'MA20',
+          type: 'line',
+          yAxisIndex: 0,
+          data: rows.map((p) => p.ma20),
+          symbol: 'none',
+          connectNulls: false,
+          lineStyle: { color: MA20_COLOR, width: 1.3 },
+          itemStyle: { color: MA20_COLOR },
+          z: 2,
+        },
+        {
+          name: '上证指数',
+          type: 'line',
+          yAxisIndex: 1,
+          data: rows.map((p) => p.sh_close ?? null),
+          symbol: 'none',
+          connectNulls: true,
+          lineStyle: { color: SH_COLOR, width: 1.1, opacity: 0.65 },
+          itemStyle: { color: SH_COLOR, opacity: 0.65 },
+          z: 1,
+        },
+        {
+          name: '金叉死叉',
+          type: 'scatter',
+          yAxisIndex: 0,
+          symbol: 'circle',
+          symbolSize: 7,
+          silent: true,
+          tooltip: { show: false },
+          z: 6,
+          data: maShowCrosses ? maVisibleCrossEvents.map((e) => {
+            const isGolden = e.type === 'golden';
+            const color = isGolden ? GOLDEN_CROSS_COLOR : DEATH_CROSS_COLOR;
+            return {
+              name: isGolden ? '金叉' : '死叉',
+              value: [e.date, e.risk],
+              itemStyle: { color, borderColor: '#fff', borderWidth: 1.5 },
+              label: {
+                show: true,
+                formatter: isGolden ? '金叉' : '死叉',
+                position: isGolden ? 'top' : 'bottom',
+                distance: 8,
+                color: '#fff',
+                backgroundColor: color,
+                borderRadius: 10,
+                padding: [3, 7],
+                fontSize: 10,
+                fontWeight: 600,
+                shadowBlur: 6,
+                shadowColor: 'rgba(0,0,0,0.35)',
+              },
+            };
+          }) : [],
+        },
+      ],
+    };
+  }, [maRows, maRangeWindow, maStagePeriods, maBackgroundSegments, maVisibleCrossEvents, maShowPhases, maShowCrosses]);
+
   useEffect(() => {
     if (!containerRef.current) return;
     if (!chartRef.current) {
@@ -382,6 +701,26 @@ const MarketRiskCurve: React.FC = () => {
     };
   }, []);
 
+  useEffect(() => {
+    if (!maContainerRef.current) return;
+    if (!maChartRef.current) {
+      maChartRef.current = echarts.init(maContainerRef.current);
+    }
+    if (maOption) {
+      maChartRef.current.setOption(maOption, true);
+    }
+  }, [maOption]);
+
+  useEffect(() => {
+    const onResize = () => maChartRef.current?.resize();
+    window.addEventListener('resize', onResize);
+    return () => {
+      window.removeEventListener('resize', onResize);
+      maChartRef.current?.dispose();
+      maChartRef.current = null;
+    };
+  }, []);
+
   const rangeButtons = (
     <div className="flex overflow-hidden rounded-md border border-white/10">
       {(Object.keys(RANGE_LABEL) as RangeKey[]).map((k) => (
@@ -395,6 +734,24 @@ const MarketRiskCurve: React.FC = () => {
           }}
         >
           {RANGE_LABEL[k]}
+        </button>
+      ))}
+    </div>
+  );
+
+  const maRangeButtons = (
+    <div className="flex overflow-hidden rounded-md border border-white/10">
+      {(Object.keys(MA_RANGE_LABEL) as MaRangeKey[]).map((k) => (
+        <button
+          key={k}
+          onClick={() => setMaRange(k)}
+          className="px-2 py-0.5 text-[11px]"
+          style={{
+            color: maRange === k ? '#e2e8f0' : '#94a3b8',
+            background: maRange === k ? 'rgba(255,255,255,0.12)' : 'transparent',
+          }}
+        >
+          {MA_RANGE_LABEL[k]}
         </button>
       ))}
     </div>
@@ -489,6 +846,39 @@ const MarketRiskCurve: React.FC = () => {
           <div ref={containerRef} className="h-[420px] w-full" />
         )}
       </Card>
+
+      {data && pts.length > 0 ? (
+        <Card>
+          <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
+            <span className="text-sm font-semibold text-foreground">风控趋势与均线系统</span>
+            <div className="flex items-center gap-2">
+              <button
+                onClick={() => setMaShowCrosses((v) => !v)}
+                className="flex items-center gap-1 text-[11px]"
+                style={{ color: maShowCrosses ? '#f43f5e' : '#94a3b8' }}
+                title="显示/隐藏金叉买入、死叉卖出标记（默认不展示）"
+              >
+                <Crosshair className="h-3 w-3" />
+                金叉死叉{maShowCrosses ? ' ✓' : ''}
+              </button>
+              <button
+                onClick={() => setMaShowPhases((v) => !v)}
+                className="flex items-center gap-1 text-[11px]"
+                style={{ color: maShowPhases ? '#f43f5e' : '#94a3b8' }}
+                title="金叉买入→死叉卖出阶段的上证指数涨跌幅（阶段上涨红、亏损绿背景）"
+              >
+                <TrendingUp className="h-3 w-3" />
+                阶段涨跌{maShowPhases ? ' ✓' : ''}
+              </button>
+              {maRangeButtons}
+            </div>
+          </div>
+          <div ref={maContainerRef} className="h-[420px] w-full" />
+          <div className="mt-1.5 text-[11px] leading-relaxed text-tertiary-text">
+            风控原值 + MA5 / MA10 / MA20（交易日简单移动平均） · 阶段背景 = 金叉买入至死叉卖出（上证阶段上涨红 / 亏损绿；下穿次日即拉回视为连续；合并后少于 3 个交易日不计） · 金叉=风控原值上穿 MA10 · 死叉=风控原值下穿 MA10 · 金叉/死叉标记默认隐藏，可右上角开启
+          </div>
+        </Card>
+      ) : null}
 
       {/* 曲线含义和公式 */}
       <Card>
