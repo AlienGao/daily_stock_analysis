@@ -2,6 +2,10 @@ import { act, fireEvent, render, screen, waitFor, within } from '@testing-librar
 import { beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { KdjBreadthPoint, KdjBreadthResponse } from '../../../api/publicFund';
 
+const expandRankings = () => {
+  fireEvent.click(screen.getByRole('button', { name: /展开排行/ }));
+};
+
 const apiMocks = vi.hoisted(() => ({
   fetchKdjBreadth: vi.fn(),
   fetchOpriskScorePercentiles: vi.fn(),
@@ -33,7 +37,7 @@ const echartsMocks = vi.hoisted(() => {
 });
 
 vi.mock('echarts/core', () => echartsMocks);
-vi.mock('echarts/charts', () => ({ LineChart: {} }));
+vi.mock('echarts/charts', () => ({ LineChart: {}, ScatterChart: {} }));
 vi.mock('echarts/components', () => ({
   GridComponent: {},
   DataZoomComponent: {},
@@ -154,6 +158,8 @@ describe('机会风险面板板块切换', () => {
 
     const view = render(<OpportunityRiskPanel />);
 
+    // 本用例断言历史回测口径下的 +10%/+25%，固定切到历史回测 Tab，避免默认 Tab 变化影响
+    fireEvent.click(await screen.findByRole('tab', { name: '历史回测时段' }));
     // 初始（全市场）展示 10% 的上升段指数累计涨幅
     expect(await screen.findByText('上升段指数累计涨幅')).toBeInTheDocument();
     expect(screen.getByText('+10.00%')).toBeInTheDocument();
@@ -236,6 +242,7 @@ describe('上升段累计收益排行点击叠加', () => {
     }));
 
     render(<OpportunityRiskPanel />);
+    expandRankings();
 
     const maotaiButton = await screen.findByRole('button', { name: /贵州茅台/ });
     await act(async () => {
@@ -312,6 +319,7 @@ describe('上升段累计收益排行 收益/胜率榜单与排序', () => {
       .filter((t) => t.includes('平安银行') || t.includes('中国平安') || t.includes('贵州茅台') || t.includes('招商银行'));
 
     render(<OpportunityRiskPanel />);
+    expandRankings();
 
     expect(await screen.findByText('收益榜 · 按累计收益排行（高 → 低）')).toBeInTheDocument();
     expect(screen.getByText('+50.00%')).toBeInTheDocument();
@@ -337,18 +345,23 @@ describe('上升段累计收益排行 收益/胜率榜单与排序', () => {
   });
 });
 
-describe('机会风险综合评价高分提示', () => {
-  it('三板块任一综合评价>=80 显示轮播提示，风险较上日上升用红色背景', async () => {
+describe('机会风险因果口径风险上升提示', () => {
+  it('仅因果判定为风险上升的板块进入轮播提示，高分但未因果上升不展示', async () => {
     const hotAll = makeBreadth('all', [100, 100, 100, 110, 110, 110]);
     hotAll.score = 85;
+    hotAll.causal_rising = true;
     hotAll.points[hotAll.points.length - 1].over_pct = 6; // prev=4 → 风险上升
     const hotCyb = makeBreadth('cyb', [200, 200, 200, 250, 250, 250]);
-    hotCyb.score = 90; // 风险与上日持平 → 黄色
+    hotCyb.score = 90;
+    hotCyb.causal_rising = true; // 风险与上日持平 → 黄色
+    const notRisingStar = makeBreadth('star', [300, 300, 300, 300, 300, 300]);
+    notRisingStar.score = 99;
+    notRisingStar.causal_rising = false; // 分数再高也不展示
 
     apiMocks.fetchKdjBreadth.mockImplementation((board: string) => {
       if (board === 'all') return Promise.resolve(hotAll);
       if (board === 'cyb') return Promise.resolve(hotCyb);
-      return Promise.resolve(makeBreadth('star', [300, 300, 300, 300, 300, 300]));
+      return Promise.resolve(notRisingStar);
     });
 
     render(<OpportunityRiskPanel />);
@@ -358,6 +371,20 @@ describe('机会风险综合评价高分提示', () => {
     expect(banner).toHaveTextContent('风险值较上一交易日上升 +2.00pct');
     expect(banner).toHaveStyle({ backgroundColor: '#dc2626' });
     expect(screen.getByText('1/2')).toBeInTheDocument();
+    expect(screen.queryByText(/科创板 综合评价/)).not.toBeInTheDocument();
+  });
+
+  it('三板块均未因果上升时不展示提示，即使综合评价 >=80', async () => {
+    const hotAll = makeBreadth('all', [100, 100, 100, 110, 110, 110]);
+    hotAll.score = 92;
+    hotAll.causal_rising = false;
+    apiMocks.fetchKdjBreadth.mockImplementation((board: string) => (
+      Promise.resolve(board === 'all' ? hotAll : makeBreadth(board, [200, 200, 200, 200, 200, 200]))
+    ));
+
+    render(<OpportunityRiskPanel />);
+    await waitFor(() => expect(apiMocks.fetchKdjBreadth).toHaveBeenCalled());
+    expect(screen.queryByRole('status')).not.toBeInTheDocument();
   });
 });
 
@@ -458,6 +485,7 @@ describe('机会风险个股评分排行抽屉', () => {
     const onJumpToHk = vi.fn();
 
     render(<OpportunityRiskPanel onJumpToStock={onJumpToStock} onJumpToHk={onJumpToHk} />);
+    expandRankings();
 
     await screen.findByText('全榜出现次数 TOP5：');
     // 评分榜入选用股在排行区提前显示奖杯标记（奖杯仍按 A 股前 5 + 港股前 3）
@@ -825,6 +853,7 @@ describe('机会风险个股评分排行抽屉', () => {
     );
 
     render(<OpportunityRiskPanel />);
+    expandRankings();
     await waitFor(() => expect(apiMocks.fetchKdjBreadth).toHaveBeenCalledWith('all'));
     await screen.findByText('全榜出现次数 TOP5：');
 
@@ -1244,6 +1273,7 @@ describe('上升段累计收益排行个股 tooltip', () => {
     });
 
     render(<OpportunityRiskPanel />);
+    expandRankings();
     await screen.findByText('全榜出现次数 TOP5：');
     const chip = screen.getAllByRole('button')
       .find((b) => (b.textContent ?? '').includes('贵州茅台'));
@@ -1312,6 +1342,7 @@ describe('机会风险主图 tooltip 当日评分', () => {
     });
 
     render(<OpportunityRiskPanel />);
+    expandRankings();
     await waitFor(() => expect(lastTooltipFormatter()).toBeTypeOf('function'));
 
     const before = lastTooltipFormatter()?.([{ axisValueLabel: '2026-12-21' }]) ?? '';
@@ -1438,6 +1469,7 @@ describe('机会风险主图 tooltip 当日评分', () => {
     });
 
     render(<OpportunityRiskPanel />);
+    expandRankings();
     await waitFor(() => expect(lastTooltipFormatter()).toBeTypeOf('function'));
 
     const initial = lastTooltipFormatter()?.([{ axisValueLabel: lastDate }]) ?? '';
@@ -1542,7 +1574,10 @@ describe('机会风险主图上升段标签叠加个股区间涨跌幅', () => {
     });
 
     render(<OpportunityRiskPanel />);
+    expandRankings();
 
+    // 本用例断言历史之字上升段的标签，固定切到历史回测 Tab
+    fireEvent.click(await screen.findByRole('tab', { name: '历史回测时段' }));
     await waitFor(() => {
       expect(lastRiskAreaLabel()?.formatter).toBe('+10.0%');
     });
@@ -1559,5 +1594,160 @@ describe('机会风险主图上升段标签叠加个股区间涨跌幅', () => {
       expect(label?.rich?.index?.color).toBe('#ef4444');
       expect(label?.rich?.stock?.color).toBe('#22c55e');
     });
+  });
+});
+
+describe('上升段累计收益排行展开收起', () => {
+  it('默认收起展示四套策略最新最高分，展开显示完整排行并可收起', async () => {
+    apiMocks.fetchOpriskRiseRankings.mockResolvedValue({
+      latest_date: '2026-12-25',
+      limit_a: 10,
+      limit_hk: 5,
+      boards: [{
+        board: 'all',
+        label: '全市场',
+        windows: [{
+          key: '1y', label: '1年', start: DATES[0], end: DATES[DATES.length - 1],
+          items: [], win_rate_items: [],
+        }],
+      }],
+    });
+    render(<OpportunityRiskPanel />);
+    expect(screen.getByRole('button', { name: /展开排行/ })).toBeInTheDocument();
+    expect(screen.getByText('默认展示四套策略最新最高分 · 点击展开查看完整排行')).toBeInTheDocument();
+    expect(screen.queryByText('收益榜 · 按累计收益排行（高 → 低）')).not.toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('button', { name: /展开排行/ }));
+    expect(await screen.findByText('收益榜 · 按累计收益排行（高 → 低）')).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('button', { name: /收起排行/ }));
+    expect(screen.queryByText('收益榜 · 按累计收益排行（高 → 低）')).not.toBeInTheDocument();
+  });
+});
+
+describe('机会风险主图时段口径切换', () => {
+  const SEG_DATES = [
+    '2026-12-18', '2026-12-21', '2026-12-22', '2026-12-23',
+    '2026-12-24', '2026-12-25', '2026-12-28',
+  ];
+  const SEG_OVER_PCT = [1, 2, 3, 4, 5, 6, 7];
+  const SEG_CLOSES = [100, 100, 100, 110, 120, 130, 140];
+  // 风险值逐日上升；综合评分依次为 80,70,60,50,40,30,50：
+  // 12-23 满足3日档连降，随后进入 <50 的1日档并延续至 12-25
+  const SEG_PERCENTILES = [
+    { over: 40, under: 100 },
+    { over: 60, under: 100 },
+    { over: 80, under: 100 },
+    { over: 100, under: 100 },
+    { over: 60, under: 40 },
+    { over: 70, under: 30 },
+    { over: 50, under: 50 },
+  ];
+
+  const segmentResponse: KdjBreadthResponse = {
+    latest_date: SEG_DATES[SEG_DATES.length - 1],
+    stock_n: 100,
+    market_state: '中性',
+    rating: '逢低布局',
+    score: 50,
+    note: 'all',
+    points: SEG_DATES.map((date, i) => ({
+      date,
+      over_pct: SEG_OVER_PCT[i],
+      under_pct: 1,
+      over_pctile_1y: SEG_PERCENTILES[i].over,
+      under_pctile_1y: SEG_PERCENTILES[i].under,
+      over_n: 1,
+      under_n: 1,
+      stock_n: 100,
+      sh_close: SEG_CLOSES[i],
+      sh_pct: 0,
+      cyb_close: null,
+    })),
+  };
+
+  const lastRiskAreas = () => {
+    const calls = echartsMocks.chart.setOption.mock.calls;
+    const option = calls[calls.length - 1]?.[0] as {
+      series?: Array<{
+        markArea?: {
+          data?: Array<[
+            { xAxis?: string; label?: { formatter?: string } },
+            { xAxis?: string },
+          ]>;
+        };
+      }>;
+    } | undefined;
+    return option?.series?.[0]?.markArea?.data ?? [];
+  };
+
+  const lastSeries = () => {
+    const calls = echartsMocks.chart.setOption.mock.calls;
+    const option = calls[calls.length - 1]?.[0] as {
+      series?: Array<{
+        name?: string;
+        type?: string;
+        data?: Array<{ name?: string; value?: [string, number] }>;
+      }>;
+    } | undefined;
+    return option?.series ?? [];
+  };
+
+  const statCardText = (label: string) => screen.getByText(label).parentElement?.textContent ?? '';
+
+  it('默认因果判断时段；切到历史回测再切回时按评分分档连降更新背景框与统计卡', async () => {
+    apiMocks.fetchKdjBreadth.mockResolvedValue(segmentResponse);
+    render(<OpportunityRiskPanel />);
+
+    const historyTab = await screen.findByRole('tab', { name: '历史回测时段' });
+    const causalTab = screen.getByRole('tab', { name: '因果判断时段' });
+    expect(causalTab).toHaveAttribute('aria-selected', 'true');
+    expect(historyTab).toHaveAttribute('aria-selected', 'false');
+
+    await waitFor(() => {
+      const areas = lastRiskAreas();
+      expect(areas).toHaveLength(1);
+      expect(areas[0][0].xAxis).toBe('2026-12-23');
+      expect(areas[0][0].label?.formatter).toBe('+18.2%');
+      expect(areas[0][1].xAxis).toBe('2026-12-25');
+    });
+    expect(screen.getByText('+18.18%')).toBeInTheDocument();
+    expect(statCardText('风险上升时段占比')).toContain('42.9%');
+    expect(statCardText('风险上升时段占比')).toContain('因果分档连降');
+    await waitFor(() => {
+      const series = lastSeries();
+      const starts = series.find((s) => s.name === '因果上升段开始');
+      const ends = series.find((s) => s.name === '因果上升段结束');
+      expect(starts?.type).toBe('scatter');
+      expect(ends?.type).toBe('scatter');
+      expect(starts?.data).toEqual([{ name: '因果上升段开始', value: ['2026-12-23', 4] }]);
+      expect(ends?.data).toEqual([{ name: '因果上升段结束', value: ['2026-12-25', 6] }]);
+    });
+
+    fireEvent.click(historyTab);
+
+    await waitFor(() => {
+      const areas = lastRiskAreas();
+      expect(areas).toHaveLength(1);
+      expect(areas[0][0].xAxis).toBe('2026-12-18');
+      expect(areas[0][1].xAxis).toBe('2026-12-28');
+    });
+    expect(historyTab).toHaveAttribute('aria-selected', 'true');
+    expect(causalTab).toHaveAttribute('aria-selected', 'false');
+    expect(screen.getByText('+40.00%')).toBeInTheDocument();
+    expect(statCardText('风险上升时段占比')).toContain('100.0%');
+    expect(statCardText('风险上升时段占比')).toContain('历史回测');
+    expect(lastSeries().some((s) => s.name === '因果上升段开始' || s.name === '因果上升段结束')).toBe(false);
+
+    fireEvent.click(causalTab);
+
+    await waitFor(() => {
+      const areas = lastRiskAreas();
+      expect(areas[0][0].xAxis).toBe('2026-12-23');
+      expect(areas[0][0].label?.formatter).toBe('+18.2%');
+      expect(areas[0][1].xAxis).toBe('2026-12-25');
+    });
+    expect(causalTab).toHaveAttribute('aria-selected', 'true');
+    expect(screen.getByText('+18.18%')).toBeInTheDocument();
   });
 });

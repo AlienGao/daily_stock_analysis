@@ -3,9 +3,9 @@
 import type React from 'react';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { AutoComplete, Button, Card, Drawer, Input, Segmented, Spin, Table, Tooltip } from 'antd';
-import { Loader2, Search, Star, TrendingDown, TrendingUp, Trophy, X } from 'lucide-react';
+import { ChevronDown, ChevronUp, Loader2, Search, Star, TrendingDown, TrendingUp, Trophy, X } from 'lucide-react';
 import * as echarts from 'echarts/core';
-import { LineChart } from 'echarts/charts';
+import { LineChart, ScatterChart } from 'echarts/charts';
 import {
   GridComponent,
   DataZoomComponent,
@@ -35,6 +35,7 @@ import {
   type StockPeriodSeriesResponse,
 } from '../../api/publicFund';
 import { hkStockApi } from '../../api/hkMonitor';
+import { causalScoreDeclineDays, findScoreDeclineSegments } from '../../utils/opportunityRiskSegments';
 import { compareLossRatio, favRowDefaultCmp } from '../../utils/opportunityRiskSort';
 import { normalizeQuery } from '../../utils/normalizeQuery';
 import { matchesPinyinKeyword } from '../../utils/pinyinSearch';
@@ -47,7 +48,7 @@ import {
 } from '../../utils/opportunityRiskAppearances';
 import { TechnicalScoreBadge, TechnicalScorePartsTags, TechnicalScoreTooltipContent } from '../common';
 
-echarts.use([CanvasRenderer, LineChart, GridComponent, DataZoomComponent, TooltipComponent, LegendComponent, MarkAreaComponent, MarkPointComponent]);
+echarts.use([CanvasRenderer, LineChart, ScatterChart, GridComponent, DataZoomComponent, TooltipComponent, LegendComponent, MarkAreaComponent, MarkPointComponent]);
 
 const UP = '#ef4444';
 const DOWN = '#22c55e';
@@ -56,6 +57,8 @@ const OPP_COLOR = '#22c55e'; // 机会值（超卖占比）绿
 const SH_COLOR = '#6366f1'; // 上证蓝
 const STOCK_COLOR = '#f59e0b'; // 叠加个股期间涨跌幅（橙）
 const GOLD = '#eab308';
+const CAUSAL_START_DOT_COLOR = '#facc15'; // 因果上升段开始圆点（黄）
+const CAUSAL_END_DOT_COLOR = '#38bdf8'; // 因果上升段结束圆点（蓝）
 
 const SCORE_STRATEGY_CARDS = [
   { key: 'cyb-return', boardLabel: '创业板', modeLabel: '收益榜' },
@@ -166,6 +169,26 @@ type RangeKey = '1m' | '3m' | '1y' | '3y' | '5y' | 'all';
 const RANGE_KEYS: RangeKey[] = ['1m', '3m', '1y', '3y', '5y', 'all'];
 const RANGE_DAYS: Record<Exclude<RangeKey, 'all'>, number> = { '1m': 31, '3m': 92, '1y': 366, '3y': 1096, '5y': 1826 };
 const RANGE_LABEL: Record<RangeKey, string> = { '1m': '1月', '3m': '3月', '1y': '1年', '3y': '3年', '5y': '5年', all: '全量' };
+
+type SegmentSource = 'history' | 'causal';
+const SEGMENT_SOURCE_KEYS: SegmentSource[] = ['history', 'causal'];
+const SEGMENT_SOURCE_LABEL: Record<SegmentSource, string> = {
+  history: '历史回测时段',
+  causal: '因果判断时段',
+};
+
+// 显示层平滑：3 日居中移动平均（tooltip/统计卡仍显示当日真实值）
+// 末尾 2 点无法构成完整居中窗口，直接用真实值，避免截断窗口把最新一天的拐点抹平
+const smooth3Values = (arr: (number | null)[]): (number | null)[] =>
+  arr.map((v, i) => {
+    if (i >= arr.length - 2) return v;
+    const win = [arr[i - 1], v, arr[i + 1]].filter((x): x is number => x != null);
+    return win.length ? win.reduce((a, b) => a + b, 0) / win.length : v;
+  });
+
+// 当日综合评分（与 tooltip/顶部口径一致）：50 + (超卖分位 − 超买分位)/2，clip 0-100
+const compositeScoreOf = (p: KdjBreadthPoint): number =>
+  Math.max(0, Math.min(100, Math.round(50 + ((p.under_pctile_1y ?? 0) - (p.over_pctile_1y ?? 0)) / 2)));
 
 // 之字转折段识别：基于传入序列（平滑后），幅度 ≥2 个百分点才确认一段（过滤小幅抖动）。
 // 返回上升段（低→高）与下降段（高→低）列表；末尾仍在延伸的趋势段框到最后一点
@@ -736,13 +759,152 @@ const OPRISK_TOP_APPEARANCE_STYLES: React.CSSProperties[] = [
   { backgroundColor: 'rgba(234, 179, 8, 0.05)', borderColor: 'rgba(234, 179, 8, 0.23)' },
 ];
 
+type ScoreStrategyCardData = {
+  key: string;
+  boardLabel: string;
+  modeLabel: string;
+  strategy: OpriskStrategySummary | null;
+  displayPick: ScoreStrategyDisplayPick | null;
+};
+
+/** 四套固定策略的「最新最高分 / 上升段选股」卡片，供评分排行抽屉与上升段排行收起态共用 */
+const ScoreStrategyCards: React.FC<{
+  cards: readonly ScoreStrategyCardData[];
+  strategyTab: ScoreStrategyTab;
+  scoreDateA?: string | null;
+  scoreDateHk?: string | null;
+  strategiesLoading?: boolean;
+  loading?: boolean;
+  error?: string | null;
+  onPick: (code: string, market: 'A' | 'HK') => void;
+}> = ({
+  cards, strategyTab, scoreDateA, scoreDateHk, strategiesLoading, loading, error, onPick,
+}) => (
+  <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+    {cards.map(({ key, boardLabel, modeLabel, strategy, displayPick }) => {
+      const year = strategy?.year;
+      const rankStyle = year?.rank ? SCORE_RANK_BADGE_STYLES[year.rank] : undefined;
+      const hasPick = Boolean(displayPick);
+      return (
+        <Tooltip
+          key={key}
+          placement="bottomLeft"
+          mouseEnterDelay={0.2}
+          styles={{ root: { maxWidth: 'none' } }}
+          title={strategy?.segments.length ? (
+            <StrategySegmentsTooltipContent segments={strategy.segments} />
+          ) : undefined}
+        >
+          <button
+            type="button"
+            disabled={!hasPick}
+            aria-label={displayPick
+              ? `叠加 ${boardLabel} ${modeLabel} ${displayPick.name ?? displayPick.code} 到机会风险曲线`
+              : undefined}
+            onClick={() => {
+              if (!displayPick) return;
+              onPick(displayPick.code, displayPick.market);
+            }}
+            className={`w-full rounded-lg border border-white/10 bg-white/[0.03] px-2.5 py-2 text-left transition-colors ${hasPick ? 'cursor-pointer hover:bg-white/[0.06]' : ''}`}
+          >
+            <div className="flex items-start justify-between gap-2 text-[10px] text-tertiary-text">
+              <span className="flex min-w-0 items-center gap-1.5">
+                <span
+                  className={`inline-flex h-4 min-w-4 shrink-0 items-center justify-center rounded border px-1 font-mono text-[10px] font-semibold ${rankStyle ? '' : 'border-white/10 bg-white/[0.08] text-foreground'}`}
+                  style={rankStyle}
+                  aria-label={year?.rank ? `四卡排名第 ${year.rank} 名` : undefined}
+                >
+                  {year?.rank ? `#${year.rank}` : (strategiesLoading ? '…' : '—')}
+                </span>
+                <span className="truncate">{boardLabel} · {modeLabel} · 平均盈利时段占比 TOP5</span>
+              </span>
+              {displayPick?.top5Rank != null ? (
+                <span className="shrink-0 font-mono">榜内第 {displayPick.top5Rank} 名</span>
+              ) : null}
+            </div>
+            {hasPick && displayPick ? (
+              <>
+                <div className="mt-1 flex items-center justify-between gap-2">
+                  <span className="truncate text-sm font-medium text-foreground">{displayPick.name ?? displayPick.code}</span>
+                  {displayPick.score != null ? (
+                    <span
+                      className="shrink-0 rounded px-1.5 py-0.5 font-mono text-xs font-semibold"
+                      style={{ color: GOLD, backgroundColor: 'rgba(234,179,8,0.14)' }}
+                    >
+                      {displayPick.score}分
+                    </span>
+                  ) : null}
+                </div>
+                <div className="mt-0.5 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[10px] text-secondary-text">
+                  <span className="font-mono">{displayPick.code}</span>
+                  {displayPick.avgProfitPct != null ? (
+                    <span>平均盈利时段占比 {displayPick.avgProfitPct.toFixed(1)}%</span>
+                  ) : null}
+                  {displayPick.count != null ? <span>上榜 {displayPick.count} 次</span> : null}
+                </div>
+                <div className="mt-0.5 text-[10px] text-tertiary-text">
+                  {displayPick.latest
+                    ? `最新最高分 · 当前评分（评分日 ${displayPick.market === 'HK' ? (scoreDateHk ?? '--') : (scoreDateA ?? '--')}）`
+                    : `最近上升段 ${displayPick.segmentStart} → ${displayPick.segmentEnd}`}
+                </div>
+                <div className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-0.5 border-t border-white/5 pt-1 text-[10px] text-secondary-text">
+                  {year && year.return_pct != null && year.win_rate != null ? (
+                    <>
+                      <span>
+                        近一年收益{' '}
+                        <span style={{ color: year.return_pct >= 0 ? UP : DOWN }}>
+                          {year.return_pct >= 0 ? '+' : ''}{year.return_pct.toFixed(2)}%
+                        </span>
+                      </span>
+                      <span>胜率 {year.win_rate.toFixed(1)}%</span>
+                      {year.product != null ? <span>收益×胜率 {year.product.toFixed(2)}</span> : null}
+                      {year.weight_pct != null ? (
+                        <span style={{ color: year.return_pct >= 0 ? UP : DOWN }}>
+                          比重 {year.weight_pct.toFixed(1)}%
+                        </span>
+                      ) : null}
+                      <span className="text-tertiary-text">
+                        {year.valid_segments_count}/{year.segments_count} 段
+                      </span>
+                    </>
+                  ) : (
+                    <span className="text-tertiary-text">
+                      {strategiesLoading
+                        ? '策略近一年业绩计算中…'
+                        : error
+                          ? '策略近一年业绩加载失败'
+                          : '近一年数据不足'}
+                    </span>
+                  )}
+                </div>
+              </>
+            ) : (
+              <div className="mt-1 text-xs text-tertiary-text">
+                {loading
+                  ? (strategyTab === 'latest' ? '最新最高分加载中…' : '策略选股与近一年业绩计算中…')
+                  : error
+                    ? (strategyTab === 'latest'
+                      ? `最新排行加载失败：${error}`
+                      : `策略数据加载失败：${error}`)
+                    : (strategyTab === 'latest' ? '暂无可用高分' : '暂无可用选股')}
+              </div>
+            )}
+          </button>
+        </Tooltip>
+      );
+    })}
+  </div>
+);
+
 const OpriskRiseRankingsSection: React.FC<{
   data: OpriskRiseRankingsResponse | null;
   loading: boolean;
   error: string | null;
   onPick: (item: OpriskRankItem) => void;
   scoreTopKeys: ReadonlySet<string>;
-}> = ({ data, loading, error, onPick, scoreTopKeys }) => {
+  summary?: React.ReactNode;
+}> = ({ data, loading, error, onPick, scoreTopKeys, summary }) => {
+  const [expanded, setExpanded] = useState(false);
   const [rankMode, setRankMode] = useState<OpriskRankMode>('return');
   const [rankSort, setRankSort] = useState<OpriskRankMode>('return');
   const viewData = useMemo(() => opriskRankViewData(data, rankMode), [data, rankMode]);
@@ -767,8 +929,21 @@ const OpriskRiseRankingsSection: React.FC<{
           </span>
         )}
       </div>
-      <span className="text-[10px] text-tertiary-text">鼠标移入查看收益阶段详情 · 点击个股叠加到主图（已有叠加则替换）</span>
+      <div className="flex items-center gap-2">
+        {!expanded && (
+          <span className="text-[10px] text-tertiary-text">默认展示四套策略最新最高分 · 点击展开查看完整排行</span>
+        )}
+        <button
+          type="button"
+          onClick={() => setExpanded((v) => !v)}
+          className="inline-flex items-center gap-1 rounded border border-white/10 bg-white/[0.04] px-2 py-0.5 text-[10px] text-secondary-text hover:bg-white/[0.08] hover:text-foreground"
+        >
+          {expanded ? <>收起排行 <ChevronUp className="h-3 w-3" /></> : <>展开排行 <ChevronDown className="h-3 w-3" /></>}
+        </button>
+      </div>
     </div>
+    {expanded ? (
+      <>
     <div className="mb-2 flex flex-wrap items-center gap-1.5 text-[10px] text-tertiary-text">
       <span>榜单：</span>
       <div className="inline-flex items-center rounded-md border border-white/10 bg-black/20 p-0.5">
@@ -949,6 +1124,15 @@ const OpriskRiseRankingsSection: React.FC<{
         ))}
       </div>
     ) : null}
+      </>
+    ) : (
+      <div>
+        {summary}
+        <div className="mt-2 text-[10px] text-tertiary-text">
+          点击卡片叠加到机会风险曲线 · 点击右上角「展开排行」查看 3 板块 × 6 时段上升段累计收益完整排行（鼠标移入查看收益阶段详情）
+        </div>
+      </div>
+    )}
     </div>
   );
 };
@@ -967,6 +1151,8 @@ const OpportunityRiskPanel: React.FC<{
   const [legendSelected, setLegendSelected] = useState<Record<string, boolean>>({});
   // 只展示风险上升段（风险下降切换已移除）
   const [segMode] = useState<'rise' | 'fall'>('rise');
+  // 主图背景分段口径：历史回测（之字上升段）/ 因果判断（综合评分分档连降）
+  const [segmentSource, setSegmentSource] = useState<SegmentSource>('causal');
   // 手动拖动 dataZoom 后的实际显示窗口（按日期保存，切换板块时保持同一时间范围；null=跟随预设 range）
   const [zoomRange, setZoomRange] = useState<{ start: string; end: string } | null>(null);
   // 各板块数据缓存（后端另有 30 分钟缓存，切换秒回）
@@ -1189,19 +1375,39 @@ const OpportunityRiskPanel: React.FC<{
 
   const pts = data?.points ?? [];
 
-  // 显示层平滑：3 日居中移动平均（tooltip/统计卡仍显示当日真实值）
-  // 末尾 2 点无法构成完整居中窗口，直接用真实值，避免截断窗口把最新一天的拐点抹平
-  const smooth3 = (arr: (number | null)[]): (number | null)[] =>
-    arr.map((v, i) => {
-      if (i >= arr.length - 2) return v;
-      const win = [arr[i - 1], v, arr[i + 1]].filter((x): x is number => x != null);
-      return win.length ? win.reduce((a, b) => a + b, 0) / win.length : v;
-    });
+  const smooth3 = smooth3Values;
 
   const meta = BOARD_META[board];
   // 当日综合评分（与 tooltip/顶部口径一致）：50 + (超卖分位 − 超买分位)/2，clip 0-100
-  const scoreOf = (p: KdjBreadthPoint): number =>
-    Math.max(0, Math.min(100, Math.round(50 + ((p.under_pctile_1y ?? 0) - (p.over_pctile_1y ?? 0)) / 2)));
+  const scoreOf = compositeScoreOf;
+
+  // 主图当前时段口径下的风险上升段。
+  // 因果口径按当日综合评分分档：低于80分需连降3日、低于50分需连降1日
+  // （评分未上升即算下降日，持平也计入），80分及以上不触发；
+  // 每个下降日还须当日风险值（超买占比）高于前一日；
+  // 按交易日计算：剔除无指数收盘的休市日残留点后再判断，再映射回主图索引；
+  // 缺少当日综合评分（分位缺失）同样会打断连降，不会被当作 0 分。
+  const activeRiseSegs = useMemo(() => {
+    const rows = data?.points ?? [];
+    if (!rows.length) return [];
+    if (segmentSource === 'causal') {
+      const tradeIdxs: number[] = [];
+      const scores: (number | null)[] = [];
+      const risks: (number | null)[] = [];
+      for (let i = 0; i < rows.length; i += 1) {
+        const p = rows[i];
+        if (p.sh_close == null) continue;
+        tradeIdxs.push(i);
+        scores.push(
+          p.over_pctile_1y != null && p.under_pctile_1y != null ? compositeScoreOf(p) : null,
+        );
+        risks.push(p.over_pct ?? null);
+      }
+      return findScoreDeclineSegments(scores, causalScoreDeclineDays, { riskValues: risks })
+        .map((s) => ({ a: tradeIdxs[s.a], b: tradeIdxs[s.b] }));
+    }
+    return findZigzagSegments(smooth3Values(rows.map((p) => p.over_pct))).rise;
+  }, [data, segmentSource]);
 
   // 当前时间范围的起始序号（统计看板与图表 dataZoom 共用）；全量 = 数据最早一天
   const rangeStartIdx = useMemo(() => {
@@ -1380,12 +1586,10 @@ const OpportunityRiskPanel: React.FC<{
     };
   }, [stockSeries, pts, effStart, effEnd]);
 
-  // 风险波动统计看板：实际窗口内段交易日占比 + 段内指数累计涨幅（复利），跟随段展示模式
+  // 风险波动统计看板：实际窗口内段交易日占比 + 段内指数累计涨幅（复利），跟随当前时段口径
   const riseStats = useMemo(() => {
     if (!pts.length) return null;
-    const vals = smooth3(pts.map((p) => p.over_pct));
-    const { rise, fall } = findZigzagSegments(vals);
-    const segs = segMode === 'rise' ? rise : fall;
+    const segs = activeRiseSegs;
     let days = 0;
     let compound = 1;
     let segCount = 0;
@@ -1397,24 +1601,27 @@ const OpportunityRiskPanel: React.FC<{
       if (b < a) continue;
       const va = pts[a].sh_close;
       const vb = pts[b].sh_close;
-      days += b - a + 1;
+      days += segmentSource === 'causal'
+        ? pts.slice(a, b + 1).filter((p) => p.sh_close != null).length
+        : b - a + 1;
       segCount += 1;
       if (va != null && vb != null && va > 0) {
         compound *= vb / va; // 段内指数涨幅逐段复利
         segList.push({ aDate: pts[a].date, bDate: pts[b].date, pct: (vb / va - 1) * 100 });
       }
     }
-    const total = effEnd - effStart + 1;
+    const total = segmentSource === 'causal'
+      ? pts.slice(effStart, effEnd + 1).filter((p) => p.sh_close != null).length
+      : effEnd - effStart + 1;
     return { pct: total > 0 ? days / total : 0, cum: (compound - 1) * 100, segCount, segs: segList };
-  }, [pts, effStart, effEnd, segMode]);
+  }, [pts, effStart, effEnd, activeRiseSegs, segmentSource]);
 
-  // 叠加个股的上升/下降段累计涨幅：与 riseStats 共用同一组 zigzag 段，
-  // 用段内首末有值的后复权收盘价逐段复利，跟随 segMode 与展示窗口
+  // 叠加个股的上升段累计涨幅：与 riseStats 共用当前时段口径的分段，
+  // 用段内首末有值的后复权收盘价逐段复利，跟随时段 Tab 与展示窗口
   const stockSegStats = useMemo(() => {
     if (!stockSeries || !pts.length) return null;
     const closeByDate = new Map(stockSeries.points.map((p) => [p.date, p.close]));
-    const { rise, fall } = findZigzagSegments(smooth3(pts.map((p) => p.over_pct)));
-    const segs = segMode === 'rise' ? rise : fall;
+    const segs = activeRiseSegs;
     let compound = 1;
     let validSegCount = 0;
     // 各有效段明细（供卡片 tooltip 展示）：日期区间为指数时间轴窗口，涨幅为段内首末有值收盘复利前分项
@@ -1439,13 +1646,13 @@ const OpportunityRiskPanel: React.FC<{
       }
     }
     return { cum: validSegCount > 0 ? (compound - 1) * 100 : null, segCount: validSegCount, segs: segList };
-  }, [stockSeries, pts, effStart, effEnd, segMode]);
+  }, [stockSeries, pts, effStart, effEnd, activeRiseSegs]);
 
   // 段收益分项 tooltip 内容：指数与个股段涨幅卡片共用
   const renderSegTooltip = (list: { aDate: string; bDate: string; pct: number }[] | undefined | null) =>
     list?.length ? (
       <div className="text-[11px] leading-5">
-        <div className="mb-1 font-medium text-white/85">各{segMode === 'fall' ? '下降' : '上升'}段收益（复利前分项 · 近期在前）</div>
+        <div className="mb-1 font-medium text-white/85">各{segmentSource === 'causal' ? '因果判断' : '历史回测'}上升段收益（复利前分项 · 近期在前）</div>
         {[...list].reverse().map((s, i) => (
           <div key={`${s.aDate}-${s.bDate}-${i}`} className="flex items-center justify-between gap-5">
             <span className="whitespace-nowrap font-mono text-white/55">{s.aDate} ~ {s.bDate}</span>
@@ -1940,10 +2147,9 @@ const OpportunityRiskPanel: React.FC<{
       flush();
     }
 
-    // 风险值波动段 → 背景框（识别算法见模块级 findZigzagSegments，与顶部统计看板共用）：
-    // 按 segMode 展示上升/下降/全部/关闭；每段按段内指数涨跌分色（涨红 / 跌绿）
-    const { rise: risingSegs, fall: fallingSegs } = findZigzagSegments(overSm);
-    const activeSegs = segMode === 'rise' ? risingSegs : fallingSegs;
+    // 风险上升时段 → 背景框：随「历史回测时段 / 因果判断时段」切换；
+    // 每段按段内指数涨跌分色（涨红 / 跌绿）
+    const activeSegs = activeRiseSegs;
     // 叠加个股时用于 tooltip 段内个股涨幅（段内首末有值收盘复利，与统计卡片口径一致）
     const stockCloseByDate = stockSeries
       ? new Map(stockSeries.points.map((p) => [p.date, p.close]))
@@ -2000,9 +2206,33 @@ const OpportunityRiskPanel: React.FC<{
       ];
     });
 
+    // 因果判断模式：在风险值曲线上标注各上升段的开始/结束日期。
+    // 单日段起止同日，两点重合（结束点较小，叠在开始点中心）。
+    const causalStartDots: Array<{ name: string; value: [string, number] }> = [];
+    const causalEndDots: Array<{ name: string; value: [string, number] }> = [];
+    if (segmentSource === 'causal' && legendSelected['风险值'] !== false) {
+      for (const s of activeSegs) {
+        const startY = overSm[s.a];
+        if (startY != null) {
+          causalStartDots.push({ name: '因果上升段开始', value: [dates[s.a], startY] });
+        }
+        const endY = overSm[s.b];
+        if (endY != null) {
+          causalEndDots.push({ name: '因果上升段结束', value: [dates[s.b], endY] });
+        }
+      }
+    }
+
     return {
       grid: { left: 56, right: indexVisible && stockVisible ? 136 : indexVisible ? 64 : stockVisible ? 76 : 44, top: 30, bottom: 56 },
-      legend: { top: 0, textStyle: { fontSize: 12 }, itemWidth: 14, selected: legendSelected },
+      legend: {
+        top: 0,
+        textStyle: { fontSize: 12 },
+        itemWidth: 14,
+        selected: legendSelected,
+        // 因果起止圆点只作为图形标注，不进入图例（图下说明里给出黄/蓝点含义）
+        data: ['风险值', '机会值', meta.indexName, ...(stockOverlay ? [stockSeriesName] : [])],
+      },
       tooltip: {
         trigger: 'axis',
         confine: true,
@@ -2030,10 +2260,10 @@ const OpportunityRiskPanel: React.FC<{
           // 叠加个股时在其下附本段个股涨幅 + 段内价格区间（最低~最高收盘；首末有值收盘复利，与统计卡片口径一致）
           let segHtml = '';
           const segHit = hoverIdx >= 0
-            ? (segMode === 'rise' ? risingSegs : fallingSegs).find((s) => hoverIdx >= s.a && hoverIdx <= s.b)
+            ? activeSegs.find((s) => hoverIdx >= s.a && hoverIdx <= s.b)
             : undefined;
           if (segHit) {
-            const isRise = segMode === 'rise';
+            const segLabel = segmentSource === 'causal' ? '本因果上升段' : '本上升段';
             const range = `（${pts[segHit.a].date.slice(5)} → ${pts[segHit.b].date.slice(5)}）`;
             let segFirstRow = true;
             const segRow = (name: string, pct: number, suffix = '') => {
@@ -2047,13 +2277,13 @@ const OpportunityRiskPanel: React.FC<{
             const c0 = pts[segHit.a].sh_close;
             const c1 = pts[segHit.b].sh_close;
             if (indexVisible && c0 != null && c1 != null && c0 > 0) {
-              segHtml += segRow(`本${isRise ? '上升' : '下降'}段${meta.indexName}`, (c1 / c0 - 1) * 100);
+              segHtml += segRow(`${segLabel}${meta.indexName}`, (c1 / c0 - 1) * 100);
             }
             if (stockVisible && stockCloseByDate && stockOverlay) {
               const stockSeg = calcStockSegStats(stockCloseByDate, pts, segHit.a, segHit.b);
               if (stockSeg) {
                 const priceRange = `（${stockSeg.low.toFixed(2)} ~ ${stockSeg.high.toFixed(2)}）`;
-                segHtml += segRow(`${stockOverlay.label} 本${isRise ? '上升' : '下降'}段`, stockSeg.pct, priceRange);
+                segHtml += segRow(`${stockOverlay.label} ${segLabel}`, stockSeg.pct, priceRange);
               }
             }
           }
@@ -2128,7 +2358,7 @@ const OpportunityRiskPanel: React.FC<{
           markArea: {
             silent: true,
             itemStyle: { color: 'rgba(239,68,68,0.09)' }, // 默认红色；每段按指数涨跌覆盖（跌=绿）
-            data: riskAreas, // 风险值波动段（按 segMode 展示上升/下降/全部；段内指数跌为绿框）
+            data: riskAreas, // 当前时段口径（历史回测 / 因果判断）的风险上升段；段内指数跌为绿框
           },
         },
         {
@@ -2153,9 +2383,36 @@ const OpportunityRiskPanel: React.FC<{
           connectNulls: true, smooth: 0.3, smoothMonotone: 'x',
           lineStyle: { width: 2, color: STOCK_COLOR }, itemStyle: { color: STOCK_COLOR }, yAxisIndex: 2, z: 8,
         }] : []),
+        // 因果判断模式：风险值曲线上的上升段起止圆点（不进入图例）
+        ...(segmentSource === 'causal' ? [
+          {
+            name: '因果上升段开始',
+            type: 'scatter',
+            yAxisIndex: 0,
+            symbol: 'circle',
+            symbolSize: 8,
+            silent: true,
+            tooltip: { show: false },
+            itemStyle: { color: CAUSAL_START_DOT_COLOR, borderColor: '#0f172a', borderWidth: 1 },
+            z: 9,
+            data: causalStartDots,
+          },
+          {
+            name: '因果上升段结束',
+            type: 'scatter',
+            yAxisIndex: 0,
+            symbol: 'circle',
+            symbolSize: 4,
+            silent: true,
+            tooltip: { show: false },
+            itemStyle: { color: CAUSAL_END_DOT_COLOR, borderColor: '#0f172a', borderWidth: 1 },
+            z: 10,
+            data: causalEndDots,
+          },
+        ] : []),
       ],
     };
-  }, [data, scorePctLabel, legendSelected, board, segMode, effStart, effEnd, stockOverlay, stockSeries]);
+  }, [data, scorePctLabel, legendSelected, board, segmentSource, activeRiseSegs, effStart, effEnd, stockOverlay, stockSeries]);
 
   useEffect(() => {
     if (!containerRef.current) return;
@@ -2197,7 +2454,8 @@ const OpportunityRiskPanel: React.FC<{
     const alerts: OpriskScoreAlert[] = [];
     for (const b of FAV_BOARDS) {
       const boardData = boardSnapshots[b] ?? (b === board ? data : undefined);
-      if (!boardData || boardData.score < 80) continue;
+      // 三板块（全市场/创业板/科创板）只在因果口径判定为风险上升时展示提示
+      if (!boardData?.causal_rising) continue;
       const lastPoint = boardData.points[boardData.points.length - 1];
       const prevPoint = boardData.points[boardData.points.length - 2];
       const riskDelta = lastPoint?.over_pct != null && prevPoint?.over_pct != null
@@ -2263,7 +2521,7 @@ const OpportunityRiskPanel: React.FC<{
       )}
       {data && (
         <>
-          {/* 顶部徽章行：三板块综合评价 >=80 的高分提示 */}
+          {/* 顶部徽章行：三板块因果口径风险上升提示 */}
           <div className="mb-2 flex flex-wrap items-center gap-2">
             {opriskScoreAlerts.length > 0 && (
               <div className="min-w-0 flex-1">
@@ -2310,10 +2568,10 @@ const OpportunityRiskPanel: React.FC<{
               sub={<>{chg(last?.under_pct, prev?.under_pct) ?? '--'} · 近一年分位 {underPctile == null ? '--' : `${underPctile.toFixed(1)}%`}</>}
             />
             <StatCard
-              label={segMode === 'fall' ? '风险下降时段占比' : '风险上升时段占比'}
+              label="风险上升时段占比"
               value={riseStats ? `${(riseStats.pct * 100).toFixed(1)}%` : '--'}
               valueColor={RISK_COLOR}
-              sub={`${pts[effStart]?.date ?? '--'} ~ ${pts[effEnd]?.date ?? '--'} · ${riseStats?.segCount ?? 0} 个${segMode === 'fall' ? '下降' : '上升'}段交易日`}
+              sub={`${pts[effStart]?.date ?? '--'} ~ ${pts[effEnd]?.date ?? '--'} · ${segmentSource === 'causal' ? '因果分档连降' : '历史回测'} · ${riseStats?.segCount ?? 0} 个上升段交易日`}
             />
             <Tooltip
               placement="bottom"
@@ -2322,10 +2580,10 @@ const OpportunityRiskPanel: React.FC<{
             >
               <div className="flex min-w-[150px] flex-1 cursor-default">
                 <StatCard
-                  label={segMode === 'fall' ? '下降段指数累计涨幅' : '上升段指数累计涨幅'}
+                  label="上升段指数累计涨幅"
                   value={riseStats ? `${riseStats.cum >= 0 ? '+' : ''}${riseStats.cum.toFixed(2)}%` : '--'}
                   valueColor={riseStats && riseStats.cum >= 0 ? UP : DOWN}
-                  sub={`${pts[effStart]?.date ?? '--'} ~ ${pts[effEnd]?.date ?? '--'} · 各${segMode === 'fall' ? '下降' : '上升'}段指数收益（复利）`}
+                  sub={`${pts[effStart]?.date ?? '--'} ~ ${pts[effEnd]?.date ?? '--'} · 各${segmentSource === 'causal' ? '因果判断' : '历史回测'}上升段指数收益（复利）`}
                 />
               </div>
             </Tooltip>
@@ -2337,11 +2595,11 @@ const OpportunityRiskPanel: React.FC<{
               >
                 <div className="flex min-w-[150px] flex-1 cursor-default">
                   <StatCard
-                    label={`${stockOverlay.label} ${segMode === 'fall' ? '下降段' : '上升段'}累计涨幅`}
+                    label={`${stockOverlay.label} 上升段累计涨幅`}
                     value={stockSegStats?.cum == null ? '--' : `${stockSegStats.cum >= 0 ? '+' : ''}${stockSegStats.cum.toFixed(2)}%`}
                     valueColor={stockSegStats?.cum == null ? undefined : stockSegStats.cum >= 0 ? UP : DOWN}
                     accent={STOCK_COLOR}
-                    sub={`${pts[effStart]?.date ?? '--'} ~ ${pts[effEnd]?.date ?? '--'} · ${stockSegStats?.segCount ?? 0} 个${segMode === 'fall' ? '下降' : '上升'}段${stockSeries?.market === 'HK' ? '港股' : '个股'}收益（复利）`}
+                    sub={`${pts[effStart]?.date ?? '--'} ~ ${pts[effEnd]?.date ?? '--'} · ${stockSegStats?.segCount ?? 0} 个${segmentSource === 'causal' ? '因果判断' : '历史回测'}上升段${stockSeries?.market === 'HK' ? '港股' : '个股'}收益（复利）`}
                   />
                 </div>
               </Tooltip>
@@ -2456,7 +2714,28 @@ const OpportunityRiskPanel: React.FC<{
               </div>
               {stockError && <span className="text-[11px]" style={{ color: UP }}>{stockError}</span>}
             </div>
-            <div className="flex items-center gap-2">
+            <div className="flex flex-wrap items-center justify-end gap-2">
+              <div
+                role="tablist"
+                aria-label="时段口径"
+                className="flex items-center gap-1 rounded-md border border-white/10 bg-black/20 p-0.5 text-xs"
+              >
+                {SEGMENT_SOURCE_KEYS.map((k) => (
+                  <button
+                    key={k}
+                    type="button"
+                    role="tab"
+                    aria-selected={segmentSource === k}
+                    title={k === 'history'
+                      ? '历史回测：风险值3日平滑后之字转折，升幅≥2个百分点确认'
+                      : '因果判断：当日综合评分低于80分需连降3个交易日、低于50分需连降1个交易日（评分持平计入下降；每个下降日风险值须上升；80分及以上不触发）'}
+                    onClick={() => setSegmentSource(k)}
+                    className={`rounded px-2 py-0.5 ${segmentSource === k ? 'bg-white/15 font-medium text-foreground' : 'text-secondary-text hover:text-foreground'}`}
+                  >
+                    {SEGMENT_SOURCE_LABEL[k]}
+                  </button>
+                ))}
+              </div>
               <div className="flex items-center gap-1 rounded-md border border-white/10 bg-black/20 p-0.5 text-xs">
                 {RANGE_KEYS.map((k) => (
                   <button
@@ -2489,8 +2768,15 @@ const OpportunityRiskPanel: React.FC<{
       {data && (
         <>
           <div className="mt-1 text-[10px] text-tertiary-text">
-            {data.note} · 默认展示 1 年，可切换区间或全量 · {meta.indexName}为右轴 · 曲线经 3 日移动平均平滑显示（悬浮数值为当日真实值） · 金钉=当日综合评分 &gt;80 的交易日（钉在风险曲线上，相邻连续只标评分最高的一日） · 背景框=风险值波动段（升幅/跌幅 ≥2 个百分点，之字转折确认；按「风险」开关切换上升/下降；段内指数上涨红色、下跌绿色，框顶标注=段内{meta.indexName}涨跌幅{stockOverlay ? '，第二行=该段个股涨跌幅' : ''}）{stockOverlay ? ` · 叠加${stockSeries?.market === 'HK' ? '港股' : '个股'}橙线=以当前展示窗口首个有值日归一化的期间涨跌幅（${stockSeries?.market === 'HK' ? '港股不复权收盘价，休市日沿用前收盘' : 'A 股后复权收盘价'}，右二轴，拖动区间自动重算）` : ''}
+            {data.note} · 默认展示 1 年，可切换区间或全量 · {meta.indexName}为右轴 · 曲线经 3 日移动平均平滑显示（悬浮数值为当日真实值） · 金钉=当日综合评分 &gt;80 的交易日（钉在风险曲线上，相邻连续只标评分最高的一日） · 背景框=风险上升时段（上方 Tab 切换：历史回测=风险值3日平滑后之字转折、升幅≥2个百分点确认；因果判断=按当日综合评分分档：低于80分需连降3个交易日、低于50分需连降1个交易日（评分未上升即算下降，持平计入；每个下降日风险值须高于前一日；80分及以上不触发）；段内指数上涨红色、下跌绿色，框顶标注=段内{meta.indexName}涨跌幅{stockOverlay ? '，第二行=该段个股涨跌幅' : ''}）{stockOverlay ? ` · 叠加${stockSeries?.market === 'HK' ? '港股' : '个股'}橙线=以当前展示窗口首个有值日归一化的期间涨跌幅（${stockSeries?.market === 'HK' ? '港股不复权收盘价，休市日沿用前收盘' : 'A 股后复权收盘价'}，右二轴，拖动区间自动重算）` : ''}
           </div>
+          {segmentSource === 'causal' && (
+            <div className="mt-1 flex flex-wrap items-center gap-x-3 gap-y-0.5 text-[10px] text-tertiary-text">
+              <span><span style={{ color: CAUSAL_START_DOT_COLOR }}>●</span> 因果上升段开始</span>
+              <span><span style={{ color: CAUSAL_END_DOT_COLOR }}>●</span> 因果上升段结束</span>
+              <span>圆点落在风险值曲线上；单日段两点重合</span>
+            </div>
+          )}
           {/* 智能策略解读 */}
           <div className="mt-3 rounded-lg border border-white/10 bg-black/20 p-3">
             <div className="mb-2 flex items-center justify-between">
@@ -2536,6 +2822,21 @@ const OpportunityRiskPanel: React.FC<{
           containerRef.current?.scrollIntoView?.({ behavior: 'smooth', block: 'center' });
         }}
         scoreTopKeys={opriskScoreTopKeys}
+        summary={
+          <ScoreStrategyCards
+            cards={scoreDrawerStrategyCards}
+            strategyTab={strategyTab}
+            scoreDateA={scoreDateA}
+            scoreDateHk={scoreDateHk}
+            strategiesLoading={opriskStrategiesLoading}
+            loading={opriskRankingsLoading || opriskStrategiesLoading}
+            error={strategyPickError}
+            onPick={(code, market) => {
+              void loadStock(code, market);
+              containerRef.current?.scrollIntoView?.({ behavior: 'smooth', block: 'center' });
+            }}
+          />
+        }
       />
       {/* 收藏抽屉：由右侧固定悬浮图标打开 */}
       <Drawer
@@ -2548,11 +2849,11 @@ const OpportunityRiskPanel: React.FC<{
       >
         <div className="flex flex-col gap-2">
           <div className="text-[11px] leading-4 text-tertiary-text">
-            收益口径：各板块风险曲线 3 日平滑 → 之字转折分段（≥2pct）→ 段内首末收盘复利；仅统计风险上升段。
+            收益口径：各板块风险曲线 3 日平滑 → 之字转折分段（≥2pct）→ 段内首末收盘复利；仅统计风险上升段，按主图「历史回测时段」口径计算。
             期间范围与主图展示区间同步：{pts[effStart]?.date ?? '--'} ~ {pts[effEnd]?.date ?? '--'}，拖动底部滚动条或切换时间范围自动重算。
-            <span style={{ color: GOLD }}>★</span> 标记该个股{segMode === 'fall' ? '下降' : '上升'}段收益最高的板块模式。
-            亏损时段 = 各板块当前分段模式（{segMode === 'fall' ? '下降' : '上升'}段）中个股段收益为负的时段数，与主图卡片口径一致；下方红字为盈利时段占比（盈利时段数 / 个股总时段）。默认按亏损时段占个股总时段比例低者优先，占比相同按三板块{segMode === 'fall' ? '下降' : '上升'}段收益均值降序。
-            下方榜单 = 沪深 A 股（不含北交所）前 7 名 + 港股通前 3 名（已收藏的剔除，剩几只展示几只），入选按{BOARD_META[board].label}风险曲线上升段累计涨幅（段内首末收盘复利，段覆盖 ≥80%），默认排序与收藏列表一致（亏损时段占比低者优先）；港股用原始收盘价（无复权）。
+            <span style={{ color: GOLD }}>★</span> 标记该个股上升段收益最高的板块模式。
+            亏损时段 = 各板块历史回测上升段中个股段收益为负的时段数；下方红字为盈利时段占比（盈利时段数 / 个股总时段）。默认按亏损时段占个股总时段比例低者优先，占比相同按三板块上升段收益均值降序。
+            下方榜单 = 沪深 A 股（不含北交所）前 7 名 + 港股通前 3 名（已收藏的剔除，剩几只展示几只），入选按{BOARD_META[board].label}风险曲线历史回测上升段累计涨幅（段内首末收盘复利，段覆盖 ≥80%），默认排序与收藏列表一致（亏损时段占比低者优先）；港股用原始收盘价（无复权）。
           </div>
           <div className="text-[11px] leading-4 text-tertiary-text">
             {favScoreLoading ? '评分标签加载中…' : (
@@ -2663,120 +2964,20 @@ const OpportunityRiskPanel: React.FC<{
                 <span className="text-[10px] font-normal text-tertiary-text">板块上升段状态加载失败</span>
               ) : null}
             </div>
-            <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
-              {scoreDrawerStrategyCards.map(({ key, boardLabel, modeLabel, strategy, displayPick }) => {
-                const year = strategy?.year;
-                const rankStyle = year?.rank ? SCORE_RANK_BADGE_STYLES[year.rank] : undefined;
-                const hasPick = Boolean(displayPick);
-                return (
-                <Tooltip
-                  key={key}
-                  placement="bottomLeft"
-                  mouseEnterDelay={0.2}
-                  styles={{ root: { maxWidth: 'none' } }}
-                  title={strategy?.segments.length ? (
-                    <StrategySegmentsTooltipContent segments={strategy.segments} />
-                  ) : undefined}
-                >
-                <button
-                  type="button"
-                  disabled={!hasPick}
-                  aria-label={displayPick
-                    ? `叠加 ${boardLabel} ${modeLabel} ${displayPick.name ?? displayPick.code} 到机会风险曲线`
-                    : undefined}
-                  onClick={() => {
-                    if (!displayPick) return;
-                    setScoreDrawerOpen(false);
-                    void loadStock(displayPick.code, displayPick.market);
-                    containerRef.current?.scrollIntoView?.({ behavior: 'smooth', block: 'center' });
-                  }}
-                  className={`w-full rounded-lg border border-white/10 bg-white/[0.03] px-2.5 py-2 text-left transition-colors ${hasPick ? 'cursor-pointer hover:bg-white/[0.06]' : ''}`}
-                >
-                  <div className="flex items-start justify-between gap-2 text-[10px] text-tertiary-text">
-                    <span className="flex min-w-0 items-center gap-1.5">
-                      <span
-                        className={`inline-flex h-4 min-w-4 shrink-0 items-center justify-center rounded border px-1 font-mono text-[10px] font-semibold ${rankStyle ? '' : 'border-white/10 bg-white/[0.08] text-foreground'}`}
-                        style={rankStyle}
-                        aria-label={year?.rank ? `四卡排名第 ${year.rank} 名` : undefined}
-                      >
-                        {year?.rank ? `#${year.rank}` : (opriskStrategiesLoading ? '…' : '—')}
-                      </span>
-                      <span className="truncate">{boardLabel} · {modeLabel} · 平均盈利时段占比 TOP5</span>
-                    </span>
-                    {displayPick?.top5Rank != null ? (
-                      <span className="shrink-0 font-mono">榜内第 {displayPick.top5Rank} 名</span>
-                    ) : null}
-                  </div>
-                  {hasPick && displayPick ? (
-                    <>
-                      <div className="mt-1 flex items-center justify-between gap-2">
-                        <span className="truncate text-sm font-medium text-foreground">{displayPick.name ?? displayPick.code}</span>
-                        {displayPick.score != null ? (
-                          <span
-                            className="shrink-0 rounded px-1.5 py-0.5 font-mono text-xs font-semibold"
-                            style={{ color: GOLD, backgroundColor: 'rgba(234,179,8,0.14)' }}
-                          >
-                            {displayPick.score}分
-                          </span>
-                        ) : null}
-                      </div>
-                      <div className="mt-0.5 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[10px] text-secondary-text">
-                        <span className="font-mono">{displayPick.code}</span>
-                        {displayPick.avgProfitPct != null ? (
-                          <span>平均盈利时段占比 {displayPick.avgProfitPct.toFixed(1)}%</span>
-                        ) : null}
-                        {displayPick.count != null ? <span>上榜 {displayPick.count} 次</span> : null}
-                      </div>
-                      <div className="mt-0.5 text-[10px] text-tertiary-text">
-                        {displayPick.latest
-                          ? `最新最高分 · 当前评分（评分日 ${displayPick.market === 'HK' ? (scoreDateHk ?? '--') : (scoreDateA ?? '--')}）`
-                          : `最近上升段 ${displayPick.segmentStart} → ${displayPick.segmentEnd}`}
-                      </div>
-                      <div className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-0.5 border-t border-white/5 pt-1 text-[10px] text-secondary-text">
-                        {year && year.return_pct != null && year.win_rate != null ? (
-                          <>
-                            <span>
-                              近一年收益{' '}
-                              <span style={{ color: year.return_pct >= 0 ? UP : DOWN }}>
-                                {year.return_pct >= 0 ? '+' : ''}{year.return_pct.toFixed(2)}%
-                              </span>
-                            </span>
-                            <span>胜率 {year.win_rate.toFixed(1)}%</span>
-                            {year.product != null ? <span>收益×胜率 {year.product.toFixed(2)}</span> : null}
-                            {year.weight_pct != null ? (
-                              <span>比重 <span style={{ color: year.return_pct >= 0 ? UP : DOWN }}>{year.weight_pct.toFixed(1)}%</span></span>
-                            ) : null}
-                            <span className="text-tertiary-text">
-                              {year.valid_segments_count}/{year.segments_count} 段
-                            </span>
-                          </>
-                        ) : (
-                          <span className="text-tertiary-text">
-                            {opriskStrategiesLoading
-                              ? '策略近一年业绩计算中…'
-                              : opriskStrategiesError
-                                ? '策略近一年业绩加载失败'
-                                : '近一年数据不足'}
-                          </span>
-                        )}
-                      </div>
-                    </>
-                  ) : (
-                    <div className="mt-1 text-xs text-tertiary-text">
-                      {strategyPickLoading
-                        ? (strategyTab === 'latest' ? '最新最高分加载中…' : '策略选股与近一年业绩计算中…')
-                        : strategyPickError
-                          ? (strategyTab === 'latest'
-                            ? `最新排行加载失败：${strategyPickError}`
-                            : `策略数据加载失败：${strategyPickError}`)
-                          : (strategyTab === 'latest' ? '暂无可用高分' : '暂无可用选股')}
-                    </div>
-                  )}
-                </button>
-                </Tooltip>
-                );
-              })}
-            </div>
+            <ScoreStrategyCards
+              cards={scoreDrawerStrategyCards}
+              strategyTab={strategyTab}
+              scoreDateA={scoreDateA}
+              scoreDateHk={scoreDateHk}
+              strategiesLoading={opriskStrategiesLoading}
+              loading={strategyPickLoading}
+              error={strategyPickError}
+              onPick={(code, market) => {
+                setScoreDrawerOpen(false);
+                void loadStock(code, market);
+                containerRef.current?.scrollIntoView?.({ behavior: 'smooth', block: 'center' });
+              }}
+            />
           </div>
           <Input
             allowClear

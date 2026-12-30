@@ -4,6 +4,7 @@
 //        参数扫描 (12,26,9) 最优（更快参数锚点/全曲线均劣化）；旧 v5.3 五成分加权退役（百分位抹平极值、2025-06 前缺金叉失真）
 // 黄线 = 过去 20 个交易日累计收益跑赢上证指数的个股占比（「贝塔与阿尔法」口径，衡量赚钱效应宽度）
 // 下方「风控趋势与均线系统」：风控原值 + MA5/MA10/MA20（交易日简单移动平均）+ 上证指数右轴
+// 金叉/死叉与阶段涨跌改用风控原值 MACD(12,26,9) 的 DIF 上穿/下穿 DEA 判定
 import type React from 'react';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { Card, Spin } from 'antd';
@@ -18,7 +19,7 @@ import {
 } from 'echarts/components';
 import { CanvasRenderer } from 'echarts/renderers';
 import { fetchIndexRiskCurve, type IndexRiskCurveResponse } from '../../api/publicFund';
-import { findAboveMaPeriods, findMaCrossEvents, movingAverage } from '../../utils/marketRiskMa';
+import { findCrossEvents, findCrossPeriodsFromEvents, keepLastConsecutiveCrossEvents, macd, macdZeroAxisFilter, movingAverage } from '../../utils/marketRiskMa';
 
 echarts.use([CanvasRenderer, LineChart, ScatterChart, GridComponent, DataZoomComponent, TooltipComponent, LegendComponent]);
 
@@ -102,6 +103,11 @@ const MarketRiskCurve: React.FC = () => {
     };
   }, [allPts]);
 
+  // MACD(12,26,9) 同样基于完整历史风控原值计算，用于金叉/死叉与阶段涨跌判定
+  const riskMacd = useMemo(() => macd(allPts.map((p) => p.risk)), [allPts]);
+  // 只展示零轴下方的金叉、零轴上方的死叉（DIF 相对 0 判定）
+  const zeroAxisFilter = useMemo(() => macdZeroAxisFilter(riskMacd.dif), [riskMacd]);
+
   const maRows = useMemo(() => {
     if (!pts.length) return [];
     const posByDate = new Map(allPts.map((p, i) => [p.date, i]));
@@ -112,9 +118,12 @@ const MarketRiskCurve: React.FC = () => {
         ma5: idx == null ? null : riskMa.ma5[idx] ?? null,
         ma10: idx == null ? null : riskMa.ma10[idx] ?? null,
         ma20: idx == null ? null : riskMa.ma20[idx] ?? null,
+        dif: idx == null ? null : riskMacd.dif[idx] ?? null,
+        dea: idx == null ? null : riskMacd.dea[idx] ?? null,
+        hist: idx == null ? null : riskMacd.hist[idx] ?? null,
       };
     });
-  }, [pts, allPts, riskMa]);
+  }, [pts, allPts, riskMa, riskMacd]);
 
   // 底部时间滑块的预设窗口（与主图 dataZoom 同口径）；滑块可在此基础上继续拖动缩放
   const maRangeWindow = useMemo(() => {
@@ -129,11 +138,19 @@ const MarketRiskCurve: React.FC = () => {
     return { start: si < 0 ? maRows[0].date : maRows[si].date, end: lastDate };
   }, [maRows, maRange]);
 
-  // 红色背景：相邻金叉买入→死叉卖出（风控原值上穿 MA10 至下穿 MA10）的连续时段
+  // 金叉→死叉标记：MACD 零轴过滤后，连续同向交叉只保留最后一个
+  const maCrossEvents = useMemo(
+    () => keepLastConsecutiveCrossEvents(
+      findCrossEvents(allPts, riskMacd.dif, riskMacd.dea, zeroAxisFilter),
+    ),
+    [allPts, riskMacd, zeroAxisFilter],
+  );
+
+  // 阶段背景直接用同一份标记信号划分，保证阶段涨跌随最新金叉/死叉自动更新
   // 基于完整序列计算，再裁剪到当前可见范围
   const maBackgroundSegments = useMemo(
-    () => findAboveMaPeriods(allPts, riskMa.ma10),
-    [allPts, riskMa],
+    () => findCrossPeriodsFromEvents(allPts, maCrossEvents),
+    [allPts, maCrossEvents],
   );
 
   // 金叉→死叉阶段的阶段涨跌：按阶段首末上证收盘计算；亏损阶段使用绿色背景
@@ -159,11 +176,6 @@ const MarketRiskCurve: React.FC = () => {
         };
       });
   }, [maBackgroundSegments, maRows, allPts]);
-
-  const maCrossEvents = useMemo(
-    () => findMaCrossEvents(allPts, riskMa.ma10),
-    [allPts, riskMa],
-  );
 
   const maVisibleCrossEvents = useMemo(() => {
     if (!maRows.length) return [];
@@ -493,6 +505,10 @@ const MarketRiskCurve: React.FC = () => {
           html += line('MA5', MA5_COLOR, byName.get('MA5'));
           html += line('MA10', MA10_COLOR, byName.get('MA10'));
           html += line('MA20', MA20_COLOR, byName.get('MA20'));
+          if (point?.dif != null && point?.dea != null && point?.hist != null) {
+            const h = point.hist;
+            html += `<div>MACD(12,26,9) <span style="color:#c084fc;font-weight:600">DIF ${point.dif.toFixed(2)}</span> / <span style="color:#38bdf8;font-weight:600">DEA ${point.dea.toFixed(2)}</span> / <span style="color:${h >= 0 ? '#f87171' : '#4ade80'};font-weight:600">柱 ${h >= 0 ? '+' : ''}${h.toFixed(2)}</span> <span style="color:#94a3b8;font-size:11px">· 零轴${point.dif >= 0 ? '上' : '下'}</span></div>`;
+          }
           const sh = byName.get('上证指数');
           const pct = point?.sh_pct;
           const pctHtml = pct != null
@@ -856,7 +872,7 @@ const MarketRiskCurve: React.FC = () => {
                 onClick={() => setMaShowCrosses((v) => !v)}
                 className="flex items-center gap-1 text-[11px]"
                 style={{ color: maShowCrosses ? '#f43f5e' : '#94a3b8' }}
-                title="显示/隐藏金叉买入、死叉卖出标记（默认不展示）"
+                title="显示/隐藏 MACD 金叉、死叉标记（只标零轴下方金叉与零轴上方死叉，连续同向交叉只标最后一个，默认不展示）"
               >
                 <Crosshair className="h-3 w-3" />
                 金叉死叉{maShowCrosses ? ' ✓' : ''}
@@ -865,7 +881,7 @@ const MarketRiskCurve: React.FC = () => {
                 onClick={() => setMaShowPhases((v) => !v)}
                 className="flex items-center gap-1 text-[11px]"
                 style={{ color: maShowPhases ? '#f43f5e' : '#94a3b8' }}
-                title="金叉买入→死叉卖出阶段的上证指数涨跌幅（阶段上涨红、亏损绿背景）"
+                title="MACD 零轴下方金叉→零轴上方死叉阶段的上证指数涨跌幅（按图上显示的折叠后金叉/死叉自动更新，阶段上涨红、亏损绿背景）"
               >
                 <TrendingUp className="h-3 w-3" />
                 阶段涨跌{maShowPhases ? ' ✓' : ''}
@@ -875,7 +891,7 @@ const MarketRiskCurve: React.FC = () => {
           </div>
           <div ref={maContainerRef} className="h-[420px] w-full" />
           <div className="mt-1.5 text-[11px] leading-relaxed text-tertiary-text">
-            风控原值 + MA5 / MA10 / MA20（交易日简单移动平均） · 阶段背景 = 金叉买入至死叉卖出（上证阶段上涨红 / 亏损绿；下穿次日即拉回视为连续；合并后少于 3 个交易日不计） · 金叉=风控原值上穿 MA10 · 死叉=风控原值下穿 MA10 · 金叉/死叉标记默认隐藏，可右上角开启
+            风控原值 + MA5 / MA10 / MA20（交易日简单移动平均，仅作趋势参照） · 阶段背景 = 按图上显示的折叠后金叉/死叉自动划分（金叉买入至死叉卖出，上证阶段上涨红 / 亏损绿；连续同向只取最后一个；下穿次日即拉回视为连续；少于 3 个交易日不计） · 金叉=DIF 上穿 DEA 且 DIF&lt;0 · 死叉=DIF 下穿 DEA 且 DIF&gt;0（零轴上金叉、零轴下死叉不显示） · 金叉/死叉标记默认隐藏，可右上角开启
           </div>
         </Card>
       ) : null}

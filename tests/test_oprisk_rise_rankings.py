@@ -718,3 +718,22 @@ def test_strategy_snapshot_response_adds_current_rising_state(monkeypatch):
     out = market_endpoint._with_current_oprisk_rising(resp)
     assert out.any_board_rising is True
     assert out.rising_boards == ["cyb"]
+
+
+def test_causal_rising_state_is_causal_and_keeps_zigzag_history():
+    # 科创板 2026-10-19~10-28 实际超买占比：10-19 见低 0.16，10-26 回升至 1.62，10-28 回落至 0.49
+    star_oct = [0.49, 0.32, 0.16, 0.32, 0.49, 0.65, 1.13, 1.62, 1.62, 0.49]
+    assert market_endpoint._oprisk_causal_rising(star_oct[:-3]) is True  # 10-23
+    assert market_endpoint._oprisk_causal_rising(star_oct[:-2]) is True  # 10-26
+    assert market_endpoint._oprisk_causal_rising(star_oct[:-1]) is True  # 10-27
+    assert market_endpoint._oprisk_causal_rising(star_oct) is False      # 10-28 回撤 1.13 ≥ 1
+
+    # 持续创新低不应被判成上升
+    assert market_endpoint._oprisk_causal_rising([5.0, 4.0, 3.0, 2.0, 1.0]) is False
+    assert market_endpoint._oprisk_causal_rising([]) is False
+
+    # 历史 zigzag 分段统计口径保持不变：该段仅回升 1.46 pct < 2 pct，仍不确认上升段
+    rise, trend = market_endpoint._oprisk_rank_rise_state([float(v) for v in star_oct])
+    assert rise == []
+    assert trend == 0
+

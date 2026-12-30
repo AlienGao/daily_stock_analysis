@@ -8,6 +8,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 > Release notes are generated from merged PRs and archived here by version. For the published notes, see [GitHub Releases](https://github.com/ZhuLinsen/daily_stock_analysis/releases).
 
 ## [Unreleased]
+- [改进] 机会风险主图新增「历史回测时段 / 因果判断时段」Tab：因果口径按当日综合评分分档：低于80分需连降3个交易日、低于50分只需连降1个交易日（评分未上升即算下降日，持平也计入；每个下降日还须风险值高于前一日；80分及以上不触发；仅用截至当日数据、剔除无指数收盘的休市日残留点）标记风险上升时段，并在风险值曲线上以圆点标注各上升段开始/结束日期（黄点=开始、蓝点=结束，单日段两点重合）；图表背景框、风险上升时段占比、上升段指数/叠加个股累计涨幅及悬停段收益随 Tab 切换，历史回测时段保持原有风险值3日平滑之字转折、升幅≥2pct口径
+- [改进] 机会风险「当前板块上升状态」（`rising_boards / any_board_rising`）改用当日因果判定：相对近 20 个交易日低点已回升 ≥0 pct（期间出现过严格回升）且距该低点以来峰值回撤 <1 pct；当日收盘即可判定、不含未来函数；历史上升段统计与主图背景仍沿用 ≥2 pct 之字分段不变
+- [改进] 公募「机会风险」风控趋势与均线系统的阶段涨跌背景改为由折叠后的金叉/死叉标记同一份事件序列生成（`findCrossPeriodsFromEvents`），随最新金叉/死叉自动更新，保证背景起止与图上标记严格对齐
+- [改进] 公募「机会风险」风控趋势与均线系统的金叉/死叉标记增加连续同向折叠：连续金叉只显示最后一个金叉、连续死叉只显示最后一个死叉；`marketRiskMa.ts` 新增 `keepLastConsecutiveCrossEvents`
+- [改进] 公募「机会风险」风控趋势与均线系统的金叉/死叉标记与阶段背景增加 MACD 零轴过滤：只展示零轴下方金叉（DIF<0 时上穿 DEA）与零轴上方死叉（DIF>0 时下穿 DEA），零轴上金叉与零轴下死叉不显示且不改变持仓阶段；tooltip 的 MACD 行标注「零轴上/下」；`marketRiskMa.ts` 的 `findCrossEvents / findCrossPeriods` 支持可选 `filter` 并新增 `macdZeroAxisFilter`
+- [改进] 公募「机会风险」风控趋势与均线系统的金叉/死叉与阶段涨跌判定由「风控原值上穿/下穿 MA10」切换为「风控原值 MACD(12,26,9) 的 DIF 上穿/下穿 DEA」：MA5/MA10/MA20 保留作趋势参照，tooltip 增加 DIF/DEA/柱展示，阶段背景与标记点仍落在风控原值线上；`marketRiskMa.ts` 新增 `macd` 与通用双序列交叉函数 `findCrossEvents / findCrossPeriods`，旧接口保留兼容
 - [改进] 公募「机会风险」的「市场风控曲线」与「风控趋势与均线系统」右侧上证指数轴取消固定 2500–5000，改为按当前显示区间自动缩放
 - [改进] 公募「机会风险」风控趋势与均线系统图新增金叉/死叉标记：风控原值上穿 MA10 标「金叉买入」，下穿 MA10 标「死叉卖出」，采用参考图式红/绿胶囊标签
 - [改进] 公募「机会风险」市场风控曲线新增 70 警戒参考线（与 20/30/80 及下方均线图参考线一致）

@@ -649,6 +649,7 @@ export type KdjBreadthResponse = {
   market_state: string;
   rating: string;
   score: number;
+  causal_rising?: boolean;
   note: string;
   points: KdjBreadthPoint[];
 };

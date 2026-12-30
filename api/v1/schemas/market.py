@@ -753,6 +753,7 @@ class KdjBreadthResponse(BaseModel):
     market_state: str  # 市场状态（偏热/中性/偏冷）
     rating: str  # 操作评级
     score: int  # 综合评分 0-100
+    causal_rising: bool = False  # 当日因果口径风险上升（近20日低点回升且未回撤≥1pct）
     note: str  # 口径说明
     points: List[KdjBreadthPoint]
 

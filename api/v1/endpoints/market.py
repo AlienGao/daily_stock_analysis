@@ -1759,6 +1759,7 @@ def get_kdj_breadth(
         market_state=market_state,
         rating=rating,
         score=score,
+        causal_rising=_oprisk_causal_rising_from_points(points),
         note=_KDJ_NOTE,
         points=points,
     )
@@ -1918,6 +1919,7 @@ def _board_kdj_breadth_uncached(board: str) -> KdjBreadthResponse:
         market_state=market_state,
         rating=rating,
         score=score,
+        causal_rising=_oprisk_causal_rising_from_points(points),
         note=_KDJ_BOARD_NOTE.format(label=meta["label"], index_name=meta["index_name"]),
         points=points,
     )
@@ -6798,17 +6800,48 @@ def _oprisk_rank_rise_segments(vals: list[float]) -> list[tuple[int, int]]:
     return _oprisk_rank_rise_state(vals)[0]
 
 
+def _oprisk_causal_rising(
+    vals: list[float],
+    lookback: int = 20,
+    pullback_th: float = 1.0,
+) -> bool:
+    """当日因果口径的风险上升状态（只用截至当日的数据，无未来函数）。
+
+    判定：相对近 lookback 个交易日（含当日）低点已回升 ≥0 pct（期间出现过严格回升），
+    且当日相对该低点以来峰值的回撤 < pullback_th pct。
+    当日收盘即可判定，不会随后续行情回溯改写；与历史 zigzag 分段统计解耦。
+    """
+    if not vals:
+        return False
+    i = len(vals) - 1
+    lo = max(0, i - lookback + 1)
+    # 同值时取较晚出现的低点作为本轮回升起点
+    low_idx = min(range(lo, i + 1), key=lambda j: (vals[j], -j))
+    low = vals[low_idx]
+    peak = max(vals[low_idx:i + 1])
+    if peak <= low + 1e-9:  # 尚未发生回升（含持续创新低）
+        return False
+    return vals[i] >= low and (peak - vals[i]) < pullback_th
+
+
+def _oprisk_causal_rising_from_points(points) -> bool:
+    """从 KdjBreadthPoint 序列取当日超买占比，按因果口径判定是否处于风险上升。"""
+    return _oprisk_causal_rising(
+        [float(p.over_pct) for p in points if p.over_pct is not None]
+    )
+
+
 def _oprisk_rising_boards_from_points(
     board_points: dict[str, list[tuple[str, float]]],
 ) -> list[str]:
-    """当前处于上升趋势的板块列表；趋势判定与上升段算法同源。"""
+    """当前处于风险上升状态的板块列表（近 20 日低点回升且未回撤 ≥1 pct 因果判定）。
+
+    历史上升段统计与策略回放仍沿用 _oprisk_rank_rise_state 的之字分段，不受此处影响。
+    """
     rising: list[str] = []
     for board in ("cyb", "star"):
         pts = board_points.get(board) or []
-        if not pts:
-            continue
-        _rise, trend = _oprisk_rank_rise_state([float(value) for _day, value in pts])
-        if trend == 1:
+        if _oprisk_causal_rising([float(value) for _day, value in pts]):
             rising.append(board)
     return rising
 
