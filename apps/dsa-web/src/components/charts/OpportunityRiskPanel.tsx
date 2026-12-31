@@ -35,7 +35,15 @@ import {
   type StockPeriodSeriesResponse,
 } from '../../api/publicFund';
 import { hkStockApi } from '../../api/hkMonitor';
-import { causalScoreDeclineDays, findScoreDeclineSegments } from '../../utils/opportunityRiskSegments';
+import {
+  OPRISK_CAUSAL_WINDOW_DAYS,
+  causalScoreDeclineDays,
+  findCausalMedianEntrySegments,
+  findRiseStartConfirmations,
+  findScoreDeclineSegments,
+  mergeCausalRiseSegments,
+  refineCausalEntryStart,
+} from '../../utils/opportunityRiskSegments';
 import { compareLossRatio, favRowDefaultCmp } from '../../utils/opportunityRiskSort';
 import { normalizeQuery } from '../../utils/normalizeQuery';
 import { matchesPinyinKeyword } from '../../utils/pinyinSearch';
@@ -190,22 +198,60 @@ const smooth3Values = (arr: (number | null)[]): (number | null)[] =>
 const compositeScoreOf = (p: KdjBreadthPoint): number =>
   Math.max(0, Math.min(100, Math.round(50 + ((p.under_pctile_1y ?? 0) - (p.over_pctile_1y ?? 0)) / 2)));
 
-// 因果判断口径的上升段（返回索引基于入参 points）：交易日的综合评分分档连降且风险值同步上升。
-// 无指数收盘的休市日残留点不参与；评分/风险值缺失会打断连续条件。
+// 因果判断口径的上升段（返回索引基于入参 points）：逐日滚动截取一年历史启动点，
+// 风险值低于风险中位数且机会值高于机会值中位数时作为候选起点，再按「下一交易日
+// 评分下降且风险值上升」逐日后移；结束点沿用旧版综合评分分档连降（只按评分，
+// 不要求风险值上升）分段的结束日，不再使用反向中位数条件。
+// 历史启动点按完整点位序列识别（与卡片统计一致），当日状态只在有指数收盘的交易日判断。
 const causalRiseSegsForPoints = (points: KdjBreadthPoint[]): { a: number; b: number }[] => {
   const tradeIdxs: number[] = [];
+  const dates: string[] = [];
+  const risks: number[] = [];
+  const opportunities: number[] = [];
   const scores: (number | null)[] = [];
-  const risks: (number | null)[] = [];
   for (let i = 0; i < points.length; i += 1) {
     const p = points[i];
-    if (p.sh_close == null) continue;
+    if (
+      p.sh_close == null
+      || p.over_pct == null
+      || p.under_pct == null
+    ) continue;
     tradeIdxs.push(i);
+    dates.push(p.date);
+    risks.push(p.over_pct);
+    opportunities.push(p.under_pct);
     scores.push(
       p.over_pctile_1y != null && p.under_pctile_1y != null ? compositeScoreOf(p) : null,
     );
-    risks.push(p.over_pct ?? null);
   }
-  return findScoreDeclineSegments(scores, causalScoreDeclineDays, { riskValues: risks })
+  if (!dates.length) return [];
+  const historicalOver = points.map((p) => p.over_pct);
+  const historicalSmoothed = smooth3Values(historicalOver);
+  const startIndices = findZigzagSegments(historicalSmoothed).rise.map((s) => s.a);
+  const startSamples = findRiseStartConfirmations(historicalSmoothed, startIndices).map(
+    ({ a, confirm }) => ({
+      date: points[a].date,
+      confirmDate: confirm < points.length ? points[confirm].date : '9999-12-31',
+      risk: points[a].over_pct,
+      opportunity: points[a].under_pct,
+    }),
+  );
+  const entrySegments = findCausalMedianEntrySegments({
+    dates,
+    riskValues: risks,
+    opportunityValues: opportunities,
+    startSamples,
+    windowDays: OPRISK_CAUSAL_WINDOW_DAYS,
+  });
+  // 只使用已结束的旧版分段结束日；仍延续到数据末尾的旧段没有确认结束事件。
+  const oldEndIndices = findScoreDeclineSegments(scores, causalScoreDeclineDays)
+    .map((s) => s.b)
+    .filter((b) => b < dates.length - 1);
+  return mergeCausalRiseSegments(
+    entrySegments.map((s) => refineCausalEntryStart(s.a, s.b, risks, scores)),
+    oldEndIndices,
+    dates.length,
+  )
     .map((s) => ({ a: tradeIdxs[s.a], b: tradeIdxs[s.b] }));
 };
 
@@ -376,6 +422,62 @@ const scorePercentileInRange = (
   }
   if (count === 0) return null;
   return Math.round((((below + notAbove) / 2) / count) * 1000) / 10;
+};
+
+type OpriskHistoryStartStats = {
+  count: number;
+  riskMedian: number | null;
+  riskMedianPct: number | null;
+  oppMedian: number | null;
+  oppMedianPct: number | null;
+  scoreMedian: number | null;
+};
+
+// 历史回测上升段起点统计：仅统计启动日落在 [iStart, iEnd] 的段（启动日=平滑后之字低点），
+// 取起点当日风险值/机会值的中位数、这些起点值的综合评分中位数，
+// 及风险/机会起点值在区间全部有效值中的 mid-rank 分位的中位数。
+const opriskHistoryStartStatsForPoints = (
+  points: KdjBreadthPoint[],
+  iStart: number,
+  iEnd: number,
+): OpriskHistoryStartStats | null => {
+  if (!points.length || iStart < 0 || iEnd < iStart) return null;
+  const starts = findZigzagSegments(smooth3Values(points.map((p) => p.over_pct))).rise
+    .filter((s) => s.a >= iStart && s.a <= iEnd);
+  const riskRange = points.slice(iStart, iEnd + 1).map((p) => p.over_pct);
+  const oppRange = points.slice(iStart, iEnd + 1).map((p) => p.under_pct);
+  const riskStarts = starts
+    .map((s) => points[s.a]?.over_pct)
+    .filter((v): v is number => v != null && Number.isFinite(v));
+  const oppStarts = starts
+    .map((s) => points[s.a]?.under_pct)
+    .filter((v): v is number => v != null && Number.isFinite(v));
+  const scoreStarts = starts
+    .map((s) => points[s.a])
+    .filter((p) => p.over_pctile_1y != null && p.under_pctile_1y != null)
+    .map((p) => compositeScoreOf(p));
+  const median = (values: number[]) => {
+    if (!values.length) return null;
+    const sorted = [...values].sort((a, b) => a - b);
+    const mid = Math.floor(sorted.length / 2);
+    return sorted.length % 2 === 1
+      ? sorted[mid]
+      : (sorted[mid - 1] + sorted[mid]) / 2;
+  };
+  const medianPercentile = (values: number[], range: (number | null)[]) => {
+    const percentiles = values
+      .map((v) => scorePercentileInRange(range, v))
+      .filter((v): v is number => v != null);
+    return median(percentiles);
+  };
+  return {
+    count: starts.length,
+    riskMedian: median(riskStarts),
+    riskMedianPct: medianPercentile(riskStarts, riskRange),
+    oppMedian: median(oppStarts),
+    oppMedianPct: medianPercentile(oppStarts, oppRange),
+    scoreMedian: median(scoreStarts),
+  };
 };
 
 // 各板块在窗口内的之字分段（上升段 + 下降段），只随窗口变化，不随个股重复计算
@@ -1171,7 +1273,7 @@ const OpportunityRiskPanel: React.FC<{
   const [legendSelected, setLegendSelected] = useState<Record<string, boolean>>({});
   // 只展示风险上升段（风险下降切换已移除）
   const [segMode] = useState<'rise' | 'fall'>('rise');
-  // 主图背景分段口径：历史回测（之字上升段）/ 因果判断（综合评分分档连降）
+  // 主图背景分段口径：历史回测（之字上升段）/ 因果判断（滚动一年历史启动点中位数门槛）
   const [segmentSource, setSegmentSource] = useState<SegmentSource>('causal');
   // 手动拖动 dataZoom 后的实际显示窗口（按日期保存，切换板块时保持同一时间范围；null=跟随预设 range）
   const [zoomRange, setZoomRange] = useState<{ start: string; end: string } | null>(null);
@@ -1343,14 +1445,17 @@ const OpportunityRiskPanel: React.FC<{
       });
   };
 
-  // 抽屉打开期间切换主图时段口径时，四套策略需重新按当前口径拉取，避免混用旧口径数据
+  // 排行区收起状态也展示四张策略卡片，排行数据完成后即自动按当前口径加载策略业绩；
+  // 评分抽屉打开用于补拉/重试，已按当前口径加载过则直接复用，避免重复请求。
   useEffect(() => {
-    if (!scoreDrawerOpen) return;
-    // 策略数据来自外部接口，需在抽屉打开或口径切换后重新拉取
+    if (opriskRankingsLoading) return;
+    const loadedMode = opriskStrategies?.segment_mode ?? 'history';
+    if (opriskStrategies && loadedMode === scoreSegmentSource) return;
+    // 策略数据来自外部接口，需在口径切换或抽屉打开时重新拉取
     // eslint-disable-next-line react-hooks/set-state-in-effect
     loadOpriskStrategies(scoreSegmentSource);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [scoreDrawerOpen, scoreSegmentSource]);
+  }, [opriskRankingsLoading, scoreSegmentSource, scoreDrawerOpen, opriskStrategies]);
 
   const opriskScoreTopKeys = useMemo(
     () => new Set((
@@ -1454,11 +1559,9 @@ const OpportunityRiskPanel: React.FC<{
   const scoreOf = compositeScoreOf;
 
   // 主图当前时段口径下的风险上升段。
-  // 因果口径按当日综合评分分档：低于80分需连降3日、低于50分需连降1日
-  // （评分未上升即算下降日，持平也计入），80分及以上不触发；
-  // 每个下降日还须当日风险值（超买占比）高于前一日；
-  // 按交易日计算：剔除无指数收盘的休市日残留点后再判断，再映射回主图索引；
-  // 缺少当日综合评分（分位缺失）同样会打断连降，不会被当作 0 分。
+  // 因果口径：起点按每个交易日向前滚动截取一年已确认的历史上升段启动点，
+  // 风险值低于启动点风险中位数且机会值高于启动点机会值中位数；结束沿用旧版
+  // 综合评分分档连降（只看评分，不要求风险值上升）分段的结束日；按交易日计算并映射回主图索引。
   const activeRiseSegs = useMemo(() => {
     const rows = data?.points ?? [];
     if (!rows.length) return [];
@@ -2510,17 +2613,38 @@ const OpportunityRiskPanel: React.FC<{
 
   const last = pts[pts.length - 1] as KdjBreadthPoint | undefined;
   const prev = pts[pts.length - 2] as KdjBreadthPoint | undefined;
+  const historyWindowStart = pts[effStart]?.date;
+  const historyWindowEnd = pts[effEnd]?.date;
   const opriskScoreAlerts = useMemo<OpriskScoreAlert[]>(() => {
     const alerts: OpriskScoreAlert[] = [];
     for (const b of FAV_BOARDS) {
       const boardData = boardSnapshots[b] ?? (b === board ? data : undefined);
-      // 三板块（全市场/创业板/科创板）只在因果口径判定为风险上升时展示提示
-      if (!boardData?.causal_rising) continue;
-      const lastPoint = boardData.points[boardData.points.length - 1];
-      const prevPoint = boardData.points[boardData.points.length - 2];
+      if (!boardData?.points?.length) continue;
+      const boardPoints = boardData.points;
+      const lastPoint = boardPoints[boardPoints.length - 1];
+      const prevPoint = boardPoints[boardPoints.length - 2];
       const riskDelta = lastPoint?.over_pct != null && prevPoint?.over_pct != null
         ? lastPoint.over_pct - prevPoint.over_pct
         : null;
+      let belowRiskAboveOppMedian = false;
+      if (historyWindowStart && historyWindowEnd) {
+        const iStart = boardPoints.findIndex((p) => p.date >= historyWindowStart);
+        let iEnd = -1;
+        for (let i = 0; i < boardPoints.length; i += 1) {
+          if (boardPoints[i].date <= historyWindowEnd) iEnd = i;
+          else break;
+        }
+        const stats = iStart >= 0 && iEnd >= iStart
+          ? opriskHistoryStartStatsForPoints(boardPoints, iStart, iEnd)
+          : null;
+        belowRiskAboveOppMedian = stats?.riskMedian != null && stats.oppMedian != null
+          && lastPoint?.over_pct != null && lastPoint?.under_pct != null
+          && lastPoint.over_pct < stats.riskMedian
+          && lastPoint.under_pct > stats.oppMedian;
+      }
+      // 原有条件（因果口径风险上升）之外，新增「当前风险值低于所选区间历史回测启动点中位数
+      // 且机会值高于该中位数」的并列显示条件；满足任一即进入轮播。
+      if (!boardData.causal_rising && !belowRiskAboveOppMedian) continue;
       alerts.push({
         board: b,
         label: BOARD_META[b].label,
@@ -2530,7 +2654,15 @@ const OpportunityRiskPanel: React.FC<{
       });
     }
     return alerts;
-  }, [boardSnapshots, data, board]);
+  }, [boardSnapshots, data, board, historyWindowStart, historyWindowEnd]);
+  // 风险值/机会值卡片补充：所选区间内历史回测上升段起点的中位数与中位数分位。
+  // 统计始终使用历史回测之字分段，不随「历史回测/因果判断」Tab 改变；
+  // 只统计启动日（低点）落在当前生效区间内的上升段，区间可来自预设范围或手动缩放。
+  const historyStartStats = useMemo(() => {
+    const points = data?.points ?? [];
+    if (!points.length) return null;
+    return opriskHistoryStartStatsForPoints(points, effStart, effEnd);
+  }, [data, effStart, effEnd]);
   const fmtPct = (v: number | null | undefined, digits = 2) => (v == null ? '--' : `${v.toFixed(digits)}%`);
   const chg = (a?: number | null, b?: number | null) => {
     if (a == null || b == null) return null;
@@ -2541,6 +2673,34 @@ const OpportunityRiskPanel: React.FC<{
       </span>
     );
   };
+  const gap = (a?: number | null, b?: number | null) => {
+    if (a == null || b == null) return '--';
+    const d = a - b;
+    return (
+      <span style={{ color: d > 0 ? UP : d < 0 ? DOWN : undefined }}>
+        {d > 0 ? '+' : d < 0 ? '-' : ''}{Math.abs(d).toFixed(2)}pct
+      </span>
+    );
+  };
+  const fmtScore = (v?: number | null) => {
+    if (v == null) return '--';
+    return `${v.toFixed(Number.isInteger(v) ? 0 : 1)}分`;
+  };
+  const gapScore = (a?: number | null, b?: number | null) => {
+    if (a == null || b == null) return '--';
+    const d = a - b;
+    return (
+      <span style={{ color: d > 0 ? UP : d < 0 ? DOWN : undefined }}>
+        {d > 0 ? '+' : d < 0 ? '-' : ''}{fmtScore(Math.abs(d))}
+      </span>
+    );
+  };
+  const historyStatsTitle = historyStartStats
+    ? `所选区间 ${pts[effStart]?.date ?? '--'} ~ ${pts[effEnd]?.date ?? '--'} 内、启动日落在区间内的历史回测上升段共 ${historyStartStats.count} 个；启动点中位数为起点风险值/机会值的中位数，中位数分位为各起点值在区间全部有效值中的 mid-rank 分位的中位数；当前值取最新交易日，差距为当前值减启动点中位数（百分点）。`
+    : '所选区间内暂无历史回测上升段起点';
+  const historyScoreStatsTitle = historyStartStats
+    ? `所选区间 ${pts[effStart]?.date ?? '--'} ~ ${pts[effEnd]?.date ?? '--'} 内、启动日落在区间内的历史回测上升段共 ${historyStartStats.count} 个；历史启动点中位数评分为这些启动日综合评分的中位数（仅统计超买/超卖分位均有效的起点）；当前评分取最新交易日综合评分，差距为当前评分减启动点中位数（分）。`
+    : '所选区间内暂无历史回测上升段起点';
 
   // 策略解读文案
   const overPctile = last?.over_pctile_1y ?? null;
@@ -2581,7 +2741,7 @@ const OpportunityRiskPanel: React.FC<{
       )}
       {data && (
         <>
-          {/* 顶部徽章行：三板块因果口径风险上升提示 */}
+          {/* 顶部徽章行：三板块轮播提示（因果口径风险上升，或风险低于/机会高于所选区间历史启动点中位数） */}
           <div className="mb-2 flex flex-wrap items-center gap-2">
             {opriskScoreAlerts.length > 0 && (
               <div className="min-w-0 flex-1">
@@ -2606,10 +2766,20 @@ const OpportunityRiskPanel: React.FC<{
               value={last?.sh_close?.toFixed(2) ?? '--'}
               valueColor={(last?.sh_pct ?? 0) >= 0 ? UP : DOWN}
               sub={
-                last?.sh_pct == null ? last?.date : (
-                  <span style={{ color: last.sh_pct >= 0 ? UP : DOWN }}>
-                    {last.sh_pct >= 0 ? '▲' : '▼'} 当日 {last.sh_pct >= 0 ? '+' : ''}{last.sh_pct.toFixed(2)}% · {last.date}
-                  </span>
+                (
+                  <div className="space-y-0.5">
+                    <div>
+                      {last?.sh_pct == null ? last?.date : (
+                        <span style={{ color: last.sh_pct >= 0 ? UP : DOWN }}>
+                          {last.sh_pct >= 0 ? '▲' : '▼'} 当日 {last.sh_pct >= 0 ? '+' : ''}{last.sh_pct.toFixed(2)}% · {last.date}
+                        </span>
+                      )}
+                    </div>
+                    <div title={historyScoreStatsTitle} className="space-y-0.5">
+                      <div>历史启动点中位数评分 {fmtScore(historyStartStats?.scoreMedian)}</div>
+                      <div>当前评分距中位数 {gapScore(data?.score, historyStartStats?.scoreMedian)}</div>
+                    </div>
+                  </div>
                 )
               }
             />
@@ -2618,20 +2788,36 @@ const OpportunityRiskPanel: React.FC<{
               value={fmtPct(last?.over_pct)}
               valueColor={RISK_COLOR}
               accent={RISK_COLOR}
-              sub={<>{chg(last?.over_pct, prev?.over_pct) ?? '--'} · 近一年分位 {overPctile == null ? '--' : `${overPctile.toFixed(1)}%`}</>}
+              sub={(
+                <div className="space-y-0.5">
+                  <div>{chg(last?.over_pct, prev?.over_pct) ?? '--'} · 近一年分位 {overPctile == null ? '--' : `${overPctile.toFixed(1)}%`}</div>
+                  <div title={historyStatsTitle} className="space-y-0.5">
+                    <div>历史启动点中位数 {fmtPct(historyStartStats?.riskMedian)} · 中位数分位 {fmtPct(historyStartStats?.riskMedianPct, 1)}</div>
+                    <div>当前值距中位数 {gap(last?.over_pct, historyStartStats?.riskMedian)}</div>
+                  </div>
+                </div>
+              )}
             />
             <StatCard
               label="机会值（超卖占比）"
               value={fmtPct(last?.under_pct)}
               valueColor={OPP_COLOR}
               accent={OPP_COLOR}
-              sub={<>{chg(last?.under_pct, prev?.under_pct) ?? '--'} · 近一年分位 {underPctile == null ? '--' : `${underPctile.toFixed(1)}%`}</>}
+              sub={(
+                <div className="space-y-0.5">
+                  <div>{chg(last?.under_pct, prev?.under_pct) ?? '--'} · 近一年分位 {underPctile == null ? '--' : `${underPctile.toFixed(1)}%`}</div>
+                  <div title={historyStatsTitle} className="space-y-0.5">
+                    <div>历史启动点中位数 {fmtPct(historyStartStats?.oppMedian)} · 中位数分位 {fmtPct(historyStartStats?.oppMedianPct, 1)}</div>
+                    <div>当前值距中位数 {gap(last?.under_pct, historyStartStats?.oppMedian)}</div>
+                  </div>
+                </div>
+              )}
             />
             <StatCard
               label="风险上升时段占比"
               value={riseStats ? `${(riseStats.pct * 100).toFixed(1)}%` : '--'}
               valueColor={RISK_COLOR}
-              sub={`${pts[effStart]?.date ?? '--'} ~ ${pts[effEnd]?.date ?? '--'} · ${segmentSource === 'causal' ? '因果分档连降' : '历史回测'} · ${riseStats?.segCount ?? 0} 个上升段交易日`}
+              sub={`${pts[effStart]?.date ?? '--'} ~ ${pts[effEnd]?.date ?? '--'} · ${segmentSource === 'causal' ? '因果中位数起点·旧版结束' : '历史回测'} · ${riseStats?.segCount ?? 0} 个上升段交易日`}
             />
             <Tooltip
               placement="bottom"
@@ -2788,7 +2974,7 @@ const OpportunityRiskPanel: React.FC<{
                     aria-selected={segmentSource === k}
                     title={k === 'history'
                       ? '历史回测：风险值3日平滑后之字转折，升幅≥2个百分点确认'
-                      : '因果判断：当日综合评分低于80分需连降3个交易日、低于50分需连降1个交易日（评分持平计入下降；每个下降日风险值须上升；80分及以上不触发）'}
+                      : '因果判断：起点=每个交易日向前滚动截取1年历史启动点（仅使用截至当日已确认的数据），风险值低于启动点风险中位数且机会值高于启动点机会值中位数；候选起点再按「下一交易日评分下降且风险值上升」逐日后移；结束沿用旧版综合评分分档连降分段的结束日（只看综合评分，不要求风险值逐日上升）'}
                     onClick={() => setSegmentSource(k)}
                     className={`rounded px-2 py-0.5 ${segmentSource === k ? 'bg-white/15 font-medium text-foreground' : 'text-secondary-text hover:text-foreground'}`}
                   >
@@ -2828,7 +3014,7 @@ const OpportunityRiskPanel: React.FC<{
       {data && (
         <>
           <div className="mt-1 text-[10px] text-tertiary-text">
-            {data.note} · 默认展示 1 年，可切换区间或全量 · {meta.indexName}为右轴 · 曲线经 3 日移动平均平滑显示（悬浮数值为当日真实值） · 金钉=当日综合评分 &gt;80 的交易日（钉在风险曲线上，相邻连续只标评分最高的一日） · 背景框=风险上升时段（上方 Tab 切换：历史回测=风险值3日平滑后之字转折、升幅≥2个百分点确认；因果判断=按当日综合评分分档：低于80分需连降3个交易日、低于50分需连降1个交易日（评分未上升即算下降，持平计入；每个下降日风险值须高于前一日；80分及以上不触发）；段内指数上涨红色、下跌绿色，框顶标注=段内{meta.indexName}涨跌幅{stockOverlay ? '，第二行=该段个股涨跌幅' : ''}）{stockOverlay ? ` · 叠加${stockSeries?.market === 'HK' ? '港股' : '个股'}橙线=以当前展示窗口首个有值日归一化的期间涨跌幅（${stockSeries?.market === 'HK' ? '港股不复权收盘价，休市日沿用前收盘' : 'A 股后复权收盘价'}，右二轴，拖动区间自动重算）` : ''}
+            {data.note} · 默认展示 1 年，可切换区间或全量 · {meta.indexName}为右轴 · 曲线经 3 日移动平均平滑显示（悬浮数值为当日真实值） · 金钉=当日综合评分 &gt;80 的交易日（钉在风险曲线上，相邻连续只标评分最高的一日） · 背景框=风险上升时段（上方 Tab 切换：历史回测=风险值3日平滑后之字转折、升幅≥2个百分点确认；因果判断=起点按每个交易日向前滚动截取1年历史启动点（仅使用截至当日已确认的数据），风险值低于启动点风险中位数且机会值高于启动点机会值中位数，候选起点再按「下一交易日评分下降且风险值上升」逐日后移，结束沿用旧版综合评分分档连降分段的结束日（只看综合评分，不要求风险值逐日上升）；段内指数上涨红色、下跌绿色，框顶标注=段内{meta.indexName}涨跌幅{stockOverlay ? '，第二行=该段个股涨跌幅' : ''}）{stockOverlay ? ` · 叠加${stockSeries?.market === 'HK' ? '港股' : '个股'}橙线=以当前展示窗口首个有值日归一化的期间涨跌幅（${stockSeries?.market === 'HK' ? '港股不复权收盘价，休市日沿用前收盘' : 'A 股后复权收盘价'}，右二轴，拖动区间自动重算）` : ''}
           </div>
           {segmentSource === 'causal' && (
             <div className="mt-1 flex flex-wrap items-center gap-x-3 gap-y-0.5 text-[10px] text-tertiary-text">
@@ -2911,7 +3097,7 @@ const OpportunityRiskPanel: React.FC<{
         <div className="flex flex-col gap-2">
           <div className="text-[11px] leading-4 text-tertiary-text">
             收益口径：{segmentSource === 'causal'
-              ? '因果判断上升段（综合评分分档连降，且每个下降日风险值高于前一日）'
+              ? '因果判断上升段（起点按滚动一年历史启动点风险/机会中位数门槛，结束沿用旧版综合评分分档连降分段结束日）'
               : '历史回测之字上升段（风险值3日平滑后之字转折，升幅≥2pct）'} → 段内首末收盘复利；仅统计上升段，口径与主图「{segmentSource === 'causal' ? '因果判断时段' : '历史回测时段'}」一致。
             期间范围与主图展示区间同步：{pts[effStart]?.date ?? '--'} ~ {pts[effEnd]?.date ?? '--'}，拖动底部滚动条或切换时间范围自动重算。
             <span style={{ color: GOLD }}>★</span> 标记该个股上升段收益最高的板块模式。

@@ -1,0 +1,5 @@
+﻿key,board,board_label,mode,mode_label,segments,valid_segments,latest_cumulative_return_pct,previous_cumulative_return_pct
+cyb-return,cyb,创业板,return,收益榜,28,28,230.825248,268.073390
+cyb-win,cyb,创业板,win_rate,胜率榜,28,28,175.735826,950.313497
+star-return,star,科创板,return,收益榜,29,29,-17.967097,363.419722
+star-win,star,科创板,win_rate,胜率榜,29,29,93.996768,276.337752

@@ -72,6 +72,7 @@ export type PublicFundPortfolioTopResponse = {
   page_size: number;
   sort_by?: string | null;
   sort_order?: string;
+  keyword?: string | null;
   items: PublicFundPortfolioTopItem[];
 };
 
@@ -649,6 +650,7 @@ export type KdjBreadthResponse = {
   market_state: string;
   rating: string;
   score: number;
+  /** 当日是否处于因果上升段（滚动一年启动点中位数起点；结束沿用旧版综合评分分档分段结束日） */
   causal_rising?: boolean;
   note: string;
   points: KdjBreadthPoint[];
@@ -781,7 +783,7 @@ export type OpriskRiseRankingsResponse = {
   snapshot_version?: number;
   score_ranking?: OpriskScoreRankItem[];
   score_ranking_all?: OpriskScoreRankItem[];
-  /** 因果判断口径的评分排行（后端排行快照版本 10 起提供） */
+  /** 因果判断口径的评分排行（后端排行快照版本 10 起提供；版本 11 起用滚动一年启动点中位数起点，版本 12 起结束沿用旧版综合评分分档分段结束日，版本 13 起结束判定不再要求风险值逐日上升） */
   causal_score_ranking?: OpriskScoreRankItem[];
   causal_score_ranking_all?: OpriskScoreRankItem[];
   score_date_a?: string | null;

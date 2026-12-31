@@ -89,6 +89,7 @@ import {
   type HkStockSortField,
   type HkStockSortOrder,
 } from '../utils/hkStockList';
+import { resolveStockSearchMarket } from '../utils/stockMarketSearch';
 import { isAbortedRequest, useRequestGuard } from '../hooks/useRequestGuard';
 import {
   hkStockApi,
@@ -5750,6 +5751,8 @@ const PublicFundPage: React.FC = () => {
   // 个股全量最近拉取时间（用于定时自动刷新 KDJ 评分/评级等最新数据）
   const stocksFetchedAtRef = useRef(0);
   const hkStocksFetchedAtRef = useRef(0);
+  // 搜索自动切换市场：每个关键词只判定一次，避免筛选条件变化后反复切 Tab
+  const lastStockSearchAutoSwitchRef = useRef('');
   const setPageError = useCallback((key: PageErrorKey, message: string | null) => {
     setPageErrors((prev) => {
       if ((prev[key] ?? null) === message) return prev;
@@ -5765,7 +5768,8 @@ const PublicFundPage: React.FC = () => {
   const { begin: beginMargin, isCurrent: isMarginCurrent } = useRequestGuard(view === 'margin');
   const { begin: beginEtf, isCurrent: isEtfCurrent } = useRequestGuard(view === 'etf');
   const isHkStockView = view === 'stocks' && stockMarket === 'hk';
-  const { begin: beginHkStocks, isCurrent: isHkStocksCurrent } = useRequestGuard(isHkStockView);
+  // 港股列表同时用于 A 股页搜索时判断是否应切到港股，因此只要在个股全量页就保持请求有效
+  const { begin: beginHkStocks, isCurrent: isHkStocksCurrent } = useRequestGuard(view === 'stocks');
   // 各风格比值面板最新值的分位（key=面板缓存键 → {近1年分位%, 近3年分位%}），按两者均值升序排列面板
   // 排序弃用全量分位：趋势资产的全量分位被长周期上涨的「起点效应」抬高，短滚动窗口更贴近周期位置
   const [stylePcts, setStylePcts] = useState<Record<string, { p1: number | null; p3: number | null }>>({});
@@ -5874,9 +5878,11 @@ const PublicFundPage: React.FC = () => {
   }, [beginHkStocks, isHkStocksCurrent]);
 
   useEffect(() => {
-    if (isHkStockView) return;
+    // 港股页带搜索词时也查询一次 A 股结果，用于判断「搜到的是 A 股还是港股」并自动切换；
+    // 无搜索词时保持原行为，浏览港股不额外请求 A 股。
+    if (isHkStockView && !keyword.trim()) return;
     void load();
-  }, [load, isHkStockView]);
+  }, [load, isHkStockView, keyword]);
 
   // 个股全量：数据更新（如盘后 KDJ 评分）后自动静默刷新，页面不可见时跳过
   useEffect(() => {
@@ -5895,11 +5901,51 @@ const PublicFundPage: React.FC = () => {
     };
   }, [view, load, isHkStockView]);
 
-  // 个股全量·港股：进入子 Tab 拉取一次港股通成份与最新评分
+  // 个股全量·港股：进入港股子 Tab 拉取一次；A 股页带搜索词时静默预加载，
+  // 供搜索自动切换 A 股/港股时判断匹配。无搜索词时不在 A 股页请求港股列表。
   useEffect(() => {
-    if (!isHkStockView) return;
-    void loadHkStocks();
-  }, [isHkStockView, loadHkStocks]);
+    if (view !== 'stocks') return;
+    if (!isHkStockView && !keyword.trim()) return;
+    if (hkStocks) return;
+    void loadHkStocks(false, !isHkStockView);
+  }, [view, isHkStockView, keyword, hkStocks, loadHkStocks]);
+
+  // 搜索自动切换 A 股 / 港股：当前市场没有匹配、另一市场有匹配时才切换。
+  // 5 位港股代码（含 HK 前缀）与 6 位 A 股代码按明确代码优先，
+  // 同名股票两个市场都有匹配时保留当前市场；每个关键词只判定一次。
+  useEffect(() => {
+    if (view !== 'stocks') {
+      lastStockSearchAutoSwitchRef.current = '';
+      return;
+    }
+    const trimmed = keyword.trim();
+    const kw = trimmed.toLowerCase();
+    if (!kw) {
+      lastStockSearchAutoSwitchRef.current = '';
+      return;
+    }
+    if (lastStockSearchAutoSwitchRef.current === kw) return;
+    if (!hkStocks) return;
+    const aMatches = data && (data.keyword ?? '').toLowerCase() === kw
+      ? data.total_symbols
+      : null;
+    if (aMatches == null) return;
+    const hkMatches = filterHkStockItems(hkStocks.items, trimmed).length;
+    const target = resolveStockSearchMarket({
+      current: stockMarket,
+      query: trimmed,
+      aMatches,
+      hkMatches,
+      hkCodes: new Set(hkStocks.items.map((item) => item.hk_code)),
+    });
+    lastStockSearchAutoSwitchRef.current = kw;
+    if (target) {
+      // 搜索结果驱动的必要副作用：仅在明确命中另一市场时切换一次
+      // eslint-disable-next-line react-hooks/set-state-in-effect
+      setStockMarket(target);
+      setPage(1);
+    }
+  }, [view, stockMarket, keyword, data, hkStocks]);
 
   // 个股全量·港股：与 A 股相同，超过 5 分钟自动静默刷新
   useEffect(() => {

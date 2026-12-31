@@ -386,6 +386,129 @@ describe('机会风险因果口径风险上升提示', () => {
     await waitFor(() => expect(apiMocks.fetchKdjBreadth).toHaveBeenCalled());
     expect(screen.queryByRole('status')).not.toBeInTheDocument();
   });
+
+  it('无因果风险上升时，当前风险低于区间历史启动点中位数且机会高于中位数也会显示轮播', async () => {
+    const triggerAll = makeBreadth('all', [100, 100, 100, 110, 110, 110]);
+    triggerAll.score = 85;
+    triggerAll.causal_rising = false;
+    const over = [10, 10, 10, 15, 15, 5];
+    triggerAll.points.forEach((p, i) => {
+      p.over_pct = over[i];
+      p.under_pct = i === triggerAll.points.length - 1 ? 20 : 1;
+    });
+    apiMocks.fetchKdjBreadth.mockImplementation((board: string) => {
+      if (board === 'all') return Promise.resolve(triggerAll);
+      return Promise.resolve(makeBreadth(board, [200, 200, 200, 250, 250, 250]));
+    });
+
+    render(<OpportunityRiskPanel />);
+
+    const banner = await screen.findByRole('status');
+    expect(banner).toHaveTextContent('全市场 综合评价 85 / 100');
+    expect(banner).not.toHaveTextContent('风险值较上一交易日上升');
+  });
+
+  it('风险低于中位数但机会不高于中位数时不显示轮播（新条件需同时满足）', async () => {
+    const riskOnlyAll = makeBreadth('all', [100, 100, 100, 110, 110, 110]);
+    riskOnlyAll.score = 85;
+    riskOnlyAll.causal_rising = false;
+    const over = [10, 10, 10, 15, 15, 5];
+    riskOnlyAll.points.forEach((p, i) => {
+      p.over_pct = over[i];
+      p.under_pct = 1;
+    });
+    apiMocks.fetchKdjBreadth.mockImplementation((board: string) => (
+      Promise.resolve(board === 'all' ? riskOnlyAll : makeBreadth(board, [200, 200, 200, 250, 250, 250]))
+    ));
+
+    render(<OpportunityRiskPanel />);
+    await waitFor(() => expect(apiMocks.fetchKdjBreadth).toHaveBeenCalled());
+    expect(screen.queryByRole('status')).not.toBeInTheDocument();
+  });
+});
+
+describe('机会风险风险值与机会值卡片历史启动点统计', () => {
+  it('展示所选区间历史回测启动点中位数、中位数分位及当前值距中位数', async () => {
+    apiMocks.fetchKdjBreadth.mockResolvedValue(allResponse);
+
+    render(<OpportunityRiskPanel />);
+    await screen.findByText('上升段指数累计涨幅');
+
+    expect(await screen.findByText('历史启动点中位数 1.00% · 中位数分位 25.0%')).toBeInTheDocument();
+    expect(screen.getByText('历史启动点中位数 1.00% · 中位数分位 50.0%')).toBeInTheDocument();
+    expect(screen.getByText((_, el) => el?.textContent === '当前值距中位数 +3.00pct')).toBeInTheDocument();
+    expect(screen.getByText((_, el) => el?.textContent === '当前值距中位数 0.00pct')).toBeInTheDocument();
+  });
+});
+
+describe('机会风险启动点中位数口径', () => {
+  const MEDIAN_DATES = [
+    '2026-12-01', '2026-12-02', '2026-12-03', '2026-12-04', '2026-12-07',
+    '2026-12-08', '2026-12-09', '2026-12-10', '2026-12-11', '2026-12-14',
+    '2026-12-15', '2026-12-16', '2026-12-17', '2026-12-18', '2026-12-21',
+    '2026-12-22', '2026-12-23', '2026-12-24',
+  ];
+  // 上升段起点为 [0, 7, 13]，对应风险值 [1, 1, 3]：均值 1.67%，中位数 1.00%。
+  const MEDIAN_OVER = [1, 1, 1, 5, 5, 5, 1, 1, 1, 6, 6, 6, 3, 3, 3, 7, 7, 1.2];
+  // 三个起点的综合评分 [20, 90, 90]：评分均值 66.67，评分中位数 90；当前评分 85。
+  const MEDIAN_PERCENTILES = MEDIAN_DATES.map(() => ({ over: 50, under: 50 }));
+  MEDIAN_PERCENTILES[0] = { over: 100, under: 40 };
+  MEDIAN_PERCENTILES[7] = { over: 0, under: 80 };
+  MEDIAN_PERCENTILES[13] = { over: 0, under: 80 };
+  MEDIAN_PERCENTILES[17] = { over: 0, under: 70 };
+
+  const makeMedianFixture = () => {
+    const response = makeBreadth('all', MEDIAN_DATES.map((_, i) => 100 + i));
+    response.points = MEDIAN_DATES.map((date, i) => ({
+      ...makePoint(date, MEDIAN_OVER[i], 100 + i),
+      under_pct: i === MEDIAN_DATES.length - 1 ? 10 : 1,
+      over_pctile_1y: MEDIAN_PERCENTILES[i].over,
+      under_pctile_1y: MEDIAN_PERCENTILES[i].under,
+    }));
+    response.latest_date = MEDIAN_DATES[MEDIAN_DATES.length - 1];
+    response.score = 85;
+    response.causal_rising = false;
+    return response;
+  };
+
+  it('当前风险低于均值但高于中位数时不因新条件显示轮播', async () => {
+    const medianAll = makeMedianFixture();
+    apiMocks.fetchKdjBreadth.mockImplementation((board: string) => (
+      Promise.resolve(
+        board === 'all'
+          ? medianAll
+          : makeBreadth(board, [200, 200, 200, 200, 200, 200]),
+      )
+    ));
+
+    render(<OpportunityRiskPanel />);
+    await screen.findByText('上升段指数累计涨幅');
+    await waitFor(() => expect(apiMocks.fetchKdjBreadth).toHaveBeenCalledWith('star'));
+
+    expect(screen.queryByRole('status')).not.toBeInTheDocument();
+  });
+
+  it('卡片展示启动点中位数与中位数分位，而非启动点均值与平均分位', async () => {
+    apiMocks.fetchKdjBreadth.mockResolvedValue(makeMedianFixture());
+
+    render(<OpportunityRiskPanel />);
+    await screen.findByText('上升段指数累计涨幅');
+
+    expect(await screen.findByText('历史启动点中位数 1.00% · 中位数分位 16.7%')).toBeInTheDocument();
+    expect(screen.getByText('历史启动点中位数 1.00% · 中位数分位 47.2%')).toBeInTheDocument();
+    expect(screen.getByText((_, el) => el?.textContent === '当前值距中位数 +0.20pct')).toBeInTheDocument();
+    expect(screen.getByText((_, el) => el?.textContent === '当前值距中位数 +9.00pct')).toBeInTheDocument();
+  });
+
+  it('指数卡展示历史启动点中位数评分与当前评分差距', async () => {
+    apiMocks.fetchKdjBreadth.mockResolvedValue(makeMedianFixture());
+
+    render(<OpportunityRiskPanel />);
+    await screen.findByText('上升段指数累计涨幅');
+
+    expect(await screen.findByText('历史启动点中位数评分 90分')).toBeInTheDocument();
+    expect(screen.getByText((_, el) => el?.textContent === '当前评分距中位数 -5分')).toBeInTheDocument();
+  });
 });
 
 describe('机会风险个股评分排行抽屉', () => {
@@ -949,6 +1072,9 @@ describe('机会风险个股评分排行顶部策略卡片', () => {
 
     render(<OpportunityRiskPanel />);
     await screen.findByText('上升段指数累计涨幅');
+    // 收起状态下四张策略卡片也展示完整数据，不需要先打开评分抽屉。
+    expect(apiMocks.fetchOpriskStrategySummaries).toHaveBeenCalledWith('history');
+    expect(await screen.findByText('+44.00%')).toBeInTheDocument();
     fireEvent.click(screen.getByTitle('个股评分排行'));
     const drawer = (await screen.findByText('个股评分排行（较上一交易日）'))
       .closest('.ant-drawer') as HTMLElement | null;
@@ -1824,20 +1950,18 @@ describe('上升段累计收益排行展开收起', () => {
 describe('机会风险主图时段口径切换', () => {
   const SEG_DATES = [
     '2026-12-18', '2026-12-21', '2026-12-22', '2026-12-23',
-    '2026-12-24', '2026-12-25', '2026-12-28',
+    '2026-12-24', '2026-12-25', '2026-12-28', '2026-12-29', '2026-12-30',
   ];
-  const SEG_OVER_PCT = [1, 2, 3, 4, 5, 6, 7];
-  const SEG_CLOSES = [100, 100, 100, 110, 120, 130, 140];
-  // 风险值逐日上升；综合评分依次为 80,70,60,50,40,30,50：
-  // 12-23 满足3日档连降，随后进入 <50 的1日档并延续至 12-25
+  const SEG_OVER_PCT = [2, 2, 2, 8, 8, 8, 1, 2, 3];
+  const SEG_UNDER_PCT = [2, 2, 2, 5, 5, 5, 4, 4, 6];
+  const SEG_CLOSES = [100, 100, 100, 110, 120, 130, 140, 150, 160];
+  // 历史上升段起点为 0（风险值 2、机会值 2）；12-28 起风险值 1<2 且机会值 >2，
+  // 12-29 评分下降且风险值上升，启动点无需后移；因果上升段为 12-28 ~ 12-30；
+  // 历史回测上升段为 12-18 ~ 12-24。
   const SEG_PERCENTILES = [
-    { over: 40, under: 100 },
-    { over: 60, under: 100 },
-    { over: 80, under: 100 },
-    { over: 100, under: 100 },
-    { over: 60, under: 40 },
-    { over: 70, under: 30 },
-    { over: 50, under: 50 },
+    { over: 0, under: 100 }, { over: 0, under: 100 }, { over: 0, under: 100 },
+    { over: 0, under: 100 }, { over: 0, under: 100 }, { over: 0, under: 100 },
+    { over: 50, under: 50 }, { over: 70, under: 30 }, { over: 90, under: 10 },
   ];
 
   const segmentResponse: KdjBreadthResponse = {
@@ -1850,7 +1974,7 @@ describe('机会风险主图时段口径切换', () => {
     points: SEG_DATES.map((date, i) => ({
       date,
       over_pct: SEG_OVER_PCT[i],
-      under_pct: 1,
+      under_pct: SEG_UNDER_PCT[i],
       over_pctile_1y: SEG_PERCENTILES[i].over,
       under_pctile_1y: SEG_PERCENTILES[i].under,
       over_n: 1,
@@ -1891,33 +2015,34 @@ describe('机会风险主图时段口径切换', () => {
 
   const statCardText = (label: string) => screen.getByText(label).parentElement?.textContent ?? '';
 
-  it('默认因果判断时段；切到历史回测再切回时按评分分档连降更新背景框与统计卡', async () => {
+  it('默认因果判断时段；切到历史回测再切回时按新中位数起点与旧版结束事件更新背景框与统计卡', async () => {
     apiMocks.fetchKdjBreadth.mockResolvedValue(segmentResponse);
     render(<OpportunityRiskPanel />);
 
     const historyTab = await screen.findByRole('tab', { name: '历史回测时段' });
     const causalTab = screen.getByRole('tab', { name: '因果判断时段' });
     expect(causalTab).toHaveAttribute('aria-selected', 'true');
+    expect(causalTab).toHaveAttribute('title', expect.stringContaining('向前滚动截取1年'));
     expect(historyTab).toHaveAttribute('aria-selected', 'false');
 
     await waitFor(() => {
       const areas = lastRiskAreas();
       expect(areas).toHaveLength(1);
-      expect(areas[0][0].xAxis).toBe('2026-12-23');
-      expect(areas[0][0].label?.formatter).toBe('+18.2%');
-      expect(areas[0][1].xAxis).toBe('2026-12-25');
+      expect(areas[0][0].xAxis).toBe('2026-12-28');
+      expect(areas[0][0].label?.formatter).toBe('+14.3%');
+      expect(areas[0][1].xAxis).toBe('2026-12-30');
     });
-    expect(screen.getByText('+18.18%')).toBeInTheDocument();
-    expect(statCardText('风险上升时段占比')).toContain('42.9%');
-    expect(statCardText('风险上升时段占比')).toContain('因果分档连降');
+    expect(screen.getByText('+14.29%')).toBeInTheDocument();
+    expect(statCardText('风险上升时段占比')).toContain('33.3%');
+    expect(statCardText('风险上升时段占比')).toContain('因果中位数起点·旧版结束');
     await waitFor(() => {
       const series = lastSeries();
       const starts = series.find((s) => s.name === '因果上升段开始');
       const ends = series.find((s) => s.name === '因果上升段结束');
       expect(starts?.type).toBe('scatter');
       expect(ends?.type).toBe('scatter');
-      expect(starts?.data).toEqual([{ name: '因果上升段开始', value: ['2026-12-23', 4] }]);
-      expect(ends?.data).toEqual([{ name: '因果上升段结束', value: ['2026-12-25', 6] }]);
+      expect(starts?.data).toEqual([{ name: '因果上升段开始', value: ['2026-12-28', 11 / 3] }]);
+      expect(ends?.data).toEqual([{ name: '因果上升段结束', value: ['2026-12-30', 3] }]);
     });
 
     fireEvent.click(historyTab);
@@ -1926,12 +2051,13 @@ describe('机会风险主图时段口径切换', () => {
       const areas = lastRiskAreas();
       expect(areas).toHaveLength(1);
       expect(areas[0][0].xAxis).toBe('2026-12-18');
-      expect(areas[0][1].xAxis).toBe('2026-12-28');
+      expect(areas[0][0].label?.formatter).toBe('+20.0%');
+      expect(areas[0][1].xAxis).toBe('2026-12-24');
     });
     expect(historyTab).toHaveAttribute('aria-selected', 'true');
     expect(causalTab).toHaveAttribute('aria-selected', 'false');
-    expect(screen.getByText('+40.00%')).toBeInTheDocument();
-    expect(statCardText('风险上升时段占比')).toContain('100.0%');
+    expect(screen.getByText('+20.00%')).toBeInTheDocument();
+    expect(statCardText('风险上升时段占比')).toContain('55.6%');
     expect(statCardText('风险上升时段占比')).toContain('历史回测');
     expect(lastSeries().some((s) => s.name === '因果上升段开始' || s.name === '因果上升段结束')).toBe(false);
 
@@ -1939,12 +2065,54 @@ describe('机会风险主图时段口径切换', () => {
 
     await waitFor(() => {
       const areas = lastRiskAreas();
-      expect(areas[0][0].xAxis).toBe('2026-12-23');
-      expect(areas[0][0].label?.formatter).toBe('+18.2%');
-      expect(areas[0][1].xAxis).toBe('2026-12-25');
+      expect(areas[0][0].xAxis).toBe('2026-12-28');
+      expect(areas[0][0].label?.formatter).toBe('+14.3%');
+      expect(areas[0][1].xAxis).toBe('2026-12-30');
     });
     expect(causalTab).toHaveAttribute('aria-selected', 'true');
-    expect(screen.getByText('+18.18%')).toBeInTheDocument();
+    expect(screen.getByText('+14.29%')).toBeInTheDocument();
+  });
+
+  it('综合评分继续下降时，风险值回落也不结束，直到旧版评分分档分段的结束日', async () => {
+    const HYBRID_DATES = Array.from(
+      { length: 11 },
+      (_, i) => `2026-12-${String(i + 1).padStart(2, '0')}`,
+    );
+    const HYBRID_OVER = [2, 2, 2, 8, 8, 8, 1, 1.5, 2.5, 2, 2.5];
+    const HYBRID_UNDER = [2, 2, 2, 5, 5, 5, 4, 4, 4, 4, 4];
+    const percentiles: Array<{ over: number; under: number }> = Array.from(
+      { length: 11 },
+      () => ({ over: 0, under: 80 }),
+    );
+    percentiles[7] = { over: 0, under: 20 };
+    percentiles[8] = { over: 80, under: 60 };
+    percentiles[9] = { over: 80, under: 40 };
+    const hybridResponse: KdjBreadthResponse = {
+      ...makeBreadth('all', HYBRID_OVER.map((_, i) => 100 + i)),
+      latest_date: HYBRID_DATES[10],
+      points: HYBRID_OVER.map((over, i) => ({
+        ...makePoint(HYBRID_DATES[i], over, 100 + i),
+        under_pct: HYBRID_UNDER[i],
+        over_pctile_1y: percentiles[i].over,
+        under_pctile_1y: percentiles[i].under,
+      })),
+    };
+    apiMocks.fetchKdjBreadth.mockResolvedValue(hybridResponse);
+
+    render(<OpportunityRiskPanel />);
+    await screen.findByText('上升段指数累计涨幅');
+
+    // 新起点条件在 12-07 ~ 12-08 连续满足；12-09 风险值 2.50 高于起点中位数 2，
+    // 但综合评分 40 ≤ 60 仍未上升；12-10 风险值回落到 2.00，评分 30 ≤ 40，
+    // 旧版仅按评分的分段到 12-10 才结束。
+    await waitFor(() => {
+      const areas = lastRiskAreas();
+      expect(areas).toHaveLength(1);
+      expect(areas[0][0].xAxis).toBe('2026-12-07');
+      expect(areas[0][1].xAxis).toBe('2026-12-10');
+    });
+    expect(statCardText('风险上升时段占比')).toContain('36.4%');
+    expect(statCardText('风险上升时段占比')).toContain('因果中位数起点·旧版结束');
   });
 
   it('切换时段口径时上升段累计收益排行展示对应结果', async () => {
@@ -2008,7 +2176,7 @@ describe('机会风险主图时段口径切换', () => {
         code,
         name: '贵州茅台',
         market,
-        points: [10, 10, 10, 12, 11, 10, 14].map((close, i) => ({
+        points: [10, 10, 10, 12, 11, 10, 12, 11, 10].map((close, i) => ({
           date: SEG_DATES[i],
           close,
         })),
@@ -2035,7 +2203,7 @@ describe('机会风险主图时段口径切换', () => {
 
     await waitFor(() => {
       const row = getFavRow();
-      expect(within(row).getAllByText('+40.00%')).toHaveLength(3);
+      expect(within(row).getAllByText('+10.00%')).toHaveLength(3);
       expect(row).toHaveTextContent('0 / 3 时段');
     });
   });

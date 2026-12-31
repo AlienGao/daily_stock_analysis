@@ -1,0 +1,14 @@
+﻿metric,value
+window_start,2021-12-30
+window_end,2026-12-30
+trading_days,1217
+ending_equity,2.937842256006078
+total_return_pct,193.78422560060778
+cagr_5y_pct,24.05254961636183
+annualized_252d_pct,25.02381381355754
+max_drawdown_pct,-33.62419722623142
+sharpe,0.9276426682548592
+average_exposure_pct,29.162852662792904
+rebalance_dates,69
+segments_cyb,28
+segments_star,29

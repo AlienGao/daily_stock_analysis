@@ -753,7 +753,7 @@ class KdjBreadthResponse(BaseModel):
     market_state: str  # 市场状态（偏热/中性/偏冷）
     rating: str  # 操作评级
     score: int  # 综合评分 0-100
-    causal_rising: bool = False  # 当日因果口径风险上升（近20日低点回升且未回撤≥1pct）
+    causal_rising: bool = False  # 当日处于因果上升段（滚动一年启动点中位数起点；旧版评分分档分段结束日）
     note: str  # 口径说明
     points: List[KdjBreadthPoint]
 
@@ -1142,9 +1142,9 @@ class OpriskRiseRankingsResponse(BaseModel):
     boards: List[OpriskRankBoard] = []
     causal_boards: List[OpriskRankBoard] = Field(
         default=[],
-        description="因果判断口径的上升段排行（与 boards 同结构，使用当前综合评分分档/风险值上升规则重算）",
+        description="因果判断口径的上升段排行（与 boards 同结构，起点按滚动一年历史启动点风险/机会中位数门槛，结束沿用旧版综合评分分档分段结束日）",
     )
-    snapshot_version: int = Field(1, description="快照结构版本；5 起排行项携带当前技术评分，6 起携带趋势/机会/过热分项，7 起全量评分排行携带上一交易日评分与变化，8 起包含因果判断排行，9 起因果判断排行项携带当前技术评分，10 起包含因果判断口径评分排行")
+    snapshot_version: int = Field(1, description="快照结构版本；5 起排行项携带当前技术评分，6 起携带趋势/机会/过热分项，7 起全量评分排行携带上一交易日评分与变化，8 起包含因果判断排行，9 起因果判断排行项携带当前技术评分，10 起包含因果判断口径评分排行，11 起因果判断改用滚动一年历史启动点中位数门槛，12 起因果判断结束点沿用旧版综合评分分档分段结束日，13 起结束判定只按综合评分分档、不要求风险值逐日上升")
     score_ranking: List[OpriskScoreRankItem] = Field(
         default=[], description="评分榜入选：候选池为收益榜 + 胜率榜全部个股，A 股前 5 + 港股前 3（用于评分榜标记）"
     )
@@ -1234,7 +1234,7 @@ class OpriskStrategySummariesResponse(BaseModel):
     )
     snapshot_version: int = Field(
         1,
-        description="策略快照结构版本；2 起以非负收益策略乘积合计计算 weight_pct，3 起区分历史/因果口径",
+        description="策略快照结构版本；2 起以非负收益策略乘积合计计算 weight_pct，3 起区分历史/因果口径，4 起因果判断改用滚动一年历史启动点中位数门槛，5 起结束点沿用旧版综合评分分档分段结束日，6 起结束判定只按综合评分分档、不要求风险值逐日上升",
     )
     any_board_rising: bool = Field(
         False,

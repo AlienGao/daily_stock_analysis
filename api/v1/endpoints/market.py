@@ -6486,7 +6486,9 @@ def get_top_movers(
 
     history：board 对应的超买占比曲线（all=market_kdj_daily，cyb/star=板块成分股实时计算
     带 30 分钟缓存）→ 3 日居中平滑 → 之字转折分段（≥2pct）；
-    causal：综合评分分档未上升（含持平）且每个下降日风险值上升；
+    causal：起点为每个交易日向前滚动截取1年历史启动点（仅用截至当日已确认的数据），
+    风险值低于启动点风险中位数且机会值高于启动点机会值中位数；候选起点再按「下一交易日
+    评分下降且风险值上升」逐日后移；结束沿用旧版综合评分分档连降分段的结束日；
     两者均裁剪到窗口 → 段内首末有值收盘复利。A 股与港股通使用同一组分段。
     """
     try:
@@ -6717,14 +6719,15 @@ _OPRISK_RANK_CACHE: dict = {}
 _OPRISK_RANK_CACHE_TTL = 1800
 _OPRISK_RANK_LOCK = threading.Lock()
 _OPRISK_RANK_SNAPSHOT_TABLE = "market_oprisk_rise_rank"
-_OPRISK_RANK_SNAPSHOT_VERSION = 10
+_OPRISK_RANK_SNAPSHOT_VERSION = 14
 _OPRISK_BOARD_SNAPSHOT_TABLE = "market_oprisk_board_snapshot"
 _OPRISK_SCORE_HISTORY_TABLE = "market_oprisk_score_history"
 _OPRISK_SCORE_HISTORY_LOCK = threading.Lock()
 _OPRISK_STRATEGY_SNAPSHOT_TABLE = "market_oprisk_strategy_summary"
 _OPRISK_STRATEGY_SNAPSHOT_TABLE_CAUSAL = "market_oprisk_strategy_summary_causal"
-_OPRISK_STRATEGY_SNAPSHOT_VERSION = 3
+_OPRISK_STRATEGY_SNAPSHOT_VERSION = 7
 _OPRISK_STRATEGY_LOCK = threading.Lock()
+_OPRISK_CAUSAL_WINDOW_DAYS = 366
 _OPRISK_STRATEGIES: tuple[tuple[str, str, str, str, str], ...] = (
     ("cyb-return", "cyb", "创业板", "return", "收益榜"),
     ("cyb-win", "cyb", "创业板", "win_rate", "胜率榜"),
@@ -6744,8 +6747,8 @@ def _normalize_oprisk_segment_mode(segment_mode: Optional[str]) -> str:
     return mode
 
 
-def _oprisk_rank_rise_state(vals: list[float]) -> tuple[list[tuple[int, int]], int]:
-    """3 日居中平滑 + 之字转折分段；返回 (上升段索引, 当前趋势 1/0/-1)。"""
+def _oprisk_smooth3_values(vals: list[float]) -> list[float]:
+    """3 日居中平滑；末尾两点没有完整居中窗口，保留真实值。"""
     sm: list[float] = []
     for i, v in enumerate(vals):
         if i >= len(vals) - 2:
@@ -6753,6 +6756,12 @@ def _oprisk_rank_rise_state(vals: list[float]) -> tuple[list[tuple[int, int]], i
             continue
         win = [x for x in (vals[i - 1] if i > 0 else None, v, vals[i + 1]) if x is not None]
         sm.append(sum(win) / len(win) if win else v)
+    return sm
+
+
+def _oprisk_rank_rise_state(vals: list[float]) -> tuple[list[tuple[int, int]], int]:
+    """3 日居中平滑 + 之字转折分段；返回 (上升段索引, 当前趋势 1/0/-1)。"""
+    sm = _oprisk_smooth3_values(vals)
 
     zig: list[tuple[int, str]] = []
     trend = 0
@@ -6805,16 +6814,16 @@ def _oprisk_causal_score(
 
 def _oprisk_causal_rank_rise_segments(
     scores: list[Optional[int]],
-    risks: list[Optional[float]],
 ) -> list[tuple[int, int]]:
-    """因果判断口径的上升段索引（与前端图表口径一致）。
+    """旧版综合评分分档连降分段；新规则只沿用其结束日作为因果上升段终点。
 
     - 当日评分 < 50：连续 1 个未上升日即可确认；< 80：连续 3 日；
-      80 及以上不触发；评分 < 20 不额外排除。
-    - 每个下降日要求评分未上升（含持平）且风险值严格高于前一日。
-    - 缺失评分或风险值视为不满足。
+      80 及以上不触发。
+    - 每个下降日只要求评分未上升（含持平），不再要求风险值高于前一日；
+      综合评分继续下降时，即使风险值回落也仍属于上升段。
+    - 缺失评分视为不满足。
     """
-    if not scores or len(scores) != len(risks):
+    if not scores:
         return []
     n = len(scores)
     state = [False] * n
@@ -6831,11 +6840,9 @@ def _oprisk_causal_rank_rise_segments(
                 ok = False
                 break
             cur_score, prev_score = scores[j], scores[j - 1]
-            cur_risk, prev_risk = risks[j], risks[j - 1]
             if (
                 cur_score is None or prev_score is None
-                or cur_risk is None or prev_risk is None
-                or not (cur_score <= prev_score and cur_risk > prev_risk)
+                or not (cur_score <= prev_score)
             ):
                 ok = False
                 break
@@ -6855,7 +6862,7 @@ def _oprisk_causal_rank_rise_segments(
 
 
 def _oprisk_rolling_pctile_1y(values: list[Optional[float]]) -> list[Optional[float]]:
-    """近 250 个交易日滚动分位（含当日），与 KDJ breadth 接口同口径。"""
+    """近 250 个交易日滚动分位（含当日），用于旧版综合评分计算。"""
     import bisect as _bisect
 
     out: list[Optional[float]] = [None] * len(values)
@@ -6874,84 +6881,282 @@ def _oprisk_rolling_pctile_1y(values: list[Optional[float]]) -> list[Optional[fl
     return out
 
 
+def _oprisk_median(values: list[float]) -> Optional[float]:
+    """中位数：偶数个取中间两数均值，空列表返回 None。"""
+    if not values:
+        return None
+    ordered = sorted(values)
+    mid = len(ordered) // 2
+    if len(ordered) % 2 == 1:
+        return ordered[mid]
+    return (ordered[mid - 1] + ordered[mid]) / 2.0
+
+
+def _oprisk_causal_median_states(
+    dates: list[str],
+    risks: list[Optional[float]],
+    opportunities: list[Optional[float]],
+    start_samples: list[tuple[str, str, Optional[float], Optional[float]]],
+    *,
+    window_days: int = _OPRISK_CAUSAL_WINDOW_DAYS,
+) -> list[bool]:
+    """逐日计算滚动一年启动点中位数门槛下的因果上升状态。
+
+    start_samples 为 (启动日, 确认日, 启动日风险值, 启动日机会值)；仅确认日不晚于
+    当日的起点可用。起点落在 [当日 - window_days, 当日] 内；风险值低于风险中位数
+    且机会值高于机会值中位数时状态为 True，缺失值或窗口内无起点视为 False。
+    """
+    n = len(dates)
+    if (
+        not n
+        or len(risks) != n
+        or len(opportunities) != n
+        or window_days <= 0
+    ):
+        return []
+    states = [False] * n
+    for i, day in enumerate(dates):
+        cutoff = (date.fromisoformat(day) - timedelta(days=window_days)).isoformat()
+        risk_starts: list[float] = []
+        opportunity_starts: list[float] = []
+        for start_date, confirm_date, start_risk, start_opportunity in start_samples:
+            if confirm_date > day or start_date < cutoff:
+                continue
+            if start_risk is not None:
+                risk_starts.append(float(start_risk))
+            if start_opportunity is not None:
+                opportunity_starts.append(float(start_opportunity))
+        risk_median = _oprisk_median(risk_starts)
+        opportunity_median = _oprisk_median(opportunity_starts)
+        risk = risks[i]
+        opportunity = opportunities[i]
+        states[i] = (
+            risk_median is not None
+            and opportunity_median is not None
+            and risk is not None
+            and opportunity is not None
+            and float(risk) < risk_median
+            and float(opportunity) > opportunity_median
+        )
+    return states
+
+
+def _oprisk_causal_median_entry_segments(
+    dates: list[str],
+    over: list[float],
+    under: list[float],
+    *,
+    history_dates: Optional[list[str]] = None,
+    history_over: Optional[list[float]] = None,
+    history_under: Optional[list[Optional[float]]] = None,
+    window_days: int = _OPRISK_CAUSAL_WINDOW_DAYS,
+) -> list[tuple[int, int]]:
+    """新起点条件连续满足的区段（只用于提取上升段起点）。
+
+    历史启动点仍按 3 日居中平滑后的之字上升段低点识别；起点只有在平滑值较
+    起点上涨 ≥2pct 的确认日之后才进入滚动中位数，避免使用尚未确认的起点。
+    可传入单独的 history_* 完整历史序列识别启动点（与卡片口径一致），再用
+    dates/over/under 序列判断当日状态；未传入时两组序列相同。
+    """
+    if not dates or len(over) != len(dates) or len(under) != len(dates):
+        return []
+    history_dates = history_dates if history_dates is not None else dates
+    history_over = history_over if history_over is not None else over
+    history_under = history_under if history_under is not None else under
+    if (
+        len(history_dates) != len(history_over)
+        or len(history_dates) != len(history_under)
+    ):
+        return []
+    smoothed = _oprisk_smooth3_values(history_over)
+    start_samples: list[tuple[str, str, Optional[float], Optional[float]]] = []
+    for a, _b in _oprisk_rank_rise_segments(history_over):
+        confirm = len(history_over)
+        base = smoothed[a]
+        for j in range(a + 1, len(smoothed)):
+            if smoothed[j] - base >= 2:
+                confirm = j
+                break
+        start_samples.append((
+            history_dates[a],
+            history_dates[confirm] if confirm < len(history_dates) else "9999-12-31",
+            history_over[a],
+            history_under[a],
+        ))
+    states = _oprisk_causal_median_states(
+        dates, over, under, start_samples, window_days=window_days,
+    )
+
+    segments: list[tuple[int, int]] = []
+    start = -1
+    for i, active in enumerate(states):
+        if active and start < 0:
+            start = i
+        if not active and start >= 0:
+            segments.append((start, i - 1))
+            start = -1
+    if start >= 0:
+        segments.append((start, len(states) - 1))
+    return segments
+
+
+def _oprisk_merge_causal_rise_segments(
+    start_indices: list[int],
+    exit_indices: list[int],
+    n: int,
+) -> list[tuple[int, int]]:
+    """新起点 + 旧版结束事件合并：起点后遇到旧版分段结束日即在当日结束。"""
+    if n <= 0:
+        return []
+    starts = {i for i in start_indices if 0 <= i < n}
+    exits = {i for i in exit_indices if 0 <= i < n}
+    segments: list[tuple[int, int]] = []
+    active = False
+    start = -1
+    for i in range(n):
+        if not active and i in starts:
+            active = True
+            start = i
+        if active and i in exits:
+            segments.append((start, i))
+            active = False
+    if active:
+        segments.append((start, n - 1))
+    return segments
+
+
+def _oprisk_refine_causal_entry_start(
+    start: int,
+    end: int,
+    over: list[float],
+    scores: list[Optional[int]],
+) -> int:
+    """在已满足中位数门槛的候选启动点基础上，逐日后移启动点。
+
+    若下一个交易日「综合评分不是下降（上升或不变）」或「风险值不是上升（下降或不变）」，
+    则启动点往后移一交易日并重新检查；直到下一交易日评分严格下降且风险值严格上升，
+    或候选启动点已到中位数条件区间的最后一日为止。只使用当日与次日数据，不含未来函数。
+    """
+    k = start
+    while k < end and k + 1 < len(over):
+        cur_score = scores[k] if k < len(scores) else None
+        next_score = scores[k + 1] if k + 1 < len(scores) else None
+        if (
+            cur_score is not None and next_score is not None
+            and next_score < cur_score
+            and float(over[k + 1]) > float(over[k])
+        ):
+            break
+        k += 1
+    return k
+
+
+def _oprisk_causal_rise_segments(
+    dates: list[str],
+    over: list[float],
+    under: list[float],
+    scores: list[Optional[int]],
+    *,
+    history_dates: Optional[list[str]] = None,
+    history_over: Optional[list[float]] = None,
+    history_under: Optional[list[Optional[float]]] = None,
+    window_days: int = _OPRISK_CAUSAL_WINDOW_DAYS,
+) -> list[tuple[int, int]]:
+    """因果上升段：新中位数条件给出候选起点并按次日评分/风险值后移，旧版评分分档分段给出结束事件。"""
+    n = len(dates)
+    if not n or len(over) != n or len(under) != n:
+        return []
+    entry = _oprisk_causal_median_entry_segments(
+        dates,
+        over,
+        under,
+        history_dates=history_dates,
+        history_over=history_over,
+        history_under=history_under,
+        window_days=window_days,
+    )
+    starts = [
+        _oprisk_refine_causal_entry_start(a, b, over, scores)
+        for a, b in entry
+    ]
+    old_runs = _oprisk_causal_rank_rise_segments(scores) if len(scores) == n else []
+    # 仍延续到数据末尾的旧段没有确认结束事件。
+    exits = [b for _a, b in old_runs if b < n - 1]
+    return _oprisk_merge_causal_rise_segments(
+        starts,
+        exits,
+        n,
+    )
+
+
 def _oprisk_causal_all_series(
     rows: list[Any],
 ) -> tuple[list[str], list[tuple[int, int]]]:
-    """全市场 KDJ breadth 行（date, over_pct, under_pct）→ 因果上升段。"""
-    dates = [str(r[0]) for r in rows]
-    over = [float(r[1]) if r[1] is not None else None for r in rows]
-    under = [float(r[2]) if r[2] is not None else None for r in rows]
+    """全市场 KDJ breadth 行 → 滚动一年启动点中位数门槛的因果上升段。"""
+    valid = [
+        (str(r[0]), round(float(r[1]), 2), round(float(r[2]), 2))
+        for r in rows if r[1] is not None and r[2] is not None
+    ]
+    dates = [r[0] for r in valid]
+    over = [r[1] for r in valid]
+    under = [r[2] for r in valid]
     over_pctile = _oprisk_rolling_pctile_1y(over)
     under_pctile = _oprisk_rolling_pctile_1y(under)
     scores = [
         _oprisk_causal_score(over_pctile[i], under_pctile[i])
-        for i in range(len(rows))
+        for i in range(len(valid))
     ]
-    risks = [round(v, 2) if v is not None else None for v in over]
-    return dates, _oprisk_causal_rank_rise_segments(scores, risks)
+    return dates, _oprisk_causal_rise_segments(dates, over, under, scores)
 
 
 def _oprisk_causal_points_series(
     points: list[KdjBreadthPoint],
 ) -> tuple[list[str], list[tuple[int, int]]]:
-    """板块 breadth 点（创业板/科创板）→ 因果上升段；无指数收盘的休市残留点不参与。"""
-    trade_points = [p for p in points if p.sh_close is not None]
+    """板块 breadth 点 → 因果上升段。
+
+    历史启动点使用完整点位序列（与卡片统计一致）；当日状态只在有指数收盘的
+    交易日判断，休市残留点和缺失值不参与当日状态。
+    """
+    history_points = [p for p in points if p.over_pct is not None]
+    trade_points = [
+        p for p in points
+        if p.sh_close is not None and p.over_pct is not None and p.under_pct is not None
+    ]
+    dates = [p.date for p in trade_points]
+    over = [round(float(p.over_pct), 2) for p in trade_points]
+    under = [round(float(p.under_pct), 2) for p in trade_points]
     scores = [
         _oprisk_causal_score(p.over_pctile_1y, p.under_pctile_1y)
         for p in trade_points
     ]
-    risks = [
-        round(float(p.over_pct), 2) if p.over_pct is not None else None
-        for p in trade_points
-    ]
-    return (
-        [p.date for p in trade_points],
-        _oprisk_causal_rank_rise_segments(scores, risks),
+    return dates, _oprisk_causal_rise_segments(
+        dates,
+        over,
+        under,
+        scores,
+        history_dates=[p.date for p in history_points],
+        history_over=[round(float(p.over_pct), 2) for p in history_points],
+        history_under=[
+            round(float(p.under_pct), 2) if p.under_pct is not None else None
+            for p in history_points
+        ],
     )
-
-
-def _oprisk_causal_rising(
-    vals: list[float],
-    lookback: int = 20,
-    pullback_th: float = 1.0,
-) -> bool:
-    """当日因果口径的风险上升状态（只用截至当日的数据，无未来函数）。
-
-    判定：相对近 lookback 个交易日（含当日）低点已回升 ≥0 pct（期间出现过严格回升），
-    且当日相对该低点以来峰值的回撤 < pullback_th pct。
-    当日收盘即可判定，不会随后续行情回溯改写；与历史 zigzag 分段统计解耦。
-    """
-    if not vals:
-        return False
-    i = len(vals) - 1
-    lo = max(0, i - lookback + 1)
-    # 同值时取较晚出现的低点作为本轮回升起点
-    low_idx = min(range(lo, i + 1), key=lambda j: (vals[j], -j))
-    low = vals[low_idx]
-    peak = max(vals[low_idx:i + 1])
-    if peak <= low + 1e-9:  # 尚未发生回升（含持续创新低）
-        return False
-    return vals[i] >= low and (peak - vals[i]) < pullback_th
 
 
 def _oprisk_causal_rising_from_points(points) -> bool:
-    """从 KdjBreadthPoint 序列取当日超买占比，按因果口径判定是否处于风险上升。"""
-    return _oprisk_causal_rising(
-        [float(p.over_pct) for p in points if p.over_pct is not None]
-    )
+    """最新交易日是否处于滚动一年启动点中位数门槛的因果上升段。"""
+    dates, segments = _oprisk_causal_points_series(points)
+    return bool(dates and segments and segments[-1][1] == len(dates) - 1)
 
 
 def _oprisk_rising_boards_from_points(
-    board_points: dict[str, list[tuple[str, float]]],
+    board_points: dict[str, list],
 ) -> list[str]:
-    """当前处于风险上升状态的板块列表（近 20 日低点回升且未回撤 ≥1 pct 因果判定）。
-
-    历史上升段统计与策略回放仍沿用 _oprisk_rank_rise_state 的之字分段，不受此处影响。
-    """
+    """当前处于因果上升段的板块列表（滚动一年启动点中位数门槛）。"""
     rising: list[str] = []
     for board in ("cyb", "star"):
         pts = board_points.get(board) or []
-        if _oprisk_causal_rising([float(value) for _day, value in pts]):
+        if _oprisk_causal_rising_from_points(pts):
             rising.append(board)
     return rising
 
@@ -7690,14 +7895,14 @@ def _build_oprisk_strategy_summaries(
         board_points[b] = [
             (p.date, float(p.over_pct)) for p in board_resp.points if p.over_pct is not None
         ]
+        causal_points[b] = board_resp.points
         if segment_mode == "causal":
-            causal_points[b] = board_resp.points
             causal_series[b] = _oprisk_causal_points_series(board_resp.points)
     if any(not pts for pts in board_points.values()):
         raise ValueError("创业板/科创板风险曲线无可用数据")
     if segment_mode == "causal" and any(not causal_series[b][0] for b in ("cyb", "star")):
         raise ValueError("创业板/科创板因果判断口径无可用交易数据")
-    rising_boards = _oprisk_rising_boards_from_points(board_points)
+    rising_boards = _oprisk_rising_boards_from_points(causal_points)
     start_date = min(pts[0][0] for pts in board_points.values())
     if preloaded_matrices is not None:
         amat, hmat, a_names, hk_names = preloaded_matrices
@@ -8117,10 +8322,14 @@ def _load_oprisk_board_snapshot(board: str, latest_date: str) -> Optional[KdjBre
     if not row:
         return None
     try:
-        return KdjBreadthResponse.model_validate_json(str(row[0]))
+        snapshot = KdjBreadthResponse.model_validate_json(str(row[0]))
     except Exception as exc:  # noqa: BLE001 - corrupt snapshot falls back to on-demand compute
         logger.warning("oprisk board snapshot invalid for %s %s: %s", board, latest_date, exc)
         return None
+    # causal_rising 是由点位序列派生的当日状态；每次读取按当前规则重算，避免旧快照沿用旧口径。
+    return snapshot.model_copy(update={
+        "causal_rising": _oprisk_causal_rising_from_points(snapshot.points),
+    })
 
 
 def _save_oprisk_board_snapshot(board: str, resp: KdjBreadthResponse) -> None:
@@ -8257,14 +8466,10 @@ def get_oprisk_rise_rankings() -> OpriskRiseRankingsResponse:
 def _oprisk_current_rising_boards() -> Optional[list[str]]:
     """读取当前板块风险曲线并判断是否处于上升趋势；失败时返回 None。"""
     try:
-        board_points: dict[str, list[tuple[str, float]]] = {}
+        board_points: dict[str, list] = {}
         for board in ("cyb", "star"):
             board_resp = _board_kdj_breadth(board)
-            board_points[board] = [
-                (p.date, float(p.over_pct))
-                for p in board_resp.points
-                if p.over_pct is not None
-            ]
+            board_points[board] = board_resp.points
         return _oprisk_rising_boards_from_points(board_points)
     except Exception:  # noqa: BLE001 - status overlay must not break strategy summaries
         logger.warning("oprisk strategy rising-state check failed", exc_info=True)

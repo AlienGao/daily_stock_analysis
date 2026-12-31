@@ -1,6 +1,9 @@
 # -*- coding: utf-8 -*-
 """机会风险·上升段累计收益排行（3 板块 × 6 时段）计算回归。"""
 
+from datetime import date, timedelta
+from types import SimpleNamespace
+
 import pandas as pd
 
 import api.v1.endpoints.market as market_endpoint
@@ -15,6 +18,26 @@ def _matrix() -> pd.DataFrame:
         },
         index=["2020-01-02", "2020-01-03", "2020-01-06", "2020-01-07"],
     )
+
+
+def _causal_points(
+    over: list[float],
+    under: list[float],
+    *,
+    start_day: date = date(2026, 12, 1),
+):
+    assert len(over) == len(under)
+    return [
+        SimpleNamespace(
+            date=(start_day + timedelta(days=i)).isoformat(),
+            over_pct=float(o),
+            under_pct=float(u),
+            over_pctile_1y=0.0,
+            under_pctile_1y=80.0,
+            sh_close=100.0 + i,
+        )
+        for i, (o, u) in enumerate(zip(over, under))
+    ]
 
 
 def test_ranking_windows_cover_six_ranges():
@@ -76,43 +99,133 @@ def test_rank_rise_segments_detect_zigzag_rise():
     assert rise == [(0, 5)]
 
 
-def test_causal_rank_score_matches_frontend_rounding():
-    assert market_endpoint._oprisk_causal_score(20.8, 90.2) == 85
-    assert market_endpoint._oprisk_causal_score(20.0, 33.0) == 57  # JS Math.round(56.5) = 57
-    assert market_endpoint._oprisk_causal_score(None, 50.0) is None
-    assert market_endpoint._oprisk_causal_score(50.0, None) is None
+def test_causal_median_states_use_median_not_mean():
+    dates = [f"2026-01-0{i}" for i in range(1, 7)]
+    # 三个历史启动点风险值 [2, 8, 2]：均值 4，中位数 2。
+    risks = [2.0, 8.0, 2.0, 3.0, 1.0, 1.0]
+    opportunities = [2.0, 8.0, 2.0, 9.0, 9.0, 1.0]
+    states = market_endpoint._oprisk_causal_median_states(
+        dates,
+        risks,
+        opportunities,
+        [
+            ("2026-01-01", "2026-01-01", 2.0, 2.0),
+            ("2026-01-02", "2026-01-02", 8.0, 8.0),
+            ("2026-01-03", "2026-01-03", 2.0, 2.0),
+        ],
+    )
+    # 风险 3 低于均值 4 但高于中位数 2，不触发；风险 1 且机会 9 才触发。
+    assert states == [False, False, False, False, True, False]
 
 
-def test_causal_rank_rise_segments_match_frontend_rule():
-    # 评分未上升（含持平）+ 每个下降日风险值严格上升；50分以下1日档、50~79分3日档
+def test_causal_median_states_roll_one_year_and_wait_for_confirmation():
+    dates = [
+        "2025-01-01", "2025-01-02", "2025-01-03", "2026-01-02", "2026-01-03",
+    ]
+    risks = [2.0, 8.0, 0.0, 4.9, 4.9]
+    opportunities = [2.0, 8.0, 0.0, 5.1, 5.1]
+    # 2026-01-02 向前 366 天仍包含 2025-01-01；2026-01-03 起只剩 2025-01-02。
+    assert market_endpoint._oprisk_causal_median_states(
+        dates,
+        risks,
+        opportunities,
+        [
+            ("2025-01-01", "2025-01-01", 2.0, 2.0),
+            ("2025-01-02", "2025-01-02", 8.0, 8.0),
+        ],
+    ) == [False, False, False, True, False]
+
+    # 确认日晚于当日时，该启动点不能进入滚动中位数。
+    dates2 = ["2026-01-01", "2026-01-02", "2026-01-03", "2026-01-04"]
+    assert market_endpoint._oprisk_causal_median_states(
+        dates2,
+        [5.0, 5.0, 1.0, 1.0],
+        [5.0, 5.0, 9.0, 9.0],
+        [("2026-01-01", "2026-01-04", 5.0, 5.0)],
+    ) == [False, False, False, True]
+
+
+def test_causal_median_entry_segments_use_zigzag_start_medians():
+    over = [2.0, 2.0, 2.0, 8.0, 8.0, 8.0, 1.0, 1.0, 1.0]
+    under = [2.0, 2.0, 2.0, 5.0, 5.0, 5.0, 4.0, 4.0, 6.0]
+    dates = [f"2026-12-{i + 1:02d}" for i in range(len(over))]
+    # 历史上升段起点为 0（风险 2、机会 2）；尾部风险 1<2 且机会 >2，条件触发。
+    assert market_endpoint._oprisk_rank_rise_segments(over) == [(0, 4)]
+    assert market_endpoint._oprisk_causal_median_entry_segments(dates, over, under) == [(6, 8)]
+
+    active_points = _causal_points(over, under)
+    inactive_points = _causal_points(over, [2, 2, 2, 5, 5, 5, 1, 1, 1])
+    assert market_endpoint._oprisk_causal_rising_from_points(active_points) is True
+    assert market_endpoint._oprisk_causal_rising_from_points(inactive_points) is False
+
+
+def test_causal_entry_start_shifts_forward_until_score_down_and_risk_up():
+    # 次日评分未下降（上升/不变）或风险值未上升（下降/不变）时，启动点逐日后移
+    over = [1.0, 2.0, 2.0, 2.0, 3.0]
+    scores = [80, 70, 70, 65, 60]
+    assert market_endpoint._oprisk_refine_causal_entry_start(1, 4, over, scores) == 3
+    # 首日即满足评分下降且风险上升时保持原点
+    assert market_endpoint._oprisk_refine_causal_entry_start(
+        0, 3, [1.0, 2.0, 3.0, 4.0], [80, 70, 60, 50],
+    ) == 0
+    # 始终不满足时最多移到候选区间末日，缺失评分视为不满足、继续后移
+    assert market_endpoint._oprisk_refine_causal_entry_start(
+        0, 3, [1.0, 1.0, 1.0, 1.0], [80, 80, 80, 80],
+    ) == 3
+    assert market_endpoint._oprisk_refine_causal_entry_start(
+        0, 3, [1.0, 2.0, 3.0, 4.0], [None, 80, 70, 60],
+    ) == 1
+
+
+def test_old_causal_rule_still_supplies_exit_end_dates():
     assert market_endpoint._oprisk_causal_rank_rise_segments(
         [80, 70, 60, 50, 40, 30, 50],
-        [1, 2, 3, 4, 5, 6, 7],
     ) == [(3, 5)]
-    # 低于50分：1个未上升日即可触发；风险值持平不触发
-    assert market_endpoint._oprisk_causal_rank_rise_segments([49, 49], [1, 2]) == [(1, 1)]
-    assert market_endpoint._oprisk_causal_rank_rise_segments([49, 49], [1, 1]) == []
-    # 低于50分不被排除（低于20分同样按1日档）
-    assert market_endpoint._oprisk_causal_rank_rise_segments([15, 14, 13], [1, 2, 3]) == [(1, 2)]
-    # 50~79分：评分连续持平也算未上升，但风险值中途持平会打断
+    assert market_endpoint._oprisk_causal_rank_rise_segments(
+        [49, 49],
+    ) == [(1, 1)]
     assert market_endpoint._oprisk_causal_rank_rise_segments(
         [60, 60, 60, 60],
-        [1, 2, 3, 4],
     ) == [(3, 3)]
     assert market_endpoint._oprisk_causal_rank_rise_segments(
-        [60, 60, 60, 60],
-        [1, 2, 2, 4],
-    ) == []
-    # 80分及以上不触发
-    assert market_endpoint._oprisk_causal_rank_rise_segments(
         [85, 84, 83, 82],
-        [1, 2, 3, 4],
     ) == []
-    # 缺失数据不满足
-    assert market_endpoint._oprisk_causal_rank_rise_segments(
-        [60, 60, 60, 60],
-        [1, 2, None, 4],
-    ) == []
+    assert market_endpoint._oprisk_causal_score(20.8, 90.2) == 85
+    assert market_endpoint._oprisk_causal_score(20.0, 33.0) == 57
+    assert market_endpoint._oprisk_causal_score(None, 50.0) is None
+
+
+def test_merge_causal_rise_segments_keeps_active_until_old_exit():
+    # 起点 1 进入后忽略新的起点 2，旧版结束事件 3 结束；起点 4 后无旧版结束事件则延续到数据末尾。
+    assert market_endpoint._oprisk_merge_causal_rise_segments(
+        [1, 2, 4], [3], 6,
+    ) == [(1, 3), (4, 5)]
+    # 起点与旧版结束日同一天时按单日段处理。
+    assert market_endpoint._oprisk_merge_causal_rise_segments([2], [2], 4) == [(2, 2)]
+    assert market_endpoint._oprisk_merge_causal_rise_segments([], [], 0) == []
+
+
+def test_causal_points_ignore_risk_drop_while_scores_keep_declining():
+    over = [2, 2, 2, 8, 8, 8, 1, 1.5, 2.5, 2, 2.5]
+    under = [2, 2, 2, 5, 5, 5, 4, 4, 4, 4, 4]
+    percentiles = [(0.0, 80.0)] * 11
+    percentiles[7] = (0.0, 20.0)
+    percentiles[8] = (80.0, 60.0)
+    percentiles[9] = (80.0, 40.0)
+    points = _causal_points(over, under, start_day=date(2026, 12, 1))
+    for point, (over_pctile, under_pctile) in zip(points, percentiles):
+        point.over_pctile_1y = over_pctile
+        point.under_pctile_1y = under_pctile
+
+    dates = [p.date for p in points]
+    assert market_endpoint._oprisk_causal_median_entry_segments(dates, over, under) == [(6, 7)]
+    scores = [
+        market_endpoint._oprisk_causal_score(o, u)
+        for o, u in percentiles
+    ]
+    assert market_endpoint._oprisk_causal_rank_rise_segments(scores) == [(7, 9)]
+    # 12-10 风险值从 2.50 回落到 2.00，但综合评分仍从 40 降到 30，旧版结束事件不应触发。
+    assert market_endpoint._oprisk_causal_points_series(points) == (dates, [(6, 9)])
 
 
 def test_rankings_endpoint_caches_by_latest_date(monkeypatch):
@@ -695,6 +808,7 @@ def test_strategy_summaries_replay_segments_and_pick_highest_scored_top5(monkeyp
             SimpleNamespace(
                 date=day,
                 over_pct=value,
+                under_pct=1.0,
                 sh_close=100.0,
                 over_pctile_1y=100.0 if i in (10, 16) else 0.0,
                 under_pctile_1y=0.0 if i in (10, 16) else 100.0,
@@ -780,7 +894,32 @@ def test_strategy_summaries_replay_segments_and_pick_highest_scored_top5(monkeyp
     assert by_key["star-win"].year.rank == 4
     assert by_key["star-win"].year.weight_pct == 16.6
 
-    # 因果口径：仅 2026-01-02 / 2026-01-12 两个单日段（科创板 01-12 风险值未上升）
+    # 因果口径：换成能让滚动一年启动点中位数门槛触发的数据。
+    causal_cyb_over = [5] * 10 + [4, 4, 4, 8, 8, 8, 1, 1, 1]
+    causal_cyb_under = [2] * 15 + [8, 8, 8, 8]
+    causal_star_under = [2] * 15 + [8, 8, 8, 1]
+
+    def fake_causal_breadth(board: str):
+        under = causal_cyb_under if board == "cyb" else causal_star_under
+        return SimpleNamespace(points=[
+            SimpleNamespace(
+                date=day,
+                over_pct=float(over),
+                under_pct=float(u),
+                sh_close=100.0,
+                over_pctile_1y=100.0 if i in (10, 16) else 0.0,
+                under_pctile_1y=0.0 if i in (10, 16) else 100.0,
+            )
+            for i, (day, over, u) in enumerate(zip(dates, causal_cyb_over, under))
+        ])
+
+    monkeypatch.setattr(market_endpoint, "_board_kdj_breadth", fake_causal_breadth)
+
+    # 历史启动点为 2025-12-31（风险 4、机会 2）；2026-01-12 起风险 1 且机会 8 触发候选起点，
+    # 但 01-13、01-14 评分未下降（均为 100），按次日评分/风险值规则启动点后移至 01-14；
+    # 01-12 综合评分降到 0（<50），旧版仅按评分的单日上升段在 01-12 确认结束，
+    # 合并后创业板为 01-14 单日；科创板因 01-14 机会值 1 不满足中位数条件，
+    # 候选起点只到 01-13 且次日评分/风险值不满足后移条件，故为 01-13 ~ 01-14。
     causal = market_endpoint._build_oprisk_strategy_summaries(
         "2026-01-14", segment_mode="causal",
     )
@@ -789,15 +928,14 @@ def test_strategy_summaries_replay_segments_and_pick_highest_scored_top5(monkeyp
     assert [
         (seg.start, seg.end) for seg in causal_by_key["cyb-return"].segments
     ] == [
-        ("2026-01-02", "2026-01-02"),
-        ("2026-01-12", "2026-01-12"),
+        ("2026-01-14", "2026-01-14"),
     ]
     assert [
         (seg.start, seg.end) for seg in causal_by_key["star-return"].segments
-    ] == [("2026-01-02", "2026-01-02")]
-    assert causal_by_key["cyb-return"].year.segments_count == 2
+    ] == [("2026-01-13", "2026-01-14")]
+    assert causal_by_key["cyb-return"].year.segments_count == 1
     assert causal_by_key["star-return"].year.segments_count == 1
-    assert top5_modes.count("causal") == 6
+    assert top5_modes.count("causal") == 4
 
 
 def test_strategy_score_computes_missing_sidecar_score_once(monkeypatch):
@@ -910,48 +1048,32 @@ def test_rise_state_reports_current_trend_and_rising_boards():
     )
     assert falling_trend == -1
 
-    days = [f"2026-01-{i + 1:02d}" for i in range(len(cycling))]
+    over = [2, 2, 2, 8, 8, 8, 1, 1, 1]
     board_points = {
-        "cyb": list(zip(days, [float(v) for v in cycling])),
-        "star": list(zip(days, [float(v) for v in [1, 1, 1, 4, 4, 4, 1, 1, 1, 1, 1, 1]])),
+        "cyb": _causal_points(over, [2, 2, 2, 5, 5, 5, 4, 4, 6], start_day=date(2026, 1, 1)),
+        "star": _causal_points(over, [2, 2, 2, 5, 5, 5, 1, 1, 1], start_day=date(2026, 1, 1)),
     }
     assert market_endpoint._oprisk_rising_boards_from_points(board_points) == ["cyb"]
 
 
 def test_strategy_snapshot_response_adds_current_rising_state(monkeypatch):
-    from types import SimpleNamespace
     from api.v1.schemas.market import OpriskStrategySummariesResponse
 
-    rising_points = [1, 1, 1, 4, 4, 4]
-    falling_points = [1, 1, 1, 4, 4, 4, 1, 1, 1]
+    over = [2, 2, 2, 8, 8, 8, 1, 1, 1]
+    rising_points = _causal_points(
+        over, [2, 2, 2, 5, 5, 5, 4, 4, 6], start_day=date(2026, 1, 1),
+    )
+    falling_points = _causal_points(
+        over, [2, 2, 2, 5, 5, 5, 1, 1, 1], start_day=date(2026, 1, 1),
+    )
 
     def fake_breadth(board: str):
-        values = rising_points if board == "cyb" else falling_points
-        return SimpleNamespace(points=[
-            SimpleNamespace(date=f"2026-01-{i + 1:02d}", over_pct=float(v))
-            for i, v in enumerate(values)
-        ])
+        return SimpleNamespace(points=rising_points if board == "cyb" else falling_points)
 
     monkeypatch.setattr(market_endpoint, "_board_kdj_breadth", fake_breadth)
-    resp = OpriskStrategySummariesResponse(latest_date="2026-01-06", snapshot_version=2)
+    resp = OpriskStrategySummariesResponse(
+        latest_date=rising_points[-1].date, snapshot_version=2,
+    )
     out = market_endpoint._with_current_oprisk_rising(resp)
     assert out.any_board_rising is True
     assert out.rising_boards == ["cyb"]
-
-
-def test_causal_rising_state_is_causal_and_keeps_zigzag_history():
-    # 科创板 2026-10-19~10-28 实际超买占比：10-19 见低 0.16，10-26 回升至 1.62，10-28 回落至 0.49
-    star_oct = [0.49, 0.32, 0.16, 0.32, 0.49, 0.65, 1.13, 1.62, 1.62, 0.49]
-    assert market_endpoint._oprisk_causal_rising(star_oct[:-3]) is True  # 10-23
-    assert market_endpoint._oprisk_causal_rising(star_oct[:-2]) is True  # 10-26
-    assert market_endpoint._oprisk_causal_rising(star_oct[:-1]) is True  # 10-27
-    assert market_endpoint._oprisk_causal_rising(star_oct) is False      # 10-28 回撤 1.13 ≥ 1
-
-    # 持续创新低不应被判成上升
-    assert market_endpoint._oprisk_causal_rising([5.0, 4.0, 3.0, 2.0, 1.0]) is False
-    assert market_endpoint._oprisk_causal_rising([]) is False
-
-    # 历史 zigzag 分段统计口径保持不变：该段仅回升 1.46 pct < 2 pct，仍不确认上升段
-    rise, trend = market_endpoint._oprisk_rank_rise_state([float(v) for v in star_oct])
-    assert rise == []
-    assert trend == 0
