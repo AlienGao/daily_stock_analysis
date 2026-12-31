@@ -717,9 +717,17 @@ export type TopMoverItem = {
 };
 
 /** [start, end] 区间内上升段累计涨幅 Top 榜（机会风险面板）：items=A股，hkItems=港股通 */
-export async function fetchTopMovers(start: string, end: string, limit = 7, hkLimit = 3, board: 'all' | 'cyb' | 'star' = 'all', signal?: AbortSignal): Promise<{ items: TopMoverItem[]; hkItems: TopMoverItem[] }> {
+export async function fetchTopMovers(
+  start: string,
+  end: string,
+  limit = 7,
+  hkLimit = 3,
+  board: 'all' | 'cyb' | 'star' = 'all',
+  segmentMode: 'history' | 'causal' = 'history',
+  signal?: AbortSignal,
+): Promise<{ items: TopMoverItem[]; hkItems: TopMoverItem[] }> {
   const resp = await apiClient.get<{ items: TopMoverItem[]; hk_items: TopMoverItem[] }>('/api/v1/market/top-movers', {
-    params: { start, end, market: 'A', board, limit, hk_limit: hkLimit },
+    params: { start, end, market: 'A', board, limit, hk_limit: hkLimit, segment_mode: segmentMode },
     timeout: 300_000, // 冷缓存下板块重算抢占 CPU，top-movers 可能被拖慢
     signal,
   });
@@ -768,9 +776,14 @@ export type OpriskRiseRankingsResponse = {
   limit_a: number;
   limit_hk: number;
   boards: OpriskRankBoard[];
+  /** 因果判断口径的上升段排行（与 boards 同结构；后端快照版本 8 起提供） */
+  causal_boards?: OpriskRankBoard[];
   snapshot_version?: number;
   score_ranking?: OpriskScoreRankItem[];
   score_ranking_all?: OpriskScoreRankItem[];
+  /** 因果判断口径的评分排行（后端排行快照版本 10 起提供） */
+  causal_score_ranking?: OpriskScoreRankItem[];
+  causal_score_ranking_all?: OpriskScoreRankItem[];
   score_date_a?: string | null;
   score_date_hk?: string | null;
 };
@@ -832,6 +845,8 @@ export type OpriskStrategySummary = {
 export type OpriskStrategySummariesResponse = {
   latest_date: string;
   window_start?: string | null;
+  /** 策略回放使用的上升段口径：history 历史回测 / causal 因果判断 */
+  segment_mode?: 'history' | 'causal';
   snapshot_version?: number;
   any_board_rising?: boolean;
   rising_boards?: Array<'cyb' | 'star'>;
@@ -839,10 +854,15 @@ export type OpriskStrategySummariesResponse = {
 };
 
 /** 机会风险·四套固定筛选策略近一年业绩与最近上升段选股 */
-export async function fetchOpriskStrategySummaries(): Promise<OpriskStrategySummariesResponse> {
+export async function fetchOpriskStrategySummaries(
+  segmentMode: 'history' | 'causal' = 'history',
+): Promise<OpriskStrategySummariesResponse> {
   const resp = await apiClient.get<OpriskStrategySummariesResponse>(
     '/api/v1/market/oprisk-strategy-summaries',
-    { timeout: 300_000 }, // 首次重放需载入全量行情，给足超时
+    {
+      params: { segment_mode: segmentMode },
+      timeout: 300_000, // 首次重放需载入全量行情，给足超时
+    },
   );
   return resp.data;
 }
@@ -864,9 +884,10 @@ export type OpriskScorePercentilesResponse = {
 export async function fetchOpriskScorePercentiles(
   start: string,
   end: string,
+  segmentMode: 'history' | 'causal' = 'history',
 ): Promise<OpriskScorePercentilesResponse> {
   const resp = await apiClient.get<OpriskScorePercentilesResponse>('/api/v1/market/oprisk-score-percentiles', {
-    params: { start, end },
+    params: { start, end, segment_mode: segmentMode },
     timeout: 300_000, // 旧快照首次打开会补算历史评分，给足超时
   });
   return resp.data;

@@ -76,6 +76,45 @@ def test_rank_rise_segments_detect_zigzag_rise():
     assert rise == [(0, 5)]
 
 
+def test_causal_rank_score_matches_frontend_rounding():
+    assert market_endpoint._oprisk_causal_score(20.8, 90.2) == 85
+    assert market_endpoint._oprisk_causal_score(20.0, 33.0) == 57  # JS Math.round(56.5) = 57
+    assert market_endpoint._oprisk_causal_score(None, 50.0) is None
+    assert market_endpoint._oprisk_causal_score(50.0, None) is None
+
+
+def test_causal_rank_rise_segments_match_frontend_rule():
+    # 评分未上升（含持平）+ 每个下降日风险值严格上升；50分以下1日档、50~79分3日档
+    assert market_endpoint._oprisk_causal_rank_rise_segments(
+        [80, 70, 60, 50, 40, 30, 50],
+        [1, 2, 3, 4, 5, 6, 7],
+    ) == [(3, 5)]
+    # 低于50分：1个未上升日即可触发；风险值持平不触发
+    assert market_endpoint._oprisk_causal_rank_rise_segments([49, 49], [1, 2]) == [(1, 1)]
+    assert market_endpoint._oprisk_causal_rank_rise_segments([49, 49], [1, 1]) == []
+    # 低于50分不被排除（低于20分同样按1日档）
+    assert market_endpoint._oprisk_causal_rank_rise_segments([15, 14, 13], [1, 2, 3]) == [(1, 2)]
+    # 50~79分：评分连续持平也算未上升，但风险值中途持平会打断
+    assert market_endpoint._oprisk_causal_rank_rise_segments(
+        [60, 60, 60, 60],
+        [1, 2, 3, 4],
+    ) == [(3, 3)]
+    assert market_endpoint._oprisk_causal_rank_rise_segments(
+        [60, 60, 60, 60],
+        [1, 2, 2, 4],
+    ) == []
+    # 80分及以上不触发
+    assert market_endpoint._oprisk_causal_rank_rise_segments(
+        [85, 84, 83, 82],
+        [1, 2, 3, 4],
+    ) == []
+    # 缺失数据不满足
+    assert market_endpoint._oprisk_causal_rank_rise_segments(
+        [60, 60, 60, 60],
+        [1, 2, None, 4],
+    ) == []
+
+
 def test_rankings_endpoint_caches_by_latest_date(monkeypatch):
     import src.storage as storage
     from api.v1.schemas.market import OpriskRiseRankingsResponse
@@ -137,12 +176,18 @@ def test_rank_snapshot_roundtrip_and_replaces_old_snapshot(monkeypatch):
     db = DatabaseManager(db_url="sqlite:///:memory:")
     try:
         monkeypatch.setattr(storage, "DatabaseManager", lambda: db)
-        resp = OpriskRiseRankingsResponse(latest_date="2026-12-25", snapshot_version=7)
+        resp = OpriskRiseRankingsResponse(
+            latest_date="2026-12-25",
+            snapshot_version=market_endpoint._OPRISK_RANK_SNAPSHOT_VERSION,
+        )
         market_endpoint._save_oprisk_rise_rank_snapshot(resp)
         assert market_endpoint._load_oprisk_rise_rank_snapshot("2026-12-25") == resp
         assert market_endpoint._load_oprisk_rise_rank_snapshot("2026-12-24") is None
 
-        newer = OpriskRiseRankingsResponse(latest_date="2026-12-26", snapshot_version=7)
+        newer = OpriskRiseRankingsResponse(
+            latest_date="2026-12-26",
+            snapshot_version=market_endpoint._OPRISK_RANK_SNAPSHOT_VERSION,
+        )
         market_endpoint._save_oprisk_rise_rank_snapshot(newer)
         assert market_endpoint._load_oprisk_rise_rank_snapshot("2026-12-25") is None
         assert market_endpoint._load_oprisk_rise_rank_snapshot("2026-12-26") == newer
@@ -274,6 +319,58 @@ def test_score_ranking_all_contains_previous_score_and_change():
     assert all(x.return_rank and x.win_rate_rank for x in items if x.code == "A2")
 
 
+def test_build_score_rankings_merges_and_reuses_candidate_histories(monkeypatch):
+    from api.v1.schemas.market import OpriskRankBoard, OpriskRankItem, OpriskRankWindow
+
+    calls = []
+
+    def fake_periods(market: str, code: str, end_date: str):
+        calls.append((market, code, end_date))
+        base = {"A1": 60, "A2": 75, "A3": 55}[code]
+        return {"2026-12-24": base, "2026-12-25": base + 10}
+
+    def item(code: str) -> OpriskRankItem:
+        return OpriskRankItem(code=code, name=code, market="A", pct=0.0, win_rate=0.0)
+
+    def boards(items: list[OpriskRankItem]) -> list[OpriskRankBoard]:
+        return [OpriskRankBoard(board="all", label="全市场", windows=[OpriskRankWindow(
+            key="1y", label="1年", start="2025-01-01", end="2026-01-01", items=items,
+        )])]
+
+    monkeypatch.setattr(market_endpoint, "_stock_score_periods", fake_periods)
+    histories: dict = {}
+    scores = {"A1": 70.0, "A2": 80.0, "A3": 60.0}
+
+    top_history, all_history = market_endpoint._oprisk_build_score_rankings(
+        boards([item("A1"), item("A2")]),
+        scores, {}, {}, {}, "2026-12-25", None, histories=histories,
+    )
+    top_causal, all_causal = market_endpoint._oprisk_build_score_rankings(
+        boards([item("A2"), item("A3")]),
+        scores, {}, {}, {}, "2026-12-25", None, histories=histories,
+    )
+
+    assert [x.code for x in top_history] == ["A2", "A1"]
+    assert [x.code for x in top_causal] == ["A2", "A3"]
+    assert [(x.code, x.previous_score, x.score_change) for x in all_history] == [
+        ("A2", 75, 5), ("A1", 60, 10),
+    ]
+    assert [(x.code, x.previous_score, x.score_change) for x in all_causal] == [
+        ("A2", 75, 5), ("A3", 55, 5),
+    ]
+    assert histories["A"] == {
+        "A1": {"2026-12-24": 60, "2026-12-25": 70},
+        "A2": {"2026-12-24": 75, "2026-12-25": 85},
+        "A3": {"2026-12-24": 55, "2026-12-25": 65},
+    }
+    # 第二次（因果候选）复用已算过的 A2 历史，只补新候选 A3
+    assert calls == [
+        ("A", "A1", "2026-12-25"),
+        ("A", "A2", "2026-12-25"),
+        ("A", "A3", "2026-12-25"),
+    ]
+
+
 def test_previous_scores_use_second_last_daily_score(monkeypatch):
     candidates = {
         "A:A1": {"code": "A1", "market": "A"},
@@ -322,7 +419,10 @@ def test_oprisk_score_history_sidecar_roundtrip(monkeypatch):
             "HK": {"00700": {"2026-12-28": 60}},
         }
         market_endpoint._save_oprisk_rise_rank_snapshot(
-            OpriskRiseRankingsResponse(latest_date="2026-12-25", snapshot_version=7),
+            OpriskRiseRankingsResponse(
+                latest_date="2026-12-25",
+                snapshot_version=market_endpoint._OPRISK_RANK_SNAPSHOT_VERSION,
+            ),
             histories=histories,
         )
         assert market_endpoint._load_oprisk_score_histories("2026-12-25") == histories
@@ -443,6 +543,70 @@ def test_score_histories_from_snapshot_covers_a_and_hk_candidates(monkeypatch):
     }
 
 
+def test_score_histories_from_snapshot_also_covers_causal_candidates(monkeypatch):
+    from api.v1.schemas.market import (
+        OpriskRiseRankingsResponse,
+        OpriskScoreRankItem,
+    )
+
+    snapshot = OpriskRiseRankingsResponse(
+        latest_date="2026-12-25",
+        score_ranking_all=[
+            OpriskScoreRankItem(code="001309", market="A", score=75, return_rank=True),
+        ],
+        causal_score_ranking_all=[
+            OpriskScoreRankItem(code="300750", market="A", score=80, return_rank=True),
+        ],
+        score_date_a="2026-12-25",
+    )
+
+    def fake_scores(market: str, code: str, end_date: str):
+        value = 75 if code == "001309" else 80
+        return {"2026-12-24": value - 10, "2026-12-25": value}
+
+    monkeypatch.setattr(market_endpoint, "_stock_score_periods", fake_scores)
+    histories = market_endpoint._oprisk_score_histories_from_snapshot(snapshot)
+
+    assert set(histories["A"]) == {"001309", "300750"}
+    assert histories["A"]["300750"] == {"2026-12-24": 70, "2026-12-25": 80}
+
+
+def test_score_percentiles_endpoint_selects_candidates_by_segment_mode(monkeypatch):
+    from api.v1.schemas.market import (
+        OpriskRiseRankingsResponse,
+        OpriskScoreRankItem,
+    )
+
+    snapshot = OpriskRiseRankingsResponse(
+        latest_date="2026-12-25",
+        score_ranking_all=[
+            OpriskScoreRankItem(code="600519", market="A", score=70, return_rank=True),
+        ],
+        causal_score_ranking_all=[
+            OpriskScoreRankItem(code="300750", market="A", score=80, return_rank=True),
+        ],
+    )
+    histories = {
+        "A": {
+            "600519": {"2026-12-01": 60, "2026-12-25": 70},
+            "300750": {"2026-12-01": 70, "2026-12-25": 80},
+        },
+        "HK": {},
+    }
+    monkeypatch.setattr(market_endpoint, "_load_latest_oprisk_rise_rank_snapshot", lambda: snapshot)
+    monkeypatch.setattr(market_endpoint, "_load_oprisk_score_histories", lambda date: histories)
+
+    causal = market_endpoint.get_oprisk_score_percentiles(
+        start="2026-12-01", end="2026-12-25", segment_mode="causal",
+    )
+    assert [(it.code, it.score_percentile) for it in causal.items] == [("300750", 75.0)]
+
+    history = market_endpoint.get_oprisk_score_percentiles(
+        start="2026-12-01", end="2026-12-25",
+    )
+    assert [(it.code, it.score_percentile) for it in history.items] == [("600519", 75.0)]
+
+
 def test_attach_rank_scores_sets_current_score_for_all_rank_items():
     from api.v1.schemas.market import OpriskRankBoard, OpriskRankItem, OpriskRankWindow
 
@@ -514,7 +678,12 @@ def test_strategy_summaries_replay_segments_and_pick_highest_scored_top5(monkeyp
     matrix = pd.DataFrame(price_columns, index=dates)
     histories = {
         "A": {
-            code: {"2025-12-30": scores[code], "2026-01-08": scores[code]}
+            code: {
+                "2025-12-30": scores[code],
+                "2026-01-02": scores[code],
+                "2026-01-08": scores[code],
+                "2026-01-12": scores[code],
+            }
             for code in scores
         },
         "HK": {},
@@ -523,8 +692,14 @@ def test_strategy_summaries_replay_segments_and_pick_highest_scored_top5(monkeyp
     def fake_breadth(board: str):
         values = star_points if board == "star" else cyb_points
         return SimpleNamespace(points=[
-            SimpleNamespace(date=day, over_pct=value)
-            for day, value in zip(dates, values)
+            SimpleNamespace(
+                date=day,
+                over_pct=value,
+                sh_close=100.0,
+                over_pctile_1y=100.0 if i in (10, 16) else 0.0,
+                under_pctile_1y=0.0 if i in (10, 16) else 100.0,
+            )
+            for i, (day, value) in enumerate(zip(dates, values))
         ])
 
     loaded = {}
@@ -543,6 +718,14 @@ def test_strategy_summaries_replay_segments_and_pick_highest_scored_top5(monkeyp
         "_stock_score_periods",
         lambda *args: (_ for _ in ()).throw(AssertionError("sidecar 已覆盖评分")),
     )
+    top5_modes: list[str] = []
+    original_top5 = market_endpoint._oprisk_strategy_top5
+
+    def spy_top5(*args, **kwargs):
+        top5_modes.append(kwargs.get("segment_mode", "history"))
+        return original_top5(*args, **kwargs)
+
+    monkeypatch.setattr(market_endpoint, "_oprisk_strategy_top5", spy_top5)
 
     resp = market_endpoint._build_oprisk_strategy_summaries("2026-01-14")
 
@@ -596,6 +779,25 @@ def test_strategy_summaries_replay_segments_and_pick_highest_scored_top5(monkeyp
     }
     assert by_key["star-win"].year.rank == 4
     assert by_key["star-win"].year.weight_pct == 16.6
+
+    # 因果口径：仅 2026-01-02 / 2026-01-12 两个单日段（科创板 01-12 风险值未上升）
+    causal = market_endpoint._build_oprisk_strategy_summaries(
+        "2026-01-14", segment_mode="causal",
+    )
+    assert causal.segment_mode == "causal"
+    causal_by_key = {item.key: item for item in causal.strategies}
+    assert [
+        (seg.start, seg.end) for seg in causal_by_key["cyb-return"].segments
+    ] == [
+        ("2026-01-02", "2026-01-02"),
+        ("2026-01-12", "2026-01-12"),
+    ]
+    assert [
+        (seg.start, seg.end) for seg in causal_by_key["star-return"].segments
+    ] == [("2026-01-02", "2026-01-02")]
+    assert causal_by_key["cyb-return"].year.segments_count == 2
+    assert causal_by_key["star-return"].year.segments_count == 1
+    assert top5_modes.count("causal") == 6
 
 
 def test_strategy_score_computes_missing_sidecar_score_once(monkeypatch):
@@ -668,15 +870,32 @@ def test_strategy_snapshot_roundtrip_and_replaces_old_snapshot(monkeypatch):
     db = DatabaseManager(db_url="sqlite:///:memory:")
     try:
         monkeypatch.setattr(storage, "DatabaseManager", lambda: db)
-        resp = OpriskStrategySummariesResponse(latest_date="2026-01-14", snapshot_version=2)
+        resp = OpriskStrategySummariesResponse(
+            latest_date="2026-01-14",
+            snapshot_version=market_endpoint._OPRISK_STRATEGY_SNAPSHOT_VERSION,
+        )
         market_endpoint._save_oprisk_strategy_snapshot(resp)
         assert market_endpoint._load_oprisk_strategy_snapshot("2026-01-14") == resp
         assert market_endpoint._load_oprisk_strategy_snapshot("2026-01-13") is None
 
-        newer = OpriskStrategySummariesResponse(latest_date="2026-01-15", snapshot_version=2)
+        causal = OpriskStrategySummariesResponse(
+            latest_date="2026-01-14",
+            snapshot_version=market_endpoint._OPRISK_STRATEGY_SNAPSHOT_VERSION,
+            segment_mode="causal",
+        )
+        market_endpoint._save_oprisk_strategy_snapshot(causal, segment_mode="causal")
+        assert market_endpoint._load_oprisk_strategy_snapshot("2026-01-14", "causal") == causal
+        assert market_endpoint._load_oprisk_strategy_snapshot("2026-01-14", "history") == resp
+
+        newer = OpriskStrategySummariesResponse(
+            latest_date="2026-01-15",
+            snapshot_version=market_endpoint._OPRISK_STRATEGY_SNAPSHOT_VERSION,
+        )
         market_endpoint._save_oprisk_strategy_snapshot(newer)
         assert market_endpoint._load_oprisk_strategy_snapshot("2026-01-14") is None
         assert market_endpoint._load_oprisk_strategy_snapshot("2026-01-15") == newer
+        # 历史口径换日不影响因果口径缓存
+        assert market_endpoint._load_oprisk_strategy_snapshot("2026-01-14", "causal") == causal
     finally:
         DatabaseManager.reset_instance()
 
@@ -736,4 +955,3 @@ def test_causal_rising_state_is_causal_and_keeps_zigzag_history():
     rise, trend = market_endpoint._oprisk_rank_rise_state([float(v) for v in star_oct])
     assert rise == []
     assert trend == 0
-

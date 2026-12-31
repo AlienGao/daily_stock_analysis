@@ -6476,12 +6476,18 @@ def get_top_movers(
     limit: int = Query(20, ge=1, le=50, description="A股返回条数"),
     hk_limit: int = Query(10, ge=0, le=50, description="港股通返回条数"),
     min_seg_ratio: float = Query(0.8, ge=0.0, le=1.0, description="最少覆盖上升段比例（过滤新股/长期停牌）"),
+    segment_mode: str = Query(
+        "history",
+        pattern="^(history|causal)$",
+        description="上升段口径：history=历史回测之字分段，causal=因果判断分段",
+    ),
 ):
     """返回 [start, end] 区间内 A 股/港股通「上升段累计涨幅」（指定板块风险曲线上升段，段内首末收盘复利）从高到低前 limit 名。
 
-    口径与机会风险面板主图卡片一致：board 对应的超买占比曲线（all=market_kdj_daily，
-    cyb/star=板块成分股实时计算带 30 分钟缓存）→ 3 日居中平滑 → 之字转折分段（≥2pct）→
-    上升段裁剪到窗口 → 段内首末有值收盘复利。A 股与港股通使用同一组分段。
+    history：board 对应的超买占比曲线（all=market_kdj_daily，cyb/star=板块成分股实时计算
+    带 30 分钟缓存）→ 3 日居中平滑 → 之字转折分段（≥2pct）；
+    causal：综合评分分档未上升（含持平）且每个下降日风险值上升；
+    两者均裁剪到窗口 → 段内首末有值收盘复利。A 股与港股通使用同一组分段。
     """
     try:
         date.fromisoformat(start)
@@ -6490,10 +6496,12 @@ def get_top_movers(
         raise HTTPException(status_code=400, detail="日期格式需为 YYYY-MM-DD")
     if start > end:
         raise HTTPException(status_code=400, detail="开始日期不能晚于结束日期")
+    mode = segment_mode if isinstance(segment_mode, str) else "history"
 
     # 标准窗口（1月/3月/1年/3年/5年/全量）直接复用每日盘后落库的排行榜快照，避免抽屉每次重新计算
     if (
         market == "A"
+        and mode == "history"
         and abs(min_seg_ratio - _OPRISK_RANK_MIN_SEG_RATIO) < 1e-9
         and limit <= _OPRISK_RANK_LIMIT_A
         and hk_limit <= _OPRISK_RANK_LIMIT_HK
@@ -6523,83 +6531,56 @@ def get_top_movers(
                 ][:hk_limit]
                 return TopMoversResponse(start=start, end=end, items=items, hk_items=hk_items)
 
-    import bisect as _bisect
-
     # 分段用 KDJ 曲线：all 读落库表；cyb/star 复用板块 breadth（30 分钟缓存）
     from src.market_kdj import hs_a_share_filter
     from src.storage import DatabaseManager
     db = DatabaseManager()
-    if board != "all":
-        board_resp = _board_kdj_breadth(board)
-        kdj_rows = [(p.date, p.over_pct) for p in board_resp.points if p.over_pct is not None]
-        if not kdj_rows:
+    if mode == "causal":
+        if board != "all":
+            board_resp = _board_kdj_breadth(board)
+            dates, rise = _oprisk_causal_points_series(board_resp.points)
+        else:
+            with db.get_session() as session:
+                conn = session.connection()
+                causal_rows = conn.execute(text(
+                    "SELECT date, over_pct, under_pct FROM market_kdj_daily ORDER BY date"
+                )).fetchall()
+                session.commit()
+            dates, rise = _oprisk_causal_all_series(causal_rows)
+        if not dates:
             raise HTTPException(status_code=404, detail={"error": "not_found",
-                "message": f"板块 {board} KDJ 曲线为空"})
+                "message": "KDJ 曲线为空"})
     else:
-        with db.get_session() as session:
-            conn = session.connection()
-            kdj_rows = conn.execute(text(
-                "SELECT date, over_pct FROM market_kdj_daily WHERE over_pct IS NOT NULL ORDER BY date")).fetchall()
-            session.commit()
-        if not kdj_rows:
-            raise HTTPException(status_code=404, detail={"error": "not_found",
-                "message": "market_kdj_daily 无数据，请先运行 scripts/backfill_kdj_breadth.py"})
+        if board != "all":
+            board_resp = _board_kdj_breadth(board)
+            kdj_rows = [(p.date, p.over_pct) for p in board_resp.points if p.over_pct is not None]
+            if not kdj_rows:
+                raise HTTPException(status_code=404, detail={"error": "not_found",
+                    "message": f"板块 {board} KDJ 曲线为空"})
+        else:
+            with db.get_session() as session:
+                conn = session.connection()
+                kdj_rows = conn.execute(text(
+                    "SELECT date, over_pct FROM market_kdj_daily WHERE over_pct IS NOT NULL ORDER BY date")).fetchall()
+                session.commit()
+            if not kdj_rows:
+                raise HTTPException(status_code=404, detail={"error": "not_found",
+                    "message": "market_kdj_daily 无数据，请先运行 scripts/backfill_kdj_breadth.py"})
+        dates = [str(r[0]) for r in kdj_rows]
+        rise = _oprisk_rank_rise_segments([float(r[1]) for r in kdj_rows])
+
+    # 上升段裁剪到 [start, end] 窗口
+    i_start = next((i for i, d in enumerate(dates) if d >= start), -1)
+    i_end = max((i for i, d in enumerate(dates) if d <= end), default=-1)
+    segs: list[tuple[str, str]] = []
+    for a, b in rise:
+        ca, cb = max(a, i_start), min(b, i_end)
+        if i_start < 0 or i_end < i_start or cb < ca:
+            continue
+        segs.append((dates[ca], dates[cb]))
 
     with db.get_session() as session:
         conn = session.connection()
-        # 3 日居中移动平均（末尾 2 点用真实值），与前端 smooth3 一致
-        vals = [float(r[1]) for r in kdj_rows]
-        dates = [str(r[0]) for r in kdj_rows]
-        sm: list[float] = []
-        for i, v in enumerate(vals):
-            if i >= len(vals) - 2:
-                sm.append(v)
-            else:
-                win = [x for x in (vals[i - 1] if i > 0 else None, v, vals[i + 1]) if x is not None]
-                sm.append(sum(win) / len(win) if win else v)
-
-        # 之字转折分段（≥2pct），与前端 findZigzagSegments 一致
-        RISE_TH = 2
-        zig: list[tuple[int, str]] = []
-        trend = 0  # 0=未定 1=上升找高点 -1=下降找低点
-        ext, min_idx = 0, 0
-        for i in range(1, len(sm)):
-            v = sm[i]
-            ev = sm[ext]
-            if trend == 0:
-                if v < sm[min_idx]:
-                    min_idx = i
-                if v - sm[min_idx] >= RISE_TH:
-                    zig.append((min_idx, "L"))
-                    trend, ext = 1, i
-            elif trend == 1:
-                if v >= ev:
-                    ext = i
-                elif ev - v >= RISE_TH:
-                    zig.append((ext, "H"))
-                    trend, ext = -1, i
-            else:
-                if v <= ev:
-                    ext = i
-                elif v - ev >= RISE_TH:
-                    zig.append((ext, "L"))
-                    trend, ext = 1, i
-        rise: list[tuple[int, int]] = []
-        for k in range(len(zig) - 1):
-            if zig[k][1] == "L" and zig[k + 1][1] == "H":
-                rise.append((zig[k][0], zig[k + 1][0]))
-        if trend == 1 and zig and zig[-1][1] == "L":
-            rise.append((zig[-1][0], ext))
-
-        # 上升段裁剪到 [start, end] 窗口
-        i_start = next((i for i, d in enumerate(dates) if d >= start), -1)
-        i_end = max((i for i, d in enumerate(dates) if d <= end), default=-1)
-        segs: list[tuple[str, str]] = []
-        for a, b in rise:
-            ca, cb = max(a, i_start), min(b, i_end)
-            if i_start < 0 or i_end < i_start or cb < ca:
-                continue
-            segs.append((dates[ca], dates[cb]))
 
         # 逐股按段内首末后复权收盘复利（pandas 向量化，避免百万行逐行 Python 循环被 GIL 拖死）
         rows = conn.execute(text(
@@ -6736,12 +6717,13 @@ _OPRISK_RANK_CACHE: dict = {}
 _OPRISK_RANK_CACHE_TTL = 1800
 _OPRISK_RANK_LOCK = threading.Lock()
 _OPRISK_RANK_SNAPSHOT_TABLE = "market_oprisk_rise_rank"
-_OPRISK_RANK_SNAPSHOT_VERSION = 7
+_OPRISK_RANK_SNAPSHOT_VERSION = 10
 _OPRISK_BOARD_SNAPSHOT_TABLE = "market_oprisk_board_snapshot"
 _OPRISK_SCORE_HISTORY_TABLE = "market_oprisk_score_history"
 _OPRISK_SCORE_HISTORY_LOCK = threading.Lock()
 _OPRISK_STRATEGY_SNAPSHOT_TABLE = "market_oprisk_strategy_summary"
-_OPRISK_STRATEGY_SNAPSHOT_VERSION = 2
+_OPRISK_STRATEGY_SNAPSHOT_TABLE_CAUSAL = "market_oprisk_strategy_summary_causal"
+_OPRISK_STRATEGY_SNAPSHOT_VERSION = 3
 _OPRISK_STRATEGY_LOCK = threading.Lock()
 _OPRISK_STRATEGIES: tuple[tuple[str, str, str, str, str], ...] = (
     ("cyb-return", "cyb", "创业板", "return", "收益榜"),
@@ -6749,6 +6731,17 @@ _OPRISK_STRATEGIES: tuple[tuple[str, str, str, str, str], ...] = (
     ("star-return", "star", "科创板", "return", "收益榜"),
     ("star-win", "star", "科创板", "win_rate", "胜率榜"),
 )
+
+
+def _normalize_oprisk_segment_mode(segment_mode: Optional[str]) -> str:
+    """校验机会风险时段口径：history 历史回测 / causal 因果判断。"""
+    mode = str(segment_mode or "history").strip().lower()
+    if mode not in ("history", "causal"):
+        raise HTTPException(status_code=400, detail={
+            "error": "bad_request",
+            "message": "segment_mode 仅支持 history / causal",
+        })
+    return mode
 
 
 def _oprisk_rank_rise_state(vals: list[float]) -> tuple[list[tuple[int, int]], int]:
@@ -6798,6 +6791,123 @@ def _oprisk_rank_rise_state(vals: list[float]) -> tuple[list[tuple[int, int]], i
 def _oprisk_rank_rise_segments(vals: list[float]) -> list[tuple[int, int]]:
     """3 日居中平滑 + 之字转折分段（≥2pct）→ 上升段索引（与 top-movers 同口径）。"""
     return _oprisk_rank_rise_state(vals)[0]
+
+
+def _oprisk_causal_score(
+    over_pctile: Optional[float], under_pctile: Optional[float],
+) -> Optional[int]:
+    """机会风险综合评分（与前端 scoreOf 一致；Math.round 按四舍五入）。"""
+    if over_pctile is None or under_pctile is None:
+        return None
+    raw = 50.0 + (float(under_pctile) - float(over_pctile)) / 2.0
+    return max(0, min(100, int(math.floor(raw + 0.5))))
+
+
+def _oprisk_causal_rank_rise_segments(
+    scores: list[Optional[int]],
+    risks: list[Optional[float]],
+) -> list[tuple[int, int]]:
+    """因果判断口径的上升段索引（与前端图表口径一致）。
+
+    - 当日评分 < 50：连续 1 个未上升日即可确认；< 80：连续 3 日；
+      80 及以上不触发；评分 < 20 不额外排除。
+    - 每个下降日要求评分未上升（含持平）且风险值严格高于前一日。
+    - 缺失评分或风险值视为不满足。
+    """
+    if not scores or len(scores) != len(risks):
+        return []
+    n = len(scores)
+    state = [False] * n
+    for i, score in enumerate(scores):
+        if score is None:
+            continue
+        required = 1 if score < 50 else 3 if score < 80 else 0
+        if not required:
+            continue
+        ok = True
+        for k in range(required):
+            j = i - k
+            if j - 1 < 0:
+                ok = False
+                break
+            cur_score, prev_score = scores[j], scores[j - 1]
+            cur_risk, prev_risk = risks[j], risks[j - 1]
+            if (
+                cur_score is None or prev_score is None
+                or cur_risk is None or prev_risk is None
+                or not (cur_score <= prev_score and cur_risk > prev_risk)
+            ):
+                ok = False
+                break
+        state[i] = ok
+
+    segments: list[tuple[int, int]] = []
+    start = -1
+    for i, active in enumerate(state):
+        if active and start < 0:
+            start = i
+        if not active and start >= 0:
+            segments.append((start, i - 1))
+            start = -1
+    if start >= 0:
+        segments.append((start, n - 1))
+    return segments
+
+
+def _oprisk_rolling_pctile_1y(values: list[Optional[float]]) -> list[Optional[float]]:
+    """近 250 个交易日滚动分位（含当日），与 KDJ breadth 接口同口径。"""
+    import bisect as _bisect
+
+    out: list[Optional[float]] = [None] * len(values)
+    for i, value in enumerate(values):
+        if value is None:
+            continue
+        window = sorted(
+            float(x) for x in values[max(0, i - 249):i + 1] if x is not None
+        )
+        if len(window) < 30:
+            continue
+        v = float(value)
+        lo = _bisect.bisect_left(window, v)
+        hi = _bisect.bisect_right(window, v)
+        out[i] = round(((lo + hi) / 2) / len(window) * 100, 1)
+    return out
+
+
+def _oprisk_causal_all_series(
+    rows: list[Any],
+) -> tuple[list[str], list[tuple[int, int]]]:
+    """全市场 KDJ breadth 行（date, over_pct, under_pct）→ 因果上升段。"""
+    dates = [str(r[0]) for r in rows]
+    over = [float(r[1]) if r[1] is not None else None for r in rows]
+    under = [float(r[2]) if r[2] is not None else None for r in rows]
+    over_pctile = _oprisk_rolling_pctile_1y(over)
+    under_pctile = _oprisk_rolling_pctile_1y(under)
+    scores = [
+        _oprisk_causal_score(over_pctile[i], under_pctile[i])
+        for i in range(len(rows))
+    ]
+    risks = [round(v, 2) if v is not None else None for v in over]
+    return dates, _oprisk_causal_rank_rise_segments(scores, risks)
+
+
+def _oprisk_causal_points_series(
+    points: list[KdjBreadthPoint],
+) -> tuple[list[str], list[tuple[int, int]]]:
+    """板块 breadth 点（创业板/科创板）→ 因果上升段；无指数收盘的休市残留点不参与。"""
+    trade_points = [p for p in points if p.sh_close is not None]
+    scores = [
+        _oprisk_causal_score(p.over_pctile_1y, p.under_pctile_1y)
+        for p in trade_points
+    ]
+    risks = [
+        round(float(p.over_pct), 2) if p.over_pct is not None else None
+        for p in trade_points
+    ]
+    return (
+        [p.date for p in trade_points],
+        _oprisk_causal_rank_rise_segments(scores, risks),
+    )
 
 
 def _oprisk_causal_rising(
@@ -6994,13 +7104,15 @@ def _oprisk_previous_scores(
         code = str(cur.get("code") or "")
         if not code or current_scores.get(code) is None:
             continue
-        try:
-            history = _stock_score_periods(market, code, end_iso)
-        except Exception:  # noqa: BLE001 - 个别股票取历史失败不应阻断排行
-            logger.warning("oprisk previous score failed for %s %s", market, code, exc_info=True)
-            continue
-        if histories_out is not None:
-            histories_out[code] = history
+        history = (histories_out or {}).get(code)
+        if history is None:
+            try:
+                history = _stock_score_periods(market, code, end_iso)
+            except Exception:  # noqa: BLE001 - 个别股票取历史失败不应阻断排行
+                logger.warning("oprisk previous score failed for %s %s", market, code, exc_info=True)
+                continue
+            if histories_out is not None:
+                histories_out[code] = history
         days = sorted(history)
         if len(days) >= 2:
             out[code] = int(history[days[-2]])
@@ -7051,6 +7163,38 @@ def _oprisk_top_score_ranking(scored: list[OpriskScoreRankItem]) -> list[OpriskS
     return sorted(top_a + top_hk, key=lambda item: (-item.score, item.code, item.market))
 
 
+def _oprisk_build_score_rankings(
+    boards: list[OpriskRankBoard],
+    a_scores: dict[str, float],
+    hk_scores: dict[str, float],
+    a_components: dict[str, dict],
+    hk_components: dict[str, dict],
+    score_date_a: Optional[str],
+    score_date_hk: Optional[str],
+    histories: Optional[dict] = None,
+) -> tuple[list[OpriskScoreRankItem], list[OpriskScoreRankItem]]:
+    """按给定口径的收益/胜率榜构造评分排行，并复用/补齐候选历史评分侧表。"""
+    candidates = _oprisk_score_candidates(boards)
+    a_histories = histories.setdefault("A", {}) if histories is not None else None
+    hk_histories = histories.setdefault("HK", {}) if histories is not None else None
+    a_previous = _oprisk_previous_scores(
+        "A", candidates, a_scores, score_date_a, histories_out=a_histories,
+    )
+    hk_previous = _oprisk_previous_scores(
+        "HK", candidates, hk_scores, score_date_hk, histories_out=hk_histories,
+    )
+    score_ranking_all = _oprisk_score_ranking_items(
+        candidates,
+        a_scores,
+        hk_scores,
+        a_components,
+        hk_components,
+        a_previous,
+        hk_previous,
+    )
+    return _oprisk_top_score_ranking(score_ranking_all), score_ranking_all
+
+
 def _oprisk_pick_score_ranking(
     boards: list[OpriskRankBoard],
     a_scores: dict[str, float],
@@ -7090,42 +7234,20 @@ def _attach_oprisk_rank_scores(
                     item.overheat_score = component.get("overheat_score")
 
 
-def _build_oprisk_rise_rankings(
-    latest: str,
-    *,
-    histories_out: Optional[dict] = None,
-    matrices_out: Optional[dict] = None,
-) -> OpriskRiseRankingsResponse:
+def _oprisk_build_rank_boards(
+    series_by_board: dict[str, tuple[list[str], list[tuple[int, int]]]],
+    matrices: tuple,
+) -> list[OpriskRankBoard]:
+    """按板块日期序列与上升段索引，计算 3 板块 × 6 时段的累计收益/胜率排行。"""
     from datetime import timedelta as _timedelta
 
-    from src.storage import DatabaseManager
-
-    db = DatabaseManager()
-    with db.get_session() as session:
-        conn = session.connection()
-        kdj_rows = conn.execute(text(
-            "SELECT date, over_pct FROM market_kdj_daily WHERE over_pct IS NOT NULL ORDER BY date"
-        )).fetchall()
-        session.commit()
-
-    board_points: dict[str, list[tuple[str, float]]] = {
-        "all": [(str(r[0]), float(r[1])) for r in kdj_rows]
-    }
-    for b in ("cyb", "star"):
-        board_resp = _board_kdj_breadth(b)
-        board_points[b] = [(p.date, float(p.over_pct)) for p in board_resp.points if p.over_pct is not None]
-    start_date = min(pts[0][0] for pts in board_points.values() if pts)
-    end_date = latest
-
-    amat, hmat, a_names, hk_names = _load_oprisk_rank_matrices(start_date, end_date)
-    if matrices_out is not None:
-        matrices_out["matrices"] = (amat, hmat, a_names, hk_names)
-
+    amat, hmat, a_names, hk_names = matrices
     boards_out: list[OpriskRankBoard] = []
     for board, board_label in _OPRISK_RANK_BOARDS:
-        pts = board_points[board]
-        dates = [p[0] for p in pts]
-        rise = _oprisk_rank_rise_segments([p[1] for p in pts])
+        dates, rise = series_by_board[board]
+        if not dates:
+            boards_out.append(OpriskRankBoard(board=board, label=board_label, windows=[]))
+            continue
         last_dt = date.fromisoformat(dates[-1])
         windows_out: list[OpriskRankWindow] = []
         for wkey, wlabel, wdays in _OPRISK_RANK_WINDOWS:
@@ -7174,6 +7296,65 @@ def _build_oprisk_rise_rankings(
                 win_rate_items=win_rate_items,
             ))
         boards_out.append(OpriskRankBoard(board=board, label=board_label, windows=windows_out))
+    return boards_out
+
+
+def _build_oprisk_rise_rankings(
+    latest: str,
+    *,
+    histories_out: Optional[dict] = None,
+    matrices_out: Optional[dict] = None,
+) -> OpriskRiseRankingsResponse:
+    from src.storage import DatabaseManager
+
+    db = DatabaseManager()
+    with db.get_session() as session:
+        conn = session.connection()
+        kdj_rows = conn.execute(text(
+            "SELECT date, over_pct, under_pct FROM market_kdj_daily ORDER BY date"
+        )).fetchall()
+        session.commit()
+
+    board_resps: dict[str, KdjBreadthResponse] = {}
+    for b in ("cyb", "star"):
+        board_resps[b] = _board_kdj_breadth(b)
+
+    history_series: dict[str, tuple[list[str], list[tuple[int, int]]]] = {}
+    causal_series: dict[str, tuple[list[str], list[tuple[int, int]]]] = {}
+    all_hist = [(str(r[0]), float(r[1])) for r in kdj_rows if r[1] is not None]
+    history_series["all"] = (
+        [p[0] for p in all_hist],
+        _oprisk_rank_rise_segments([p[1] for p in all_hist]),
+    )
+    causal_series["all"] = _oprisk_causal_all_series(kdj_rows)
+    for b in ("cyb", "star"):
+        board_resp = board_resps[b]
+        hist_pts = [
+            (p.date, float(p.over_pct))
+            for p in board_resp.points
+            if p.over_pct is not None
+        ]
+        history_series[b] = (
+            [p[0] for p in hist_pts],
+            _oprisk_rank_rise_segments([p[1] for p in hist_pts]),
+        )
+        causal_series[b] = _oprisk_causal_points_series(board_resp.points)
+    start_dates = [
+        dates[0]
+        for series in (history_series, causal_series)
+        for dates, _rise in series.values()
+        if dates
+    ]
+    start_date = min(start_dates)
+    end_date = latest
+
+    matrix_bundle = _load_oprisk_rank_matrices(start_date, end_date)
+    amat, hmat, a_names, hk_names = matrix_bundle
+    if matrices_out is not None:
+        matrices_out["matrices"] = matrix_bundle
+
+    boards_out = _oprisk_build_rank_boards(history_series, matrix_bundle)
+    causal_boards_out = _oprisk_build_rank_boards(causal_series, matrix_bundle)
 
     a_scores: dict[str, float] = {}
     hk_scores: dict[str, float] = {}
@@ -7212,37 +7393,46 @@ def _build_oprisk_rise_rankings(
     except Exception:
         logger.warning("oprisk score ranking: HK scores unavailable", exc_info=True)
     _attach_oprisk_rank_scores(boards_out, a_scores, hk_scores, a_components, hk_components)
-    candidates = _oprisk_score_candidates(boards_out)
-    a_histories: dict[str, dict[str, int]] = {}
-    hk_histories: dict[str, dict[str, int]] = {}
-    a_previous = _oprisk_previous_scores(
-        "A", candidates, a_scores, score_date_a, histories_out=a_histories,
+    _attach_oprisk_rank_scores(
+        causal_boards_out, a_scores, hk_scores, a_components, hk_components,
     )
-    hk_previous = _oprisk_previous_scores(
-        "HK", candidates, hk_scores, score_date_hk, histories_out=hk_histories,
-    )
+    histories: Optional[dict] = None
     if histories_out is not None:
         histories_out.clear()
-        histories_out.update({"A": a_histories, "HK": hk_histories})
-    score_ranking_all = _oprisk_score_ranking_items(
-        candidates,
+        histories_out.update({"A": {}, "HK": {}})
+        histories = histories_out
+    score_ranking, score_ranking_all = _oprisk_build_score_rankings(
+        boards_out,
         a_scores,
         hk_scores,
         a_components,
         hk_components,
-        a_previous,
-        hk_previous,
+        score_date_a,
+        score_date_hk,
+        histories=histories,
     )
-    score_ranking = _oprisk_top_score_ranking(score_ranking_all)
+    causal_score_ranking, causal_score_ranking_all = _oprisk_build_score_rankings(
+        causal_boards_out,
+        a_scores,
+        hk_scores,
+        a_components,
+        hk_components,
+        score_date_a,
+        score_date_hk,
+        histories=histories,
+    )
 
     return OpriskRiseRankingsResponse(
         latest_date=latest,
         limit_a=_OPRISK_RANK_LIMIT_A,
         limit_hk=_OPRISK_RANK_LIMIT_HK,
         boards=boards_out,
+        causal_boards=causal_boards_out,
         snapshot_version=_OPRISK_RANK_SNAPSHOT_VERSION,
         score_ranking=score_ranking,
         score_ranking_all=score_ranking_all,
+        causal_score_ranking=causal_score_ranking,
+        causal_score_ranking_all=causal_score_ranking_all,
         score_date_a=score_date_a,
         score_date_hk=score_date_hk,
     )
@@ -7307,16 +7497,36 @@ def _oprisk_strategy_top5(
     limits: dict,
     as_of: str,
     rank_mode: str,
+    *,
+    segment_mode: str = "history",
+    causal_points=None,
 ) -> list[dict]:
-    """按 as_of 当日可见数据重算该板块 3年/5年/全量榜单，返回平均盈利时段占比 TOP5。"""
+    """按 as_of 当日可见数据重算该板块 3年/5年/全量榜单（按 segment_mode 取上升段），返回平均盈利时段占比 TOP5。"""
     from datetime import timedelta as _timedelta
 
-    pts = [(d, v) for d, v in board_points if d <= as_of]
-    if not pts:
-        return []
-    dates = [p[0] for p in pts]
-    rise = _oprisk_rank_rise_segments([p[1] for p in pts])
-    last_dt = date.fromisoformat(dates[-1])
+    if segment_mode == "causal":
+        dates_all, rise_all = _oprisk_causal_points_series(causal_points or [])
+        end = len(dates_all)
+        for i, day in enumerate(dates_all):
+            if day > as_of:
+                end = i
+                break
+        dates = dates_all[:end]
+        if not dates:
+            return []
+        rise = [
+            (a, min(b, end - 1))
+            for a, b in rise_all
+            if a < end
+        ]
+        last_dt = date.fromisoformat(dates[-1])
+    else:
+        pts = [(d, v) for d, v in board_points if d <= as_of]
+        if not pts:
+            return []
+        dates = [p[0] for p in pts]
+        rise = _oprisk_rank_rise_segments([p[1] for p in pts])
+        last_dt = date.fromisoformat(dates[-1])
     stats: dict[tuple[str, str], dict] = {}
     for wkey, _wlabel, wdays in _OPRISK_RANK_WINDOWS:
         if wkey in ("1m", "3m", "1y"):
@@ -7459,6 +7669,7 @@ def _build_oprisk_strategy_summaries(
     latest: str,
     *,
     preloaded_matrices: Optional[tuple] = None,
+    segment_mode: str = "history",
 ) -> OpriskStrategySummariesResponse:
     """重放近一年上升段，计算四套固定筛选策略的选股与策略级业绩。
 
@@ -7466,17 +7677,26 @@ def _build_oprisk_strategy_summaries(
     起点的首个上升段按窗口首日裁剪（与 1 年排行同口径）。每个上升段开始日均使用
     当日可见数据重算该板块 3年/5年/全量榜单，再取平均盈利时段占比 TOP5 中当日
     评分最高的个股；段内首末收盘复利得到策略收益，盈利段占比得到策略胜率。
+    segment_mode=history 使用历史之字上升段，causal 使用因果判断口径上升段。
     """
     from datetime import timedelta as _timedelta
 
+    segment_mode = _normalize_oprisk_segment_mode(segment_mode)
     board_points: dict[str, list[tuple[str, float]]] = {}
+    causal_points: dict[str, list] = {}
+    causal_series: dict[str, tuple[list[str], list[tuple[int, int]]]] = {}
     for b in ("cyb", "star"):
         board_resp = _board_kdj_breadth(b)
         board_points[b] = [
             (p.date, float(p.over_pct)) for p in board_resp.points if p.over_pct is not None
         ]
+        if segment_mode == "causal":
+            causal_points[b] = board_resp.points
+            causal_series[b] = _oprisk_causal_points_series(board_resp.points)
     if any(not pts for pts in board_points.values()):
         raise ValueError("创业板/科创板风险曲线无可用数据")
+    if segment_mode == "causal" and any(not causal_series[b][0] for b in ("cyb", "star")):
+        raise ValueError("创业板/科创板因果判断口径无可用交易数据")
     rising_boards = _oprisk_rising_boards_from_points(board_points)
     start_date = min(pts[0][0] for pts in board_points.values())
     if preloaded_matrices is not None:
@@ -7496,8 +7716,13 @@ def _build_oprisk_strategy_summaries(
 
     for strategy_key, board, board_label, mode, mode_label in _OPRISK_STRATEGIES:
         points = board_points[board]
-        dates = [p[0] for p in points]
-        rise = _oprisk_rank_rise_segments([p[1] for p in points])
+        if segment_mode == "causal":
+            dates, rise = causal_series[board]
+            board_causal_points = causal_points[board]
+        else:
+            dates = [p[0] for p in points]
+            rise = _oprisk_rank_rise_segments([p[1] for p in points])
+            board_causal_points = None
         last_dt = date.fromisoformat(dates[-1])
         start_iso = (last_dt - _timedelta(days=366)).isoformat()
         i_start = next((i for i, d in enumerate(dates) if d >= start_iso), 0)
@@ -7507,7 +7732,10 @@ def _build_oprisk_strategy_summaries(
         segments: list[OpriskStrategySegment] = []
         raw_returns: list[Optional[float]] = []
         for a, b in segs:
-            top5 = _oprisk_strategy_top5(points, matrices, names, limits, a, mode)
+            top5 = _oprisk_strategy_top5(
+                points, matrices, names, limits, a, mode,
+                segment_mode=segment_mode, causal_points=board_causal_points,
+            )
             selected: Optional[dict] = None
             for row in top5:
                 score = _oprisk_strategy_score(
@@ -7585,6 +7813,7 @@ def _build_oprisk_strategy_summaries(
     return OpriskStrategySummariesResponse(
         latest_date=latest,
         window_start=min(window_starts) if window_starts else None,
+        segment_mode=segment_mode,
         any_board_rising=bool(rising_boards),
         rising_boards=rising_boards,
         snapshot_version=_OPRISK_STRATEGY_SNAPSHOT_VERSION,
@@ -7595,9 +7824,18 @@ def _build_oprisk_strategy_summaries(
 def _oprisk_score_histories_from_snapshot(resp: OpriskRiseRankingsResponse) -> dict:
     """为缺少历史侧表的旧快照补算候选股逐日评分（仅升级后的首次请求触发）。"""
     histories: dict[str, dict[str, dict[str, int]]] = {"A": {}, "HK": {}}
-    items = resp.score_ranking_all or resp.score_ranking
+    items = [
+        *list(resp.score_ranking_all or resp.score_ranking),
+        *list(resp.causal_score_ranking_all or resp.causal_score_ranking),
+    ]
     for market, end_date in (("A", resp.score_date_a), ("HK", resp.score_date_hk)):
-        market_items = [it for it in items if it.market == market]
+        seen: set[str] = set()
+        market_items = []
+        for it in items:
+            if it.market != market or it.code in seen:
+                continue
+            seen.add(it.code)
+            market_items.append(it)
         if not market_items:
             continue
         current_scores = {it.code: float(it.score) for it in market_items}
@@ -7782,23 +8020,36 @@ def _save_oprisk_rise_rank_snapshot(
         session.commit()
 
 
-def _ensure_oprisk_strategy_snapshot_table(conn) -> None:
+def _oprisk_strategy_snapshot_table(segment_mode: str) -> str:
+    return (
+        _OPRISK_STRATEGY_SNAPSHOT_TABLE_CAUSAL
+        if segment_mode == "causal"
+        else _OPRISK_STRATEGY_SNAPSHOT_TABLE
+    )
+
+
+def _ensure_oprisk_strategy_snapshot_table(conn, segment_mode: str = "history") -> None:
+    table = _oprisk_strategy_snapshot_table(segment_mode)
     conn.execute(text(
-        f"CREATE TABLE IF NOT EXISTS {_OPRISK_STRATEGY_SNAPSHOT_TABLE}("
+        f"CREATE TABLE IF NOT EXISTS {table}("
         "latest_date TEXT PRIMARY KEY, payload_json TEXT NOT NULL, updated_at TEXT NOT NULL)"
     ))
 
 
-def _load_oprisk_strategy_snapshot(latest_date: str) -> Optional[OpriskStrategySummariesResponse]:
-    """读取策略级近一年业绩快照（按 latest_date 精确匹配）。"""
+def _load_oprisk_strategy_snapshot(
+    latest_date: str, segment_mode: str = "history",
+) -> Optional[OpriskStrategySummariesResponse]:
+    """读取指定口径的策略级近一年业绩快照（按 latest_date 精确匹配）。"""
     from src.storage import DatabaseManager
 
+    segment_mode = _normalize_oprisk_segment_mode(segment_mode)
+    table = _oprisk_strategy_snapshot_table(segment_mode)
     db = DatabaseManager()
     with db.get_session() as session:
         conn = session.connection()
-        _ensure_oprisk_strategy_snapshot_table(conn)
+        _ensure_oprisk_strategy_snapshot_table(conn, segment_mode)
         row = conn.execute(text(
-            f"SELECT payload_json FROM {_OPRISK_STRATEGY_SNAPSHOT_TABLE} WHERE latest_date = :d"
+            f"SELECT payload_json FROM {table} WHERE latest_date = :d"
         ), {"d": latest_date}).fetchone()
         session.commit()
     if not row:
@@ -7811,28 +8062,33 @@ def _load_oprisk_strategy_snapshot(latest_date: str) -> Optional[OpriskStrategyS
     if (
         parsed.latest_date != latest_date
         or parsed.snapshot_version < _OPRISK_STRATEGY_SNAPSHOT_VERSION
+        or parsed.segment_mode != segment_mode
     ):
         return None
     return parsed
 
 
-def _save_oprisk_strategy_snapshot(resp: OpriskStrategySummariesResponse) -> None:
-    """保存最新策略级业绩快照（只保留最新一条）。"""
+def _save_oprisk_strategy_snapshot(
+    resp: OpriskStrategySummariesResponse, segment_mode: Optional[str] = None,
+) -> None:
+    """保存指定口径的最新策略级业绩快照（每个口径只保留最新一条）。"""
     from datetime import datetime as _datetime
 
     from src.storage import DatabaseManager
 
+    segment_mode = _normalize_oprisk_segment_mode(segment_mode or resp.segment_mode)
+    table = _oprisk_strategy_snapshot_table(segment_mode)
     now = _datetime.now().isoformat(timespec="seconds")
     db = DatabaseManager()
     with db.get_session() as session:
         conn = session.connection()
-        _ensure_oprisk_strategy_snapshot_table(conn)
+        _ensure_oprisk_strategy_snapshot_table(conn, segment_mode)
         conn.execute(text(
-            f"INSERT OR REPLACE INTO {_OPRISK_STRATEGY_SNAPSHOT_TABLE}"
+            f"INSERT OR REPLACE INTO {table}"
             "(latest_date, payload_json, updated_at) VALUES (:d, :p, :u)"
         ), {"d": resp.latest_date, "p": resp.model_dump_json(), "u": now})
         conn.execute(text(
-            f"DELETE FROM {_OPRISK_STRATEGY_SNAPSHOT_TABLE} WHERE latest_date <> :d"
+            f"DELETE FROM {table} WHERE latest_date <> :d"
         ), {"d": resp.latest_date})
         session.commit()
 
@@ -7922,13 +8178,18 @@ def refresh_oprisk_rise_rank_snapshot() -> bool:
     )
     _save_oprisk_rise_rank_snapshot(resp, histories=histories)
     _OPRISK_RANK_CACHE.clear()
-    try:
-        strategy_resp = _build_oprisk_strategy_summaries(
-            latest, preloaded_matrices=matrices.get("matrices"),
-        )
-        _save_oprisk_strategy_snapshot(strategy_resp)
-    except Exception:  # noqa: BLE001 - strategy snapshot is best-effort during refresh
-        logger.warning("oprisk strategy snapshot refresh failed", exc_info=True)
+    for segment_mode in ("history", "causal"):
+        try:
+            strategy_resp = _build_oprisk_strategy_summaries(
+                latest,
+                preloaded_matrices=matrices.get("matrices"),
+                segment_mode=segment_mode,
+            )
+            _save_oprisk_strategy_snapshot(strategy_resp, segment_mode=segment_mode)
+        except Exception:  # noqa: BLE001 - strategy snapshot is best-effort during refresh
+            logger.warning(
+                "oprisk %s strategy snapshot refresh failed", segment_mode, exc_info=True,
+            )
     return True
 
 
@@ -8027,10 +8288,13 @@ def _with_current_oprisk_rising(
     responses={404: {"model": ErrorResponse}, 500: {"model": ErrorResponse}},
     summary="机会风险·四套固定筛选策略近一年业绩与最新上升段选股",
 )
-def get_oprisk_strategy_summaries() -> OpriskStrategySummariesResponse:
+def get_oprisk_strategy_summaries(
+    segment_mode: Optional[str] = None,
+) -> OpriskStrategySummariesResponse:
     """重放近一年上升段，返回四套筛选策略的收益、胜率、乘积排名与最新选股。"""
     from src.storage import DatabaseManager
 
+    segment_mode = _normalize_oprisk_segment_mode(segment_mode)
     db = DatabaseManager()
     with db.get_session() as session:
         latest = session.connection().execute(text(
@@ -8044,16 +8308,16 @@ def get_oprisk_strategy_summaries() -> OpriskStrategySummariesResponse:
             "message": "market_kdj_daily 无数据，请先运行 scripts/backfill_kdj_breadth.py",
         })
 
-    snapshot = _load_oprisk_strategy_snapshot(latest)
+    snapshot = _load_oprisk_strategy_snapshot(latest, segment_mode)
     if snapshot is not None:
         return _with_current_oprisk_rising(snapshot)
 
     with _OPRISK_STRATEGY_LOCK:
-        snapshot = _load_oprisk_strategy_snapshot(latest)
+        snapshot = _load_oprisk_strategy_snapshot(latest, segment_mode)
         if snapshot is not None:
             return _with_current_oprisk_rising(snapshot)
         try:
-            resp = _build_oprisk_strategy_summaries(latest)
+            resp = _build_oprisk_strategy_summaries(latest, segment_mode=segment_mode)
         except HTTPException:
             raise
         except Exception as exc:  # noqa: BLE001
@@ -8062,7 +8326,7 @@ def get_oprisk_strategy_summaries() -> OpriskStrategySummariesResponse:
                 "error": "internal_error", "message": str(exc),
             }) from exc
         try:
-            _save_oprisk_strategy_snapshot(resp)
+            _save_oprisk_strategy_snapshot(resp, segment_mode=segment_mode)
         except Exception:  # noqa: BLE001 - snapshot save is best-effort
             logger.warning("oprisk strategy snapshot save failed", exc_info=True)
         return _with_current_oprisk_rising(resp)
@@ -8077,11 +8341,13 @@ def get_oprisk_strategy_summaries() -> OpriskStrategySummariesResponse:
 def get_oprisk_score_percentiles(
     start: str = Query(..., description="区间开始日期 YYYY-MM-DD"),
     end: str = Query(..., description="区间结束日期 YYYY-MM-DD"),
+    segment_mode: Optional[str] = None,
 ) -> OpriskScorePercentilesResponse:
     """返回评分排行候选的当前评分在 [start, end] 历史评分中的 mid-rank 百分位。
 
     区间由机会风险主图当前选择的时间范围（含手动缩放）传入，不在此接口内固定窗口。
     """
+    segment_mode = _normalize_oprisk_segment_mode(segment_mode)
     try:
         date.fromisoformat(start)
         date.fromisoformat(end)
@@ -8099,6 +8365,17 @@ def get_oprisk_score_percentiles(
     snapshot = _load_latest_oprisk_rise_rank_snapshot()
     if snapshot is None:
         snapshot = get_oprisk_rise_rankings()
+
+    score_items = (
+        snapshot.causal_score_ranking_all or snapshot.causal_score_ranking
+        if segment_mode == "causal"
+        else snapshot.score_ranking_all or snapshot.score_ranking
+    )
+    if not score_items:
+        raise HTTPException(status_code=404, detail={
+            "error": "not_found",
+            "message": "排行快照缺少当前口径的评分排行，请等待快照重建",
+        })
 
     histories = _load_oprisk_score_histories(snapshot.latest_date)
     if histories is None:
@@ -8120,7 +8397,7 @@ def get_oprisk_score_percentiles(
                     )
 
     items: list[OpriskScorePercentileItem] = []
-    for item in (snapshot.score_ranking_all or snapshot.score_ranking):
+    for item in score_items:
         history = (
             (histories.get(item.market) or {}).get(item.code) or {}
             if histories else {}

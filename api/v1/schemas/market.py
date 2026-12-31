@@ -1140,13 +1140,25 @@ class OpriskRiseRankingsResponse(BaseModel):
     limit_a: int = 10
     limit_hk: int = 5
     boards: List[OpriskRankBoard] = []
-    snapshot_version: int = Field(1, description="快照结构版本；5 起排行项携带当前技术评分，6 起携带趋势/机会/过热分项，7 起全量评分排行携带上一交易日评分与变化")
+    causal_boards: List[OpriskRankBoard] = Field(
+        default=[],
+        description="因果判断口径的上升段排行（与 boards 同结构，使用当前综合评分分档/风险值上升规则重算）",
+    )
+    snapshot_version: int = Field(1, description="快照结构版本；5 起排行项携带当前技术评分，6 起携带趋势/机会/过热分项，7 起全量评分排行携带上一交易日评分与变化，8 起包含因果判断排行，9 起因果判断排行项携带当前技术评分，10 起包含因果判断口径评分排行")
     score_ranking: List[OpriskScoreRankItem] = Field(
         default=[], description="评分榜入选：候选池为收益榜 + 胜率榜全部个股，A 股前 5 + 港股前 3（用于评分榜标记）"
     )
     score_ranking_all: List[OpriskScoreRankItem] = Field(
         default=[],
         description="全量个股评分排行：候选池为收益榜 + 胜率榜全部个股，含当前评分、分项、上一交易日评分与变化",
+    )
+    causal_score_ranking: List[OpriskScoreRankItem] = Field(
+        default=[],
+        description="因果判断口径评分榜入选：候选池为因果判断收益榜 + 胜率榜全部个股，A 股前 5 + 港股前 3",
+    )
+    causal_score_ranking_all: List[OpriskScoreRankItem] = Field(
+        default=[],
+        description="因果判断口径全量个股评分排行：候选池为因果判断收益榜 + 胜率榜全部个股",
     )
     score_date_a: Optional[str] = None
     score_date_hk: Optional[str] = None
@@ -1217,9 +1229,12 @@ class OpriskStrategySummary(BaseModel):
 class OpriskStrategySummariesResponse(BaseModel):
     latest_date: str
     window_start: Optional[str] = None
+    segment_mode: str = Field(
+        "history", description="策略回放使用的上升段口径：history 历史回测 / causal 因果判断"
+    )
     snapshot_version: int = Field(
         1,
-        description="策略快照结构版本；2 起以非负收益策略乘积合计计算 weight_pct",
+        description="策略快照结构版本；2 起以非负收益策略乘积合计计算 weight_pct，3 起区分历史/因果口径",
     )
     any_board_rising: bool = Field(
         False,

@@ -190,6 +190,25 @@ const smooth3Values = (arr: (number | null)[]): (number | null)[] =>
 const compositeScoreOf = (p: KdjBreadthPoint): number =>
   Math.max(0, Math.min(100, Math.round(50 + ((p.under_pctile_1y ?? 0) - (p.over_pctile_1y ?? 0)) / 2)));
 
+// 因果判断口径的上升段（返回索引基于入参 points）：交易日的综合评分分档连降且风险值同步上升。
+// 无指数收盘的休市日残留点不参与；评分/风险值缺失会打断连续条件。
+const causalRiseSegsForPoints = (points: KdjBreadthPoint[]): { a: number; b: number }[] => {
+  const tradeIdxs: number[] = [];
+  const scores: (number | null)[] = [];
+  const risks: (number | null)[] = [];
+  for (let i = 0; i < points.length; i += 1) {
+    const p = points[i];
+    if (p.sh_close == null) continue;
+    tradeIdxs.push(i);
+    scores.push(
+      p.over_pctile_1y != null && p.under_pctile_1y != null ? compositeScoreOf(p) : null,
+    );
+    risks.push(p.over_pct ?? null);
+  }
+  return findScoreDeclineSegments(scores, causalScoreDeclineDays, { riskValues: risks })
+    .map((s) => ({ a: tradeIdxs[s.a], b: tradeIdxs[s.b] }));
+};
+
 // 之字转折段识别：基于传入序列（平滑后），幅度 ≥2 个百分点才确认一段（过滤小幅抖动）。
 // 返回上升段（低→高）与下降段（高→低）列表；末尾仍在延伸的趋势段框到最后一点
 const RISE_TH = 2;
@@ -898,12 +917,13 @@ const ScoreStrategyCards: React.FC<{
 
 const OpriskRiseRankingsSection: React.FC<{
   data: OpriskRiseRankingsResponse | null;
+  segmentSource: SegmentSource;
   loading: boolean;
   error: string | null;
   onPick: (item: OpriskRankItem) => void;
   scoreTopKeys: ReadonlySet<string>;
   summary?: React.ReactNode;
-}> = ({ data, loading, error, onPick, scoreTopKeys, summary }) => {
+}> = ({ data, segmentSource, loading, error, onPick, scoreTopKeys, summary }) => {
   const [expanded, setExpanded] = useState(false);
   const [rankMode, setRankMode] = useState<OpriskRankMode>('return');
   const [rankSort, setRankSort] = useState<OpriskRankMode>('return');
@@ -925,7 +945,7 @@ const OpriskRiseRankingsSection: React.FC<{
         <div className="text-sm font-medium text-foreground">上升段累计收益排行</div>
         {data && (
           <span className="text-[10px] text-tertiary-text">
-            数据截至 {data.latest_date} · A 股前 {data.limit_a}（不含北交所）+ 港股通前 {data.limit_hk} · 段覆盖 ≥80%
+            数据截至 {data.latest_date} · {segmentSource === 'causal' ? '因果判断' : '历史回测'}口径 · A 股前 {data.limit_a}（不含北交所）+ 港股通前 {data.limit_hk} · 段覆盖 ≥80%
           </span>
         )}
       </div>
@@ -1190,6 +1210,34 @@ const OpportunityRiskPanel: React.FC<{
   const [opriskStrategiesLoading, setOpriskStrategiesLoading] = useState(false);
   const [opriskStrategiesError, setOpriskStrategiesError] = useState<string | null>(null);
   const [strategyTabChoice, setStrategyTabChoice] = useState<ScoreStrategyTab | null>(null);
+
+  // 按主图当前时段口径选择排行结果；旧接口没有 causal_boards 时退回历史排行并如实标注口径
+  const rankingCausalAvailable = Array.isArray(opriskRankings?.causal_boards);
+  const rankingSegmentSource: SegmentSource = (
+    segmentSource === 'causal' && rankingCausalAvailable ? 'causal' : 'history'
+  );
+  const opriskRankingsView = useMemo(() => {
+    if (!opriskRankings) return null;
+    const boards = rankingSegmentSource === 'causal'
+      ? (opriskRankings.causal_boards ?? [])
+      : opriskRankings.boards;
+    return { ...opriskRankings, boards };
+  }, [opriskRankings, rankingSegmentSource]);
+
+  // 评分抽屉另需因果评分排行字段；旧接口缺少时退回历史口径，避免把历史评分标成因果
+  const scoreCausalAvailable = Array.isArray(opriskRankings?.causal_score_ranking_all)
+    || Array.isArray(opriskRankings?.causal_score_ranking);
+  const scoreSegmentSource: SegmentSource = (
+    rankingSegmentSource === 'causal' && scoreCausalAvailable ? 'causal' : 'history'
+  );
+  const opriskScoreRankingsView = useMemo(() => {
+    if (!opriskRankings) return null;
+    const boards = scoreSegmentSource === 'causal'
+      ? (opriskRankings.causal_boards ?? [])
+      : opriskRankings.boards;
+    return { ...opriskRankings, boards };
+  }, [opriskRankings, scoreSegmentSource]);
+
   const scorePercentileCacheRef = useRef(new Map<string, Record<string, number | null>>());
   const scorePercentileSeqRef = useRef(0);
   const opriskStrategySeqRef = useRef(0);
@@ -1204,7 +1252,10 @@ const OpportunityRiskPanel: React.FC<{
     opportunity_score?: number | null;
     overheat_score?: number | null;
   }[]>(() => (
-    (opriskRankings?.score_ranking_all ?? opriskRankings?.score_ranking ?? []).map((it) => ({
+    (scoreSegmentSource === 'causal'
+      ? (opriskRankings?.causal_score_ranking_all ?? opriskRankings?.causal_score_ranking ?? [])
+      : (opriskRankings?.score_ranking_all ?? opriskRankings?.score_ranking ?? [])
+    ).map((it) => ({
       stock: { code: it.code, market: it.market, name: it.name ?? it.code, addedAt: 0 },
       score: it.score,
       previous_score: it.previous_score,
@@ -1213,7 +1264,7 @@ const OpportunityRiskPanel: React.FC<{
       opportunity_score: it.opportunity_score,
       overheat_score: it.overheat_score,
     }))
-  ), [opriskRankings]);
+  ), [opriskRankings, scoreSegmentSource]);
 
   const opriskScoreByKey = useMemo(
     () => new Map(opriskScoreDrawerStocks.map((item) => [
@@ -1224,17 +1275,17 @@ const OpportunityRiskPanel: React.FC<{
   );
 
   const scoreDrawerLatestPicks = useMemo(() => {
-    const winRateRankings = opriskRankViewData(opriskRankings, 'win_rate');
+    const winRateRankings = opriskRankViewData(opriskScoreRankingsView, 'win_rate');
     const pickFor = (view: OpriskRiseRankingsResponse | null, board: 'cyb' | 'star') => (
       pickHighestScoredProfitTop(collectOpriskTopProfitRatios(view, board), opriskScoreByKey)
     );
     return {
-      'cyb-return': pickFor(opriskRankings, 'cyb'),
+      'cyb-return': pickFor(opriskScoreRankingsView, 'cyb'),
       'cyb-win': pickFor(winRateRankings, 'cyb'),
-      'star-return': pickFor(opriskRankings, 'star'),
+      'star-return': pickFor(opriskScoreRankingsView, 'star'),
       'star-win': pickFor(winRateRankings, 'star'),
     };
-  }, [opriskRankings, opriskScoreByKey]);
+  }, [opriskScoreRankingsView, opriskScoreByKey]);
 
   const autoStrategyTab: ScoreStrategyTab = opriskStrategies?.any_board_rising ? 'segment' : 'latest';
   const strategyTab = strategyTabChoice ?? autoStrategyTab;
@@ -1263,15 +1314,23 @@ const OpportunityRiskPanel: React.FC<{
     });
   }, [opriskStrategies, scoreDrawerLatestPicks, strategyTab]);
 
-  const loadOpriskStrategies = () => {
+  const loadOpriskStrategies = (mode: SegmentSource = scoreSegmentSource) => {
     const seq = opriskStrategySeqRef.current + 1;
     opriskStrategySeqRef.current = seq;
     setStrategyTabChoice(null);
     setOpriskStrategiesLoading(true);
     setOpriskStrategiesError(null);
-    void fetchOpriskStrategySummaries()
+    setOpriskStrategies((prev) => (
+      prev && prev.segment_mode && prev.segment_mode !== mode ? null : prev
+    ));
+    void fetchOpriskStrategySummaries(mode)
       .then((resp) => {
         if (seq !== opriskStrategySeqRef.current) return;
+        if (mode === 'causal' && resp.segment_mode !== 'causal') {
+          setOpriskStrategies(null);
+          setOpriskStrategiesError('策略接口尚未支持因果判断口径，请重启后端服务');
+          return;
+        }
         setOpriskStrategies(resp);
       })
       .catch((err) => {
@@ -1284,9 +1343,22 @@ const OpportunityRiskPanel: React.FC<{
       });
   };
 
+  // 抽屉打开期间切换主图时段口径时，四套策略需重新按当前口径拉取，避免混用旧口径数据
+  useEffect(() => {
+    if (!scoreDrawerOpen) return;
+    // 策略数据来自外部接口，需在抽屉打开或口径切换后重新拉取
+    // eslint-disable-next-line react-hooks/set-state-in-effect
+    loadOpriskStrategies(scoreSegmentSource);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [scoreDrawerOpen, scoreSegmentSource]);
+
   const opriskScoreTopKeys = useMemo(
-    () => new Set((opriskRankings?.score_ranking ?? []).map((it) => `${it.market}:${it.code}`)),
-    [opriskRankings],
+    () => new Set((
+      scoreSegmentSource === 'causal'
+        ? (opriskRankings?.causal_score_ranking ?? [])
+        : (opriskRankings?.score_ranking ?? [])
+    ).map((it) => `${it.market}:${it.code}`)),
+    [opriskRankings, scoreSegmentSource],
   );
 
   // 板块 breadth 请求序号：切换板块时旧请求可能后返回，不能把旧板块数据写回 data
@@ -1391,20 +1463,7 @@ const OpportunityRiskPanel: React.FC<{
     const rows = data?.points ?? [];
     if (!rows.length) return [];
     if (segmentSource === 'causal') {
-      const tradeIdxs: number[] = [];
-      const scores: (number | null)[] = [];
-      const risks: (number | null)[] = [];
-      for (let i = 0; i < rows.length; i += 1) {
-        const p = rows[i];
-        if (p.sh_close == null) continue;
-        tradeIdxs.push(i);
-        scores.push(
-          p.over_pctile_1y != null && p.under_pctile_1y != null ? compositeScoreOf(p) : null,
-        );
-        risks.push(p.over_pct ?? null);
-      }
-      return findScoreDeclineSegments(scores, causalScoreDeclineDays, { riskValues: risks })
-        .map((s) => ({ a: tradeIdxs[s.a], b: tradeIdxs[s.b] }));
+      return causalRiseSegsForPoints(rows);
     }
     return findZigzagSegments(smooth3Values(rows.map((p) => p.over_pct))).rise;
   }, [data, segmentSource]);
@@ -1442,7 +1501,7 @@ const OpportunityRiskPanel: React.FC<{
 
   useEffect(() => {
     if (!scoreDrawerOpen || !opriskRankings || !scorePercentileStart || !scorePercentileEnd) return;
-    const key = `${opriskRankings.latest_date}|${scorePercentileStart}|${scorePercentileEnd}`;
+    const key = `${opriskRankings.latest_date}|${scorePercentileStart}|${scorePercentileEnd}|${scoreSegmentSource}`;
     const seq = ++scorePercentileSeqRef.current;
     const cached = scorePercentileCacheRef.current.get(key);
     if (cached) {
@@ -1455,7 +1514,7 @@ const OpportunityRiskPanel: React.FC<{
     setScorePercentiles({});
     setScorePercentilesLoading(true);
     setScorePercentilesError(null);
-    fetchOpriskScorePercentiles(scorePercentileStart, scorePercentileEnd)
+    fetchOpriskScorePercentiles(scorePercentileStart, scorePercentileEnd, scoreSegmentSource)
       .then((resp) => {
         if (cancelled || seq !== scorePercentileSeqRef.current) return;
         if (opriskRankings.latest_date && resp.latest_date !== opriskRankings.latest_date) {
@@ -1478,7 +1537,7 @@ const OpportunityRiskPanel: React.FC<{
         if (!cancelled && seq === scorePercentileSeqRef.current) setScorePercentilesLoading(false);
       });
     return () => { cancelled = true; };
-  }, [scoreDrawerOpen, opriskRankings, scorePercentileStart, scorePercentileEnd]);
+  }, [scoreDrawerOpen, opriskRankings, scorePercentileStart, scorePercentileEnd, scoreSegmentSource]);
 
   const searchSymbols = async (q: string) => {
     const seq = ++symbolSearchSeq.current;
@@ -1786,7 +1845,7 @@ const OpportunityRiskPanel: React.FC<{
     return () => { cancelled = true; };
   }, [favDrawerOpen, favScoreSnapshot]);
 
-  // 各板块在窗口内的之字分段：只随窗口变化，收藏表与 Top 榜共用
+  // 各板块在窗口内的分段：收藏表与 Top 榜共用；上升段跟随主图当前时段口径
   const boardSegsMemo = useMemo<Map<KdjBoard, BoardSegInfo>>(() => {
     const out = new Map<KdjBoard, BoardSegInfo>();
     const winStart = pts[effStart]?.date;
@@ -1799,12 +1858,13 @@ const OpportunityRiskPanel: React.FC<{
       const iStart = bpts.findIndex((p) => p.date >= winStart);
       const iEnd = bpts.reduce((acc, p, i) => (p.date <= winEnd ? i : acc), -1);
       if (iStart < 0 || iEnd < iStart) continue;
-      const { rise, fall } = findZigzagSegments(smooth3(bpts.map((p) => p.over_pct)));
+      const { rise: historyRise, fall } = findZigzagSegments(smooth3(bpts.map((p) => p.over_pct)));
+      const rise = segmentSource === 'causal' ? causalRiseSegsForPoints(bpts) : historyRise;
       out.set(b, { bpts, iStart, iEnd, rise, fall });
     }
     return out;
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [pts, effStart, effEnd, favTableTick, boardSnapshots]);
+  }, [pts, effStart, effEnd, favTableTick, boardSnapshots, segmentSource]);
 
   // 每只收藏股在三种板块模式下的期间分段收益：窗口与主图当前展示区间同步（含底部滚动条拖动），与主图卡片同算法
   const favRows = useMemo<FavRow[]>(() => {
@@ -1839,7 +1899,7 @@ const OpportunityRiskPanel: React.FC<{
     const fullStart = pts[0]?.date;
     const fullEnd = pts[pts.length - 1]?.date;
     if (!fullStart || !fullEnd) return;
-    const cacheKey = `${board}|${winStart}|${winEnd}`;
+    const cacheKey = `${board}|${winStart}|${winEnd}|${segmentSource}`;
     let cancelled = false;
     const ensureSeries = (entry: TopMoversEntry) => {
       const missing = [...entry.stocks, ...entry.hkStocks]
@@ -1866,7 +1926,7 @@ const OpportunityRiskPanel: React.FC<{
       setTopLoading(true);
       let req = topMoversInflightRef.current.get(cacheKey);
       if (!req) {
-        req = fetchTopMovers(winStart, winEnd, 7, 3, board)
+        req = fetchTopMovers(winStart, winEnd, 7, 3, board, segmentSource === 'causal' ? 'causal' : 'history')
           .then(({ items, hkItems }) => {
             const pctMap: Record<string, number> = {};
             const stocks: FavStock[] = [];
@@ -1898,7 +1958,7 @@ const OpportunityRiskPanel: React.FC<{
       cancelled = true;
       clearTimeout(timer);
     };
-  }, [favDrawerOpen, pts, effStart, effEnd, board]);
+  }, [favDrawerOpen, pts, effStart, effEnd, board, segmentSource]);
 
   // Top 榜行：A 股前 7 + 港股通前 3，已收藏剔除后展示剩余，默认排序与收藏列表一致（亏损时段占比低者优先）
   const topRows = useMemo<FavRow[]>(() => {
@@ -2814,7 +2874,8 @@ const OpportunityRiskPanel: React.FC<{
         </>
       )}
       <OpriskRiseRankingsSection
-        data={opriskRankings}
+        data={opriskRankingsView}
+        segmentSource={rankingSegmentSource}
         loading={opriskRankingsLoading}
         error={opriskRankingsError}
         onPick={(item) => {
@@ -2849,11 +2910,13 @@ const OpportunityRiskPanel: React.FC<{
       >
         <div className="flex flex-col gap-2">
           <div className="text-[11px] leading-4 text-tertiary-text">
-            收益口径：各板块风险曲线 3 日平滑 → 之字转折分段（≥2pct）→ 段内首末收盘复利；仅统计风险上升段，按主图「历史回测时段」口径计算。
+            收益口径：{segmentSource === 'causal'
+              ? '因果判断上升段（综合评分分档连降，且每个下降日风险值高于前一日）'
+              : '历史回测之字上升段（风险值3日平滑后之字转折，升幅≥2pct）'} → 段内首末收盘复利；仅统计上升段，口径与主图「{segmentSource === 'causal' ? '因果判断时段' : '历史回测时段'}」一致。
             期间范围与主图展示区间同步：{pts[effStart]?.date ?? '--'} ~ {pts[effEnd]?.date ?? '--'}，拖动底部滚动条或切换时间范围自动重算。
             <span style={{ color: GOLD }}>★</span> 标记该个股上升段收益最高的板块模式。
-            亏损时段 = 各板块历史回测上升段中个股段收益为负的时段数；下方红字为盈利时段占比（盈利时段数 / 个股总时段）。默认按亏损时段占个股总时段比例低者优先，占比相同按三板块上升段收益均值降序。
-            下方榜单 = 沪深 A 股（不含北交所）前 7 名 + 港股通前 3 名（已收藏的剔除，剩几只展示几只），入选按{BOARD_META[board].label}风险曲线历史回测上升段累计涨幅（段内首末收盘复利，段覆盖 ≥80%），默认排序与收藏列表一致（亏损时段占比低者优先）；港股用原始收盘价（无复权）。
+            亏损时段 = 各板块{segmentSource === 'causal' ? '因果判断' : '历史回测'}上升段中个股段收益为负的时段数；下方红字为盈利时段占比（盈利时段数 / 个股总时段）。默认按亏损时段占个股总时段比例低者优先，占比相同按三板块上升段收益均值降序。
+            下方榜单 = 沪深 A 股（不含北交所）前 7 名 + 港股通前 3 名（已收藏的剔除，剩几只展示几只），入选按{BOARD_META[board].label}风险曲线{segmentSource === 'causal' ? '因果判断' : '历史回测'}上升段累计涨幅（段内首末收盘复利，段覆盖 ≥80%），默认排序与收藏列表一致（亏损时段占比低者优先）；港股用原始收盘价（无复权）。
           </div>
           <div className="text-[11px] leading-4 text-tertiary-text">
             {favScoreLoading ? '评分标签加载中…' : (
@@ -2929,6 +2992,18 @@ const OpportunityRiskPanel: React.FC<{
         destroyOnHidden
       >
         <div className="flex flex-col gap-3">
+          <div className="flex flex-wrap items-center gap-2 rounded-md border border-white/10 bg-black/20 px-2 py-1.5 text-[11px] text-secondary-text">
+            <span>当前口径</span>
+            <span className={`rounded px-1.5 py-0.5 text-[10px] font-medium ${
+              scoreSegmentSource === 'causal'
+                ? 'bg-sky-500/15 text-sky-300'
+                : 'bg-white/10 text-foreground'
+            }`}
+            >
+              {scoreSegmentSource === 'causal' ? '因果判断' : '历史回测'}
+            </span>
+            <span className="text-tertiary-text">评分候选、分数分位、最新最高分与上升段选股随主图时段 Tab 切换</span>
+          </div>
           <div
             data-testid="score-profit-top-picks"
             aria-busy={opriskRankingsLoading || opriskStrategiesLoading}
@@ -2990,7 +3065,7 @@ const OpportunityRiskPanel: React.FC<{
             spellCheck={false}
           />
           <div className="text-[11px] leading-4 text-tertiary-text">
-            个股范围 =「上升段累计收益排行」收益榜 + 胜率榜全部个股（去重）；A 股评分取「个股全量」技术评分，
+            个股范围 =「上升段累计收益排行」{scoreSegmentSource === 'causal' ? '因果判断' : '历史回测'}口径收益榜 + 胜率榜全部个股（去重）；A 股评分取「个股全量」技术评分，
             港股评分取「港股通监控」技术评分（机会 80% + 趋势确认 20% − 过热扣分）。
             评分日：A 股 {scoreDateA ?? '--'} · 港股 {scoreDateHk ?? '--'}。
             按当前评分与各自上一交易日评分比较：评分上升、评分下降分别列示，评分持平、无当前评分或无上一交易日评分默认不列入；搜索时会单独显示评分持平的命中个股。各表均默认按当前评分从高到低排列。
@@ -3101,7 +3176,6 @@ const OpportunityRiskPanel: React.FC<{
           type="button"
           onClick={() => {
             setScoreDrawerOpen(true);
-            loadOpriskStrategies();
           }}
           title="个股评分排行"
           className="flex flex-col items-center gap-0.5 rounded-l-md border border-r-0 border-white/10 bg-black/60 px-1.5 py-2.5 backdrop-blur hover:bg-black/80"

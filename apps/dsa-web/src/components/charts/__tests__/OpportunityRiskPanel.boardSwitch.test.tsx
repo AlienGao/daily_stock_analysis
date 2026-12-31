@@ -530,7 +530,9 @@ describe('机会风险个股评分排行抽屉', () => {
     await waitFor(() => expect(cellOf('宁德时代', 5)).toHaveTextContent('66.7%'));
     expect(cellOf('贵州茅台', 5)).toHaveTextContent('90.0%');
     expect(cellOf('平安银行', 5)).toHaveTextContent('40.0%');
-    expect(apiMocks.fetchOpriskScorePercentiles).toHaveBeenCalledWith(DATES[0], DATES[DATES.length - 1]);
+    expect(apiMocks.fetchOpriskScorePercentiles).toHaveBeenCalledWith(
+      DATES[0], DATES[DATES.length - 1], 'history',
+    );
     expect(cellOf('宁德时代', 1)).toHaveTextContent('趋势 50');
     expect(cellOf('宁德时代', 1)).toHaveTextContent('机会 96');
     expect(cellOf('宁德时代', 1)).not.toHaveTextContent('过热');
@@ -860,13 +862,17 @@ describe('机会风险个股评分排行抽屉', () => {
     fireEvent.click(screen.getByRole('button', { name: '3月' }));
     fireEvent.click(screen.getByTitle('个股评分排行'));
     await waitFor(() => {
-      expect(apiMocks.fetchOpriskScorePercentiles).toHaveBeenLastCalledWith('2025-11-01', lastDate);
+      expect(apiMocks.fetchOpriskScorePercentiles).toHaveBeenLastCalledWith(
+        '2025-11-01', lastDate, 'history',
+      );
     });
     expect((await screen.findAllByText('近3月分位')).length).toBeGreaterThanOrEqual(2);
 
     fireEvent.click(screen.getByRole('button', { name: '全量' }));
     await waitFor(() => {
-      expect(apiMocks.fetchOpriskScorePercentiles).toHaveBeenLastCalledWith(rangeDates[0], lastDate);
+      expect(apiMocks.fetchOpriskScorePercentiles).toHaveBeenLastCalledWith(
+        rangeDates[0], lastDate, 'history',
+      );
     });
     expect(screen.getAllByText('全量分位').length).toBeGreaterThanOrEqual(2);
   });
@@ -1148,6 +1154,196 @@ describe('机会风险个股评分排行顶部策略卡片', () => {
     expect(b.queryByText('平安银行')).not.toBeInTheDocument();
     expect(b.getByRole('button', { name: '叠加 创业板 收益榜 贵州茅台 到机会风险曲线' }))
       .toBeInTheDocument();
+  });
+
+  it('评分候选、分数分位与最新最高分随历史/因果口径切换', async () => {
+    const lastDate = DATES[DATES.length - 1];
+    const scoreItem = (code: string, name: string, score: number, previous: number) => ({
+      code,
+      name,
+      market: 'A',
+      score,
+      previous_score: previous,
+      score_change: score - previous,
+      trend_score: 0,
+      opportunity_score: score,
+      overheat_score: 0,
+      return_rank: true,
+      win_rate_rank: false,
+    });
+    const boardsFor = (code: string, name: string) => ['cyb', 'star'].map((board) => ({
+      board,
+      label: board === 'cyb' ? '创业板' : '科创板',
+      windows: [{
+        key: '3y',
+        label: '3年',
+        start: DATES[0],
+        end: lastDate,
+        items: [{
+          code,
+          name,
+          market: 'A',
+          pct: 10,
+          days: 1,
+          segs_total: 1,
+          win_rate: 100,
+          segments: [{ start: DATES[0], end: lastDate, pct: 1 }],
+        }],
+        win_rate_items: [],
+      }],
+    }));
+    apiMocks.fetchKdjBreadth.mockResolvedValue(allResponse);
+    apiMocks.fetchOpriskRiseRankings.mockResolvedValue({
+      latest_date: lastDate,
+      limit_a: 10,
+      limit_hk: 5,
+      snapshot_version: 10,
+      boards: boardsFor('600519', '历史高分'),
+      causal_boards: boardsFor('300750', '因果高分'),
+      score_ranking: [scoreItem('600519', '历史候选', 70, 60)],
+      score_ranking_all: [scoreItem('600519', '历史候选', 70, 60)],
+      causal_score_ranking: [scoreItem('300750', '因果候选', 80, 70)],
+      causal_score_ranking_all: [scoreItem('300750', '因果候选', 80, 70)],
+      score_date_a: lastDate,
+      score_date_hk: '20261228',
+    });
+    apiMocks.fetchOpriskStrategySummaries.mockImplementation(async (mode: string) => ({
+      latest_date: lastDate,
+      segment_mode: mode,
+      any_board_rising: false,
+      rising_boards: [],
+      strategies: [],
+    }));
+    apiMocks.fetchOpriskScorePercentiles.mockImplementation(
+      async (start: string, end: string, mode: string) => ({
+        latest_date: lastDate,
+        start,
+        end,
+        items: [{
+          code: mode === 'causal' ? '300750' : '600519',
+          market: 'A' as const,
+          score_percentile: 88.8,
+        }],
+      }),
+    );
+
+    render(<OpportunityRiskPanel />);
+    await screen.findByText('上升段指数累计涨幅');
+    fireEvent.click(screen.getByTitle('个股评分排行'));
+    const drawer = (await screen.findByText('个股评分排行（较上一交易日）'))
+      .closest('.ant-drawer') as HTMLElement | null;
+    expect(drawer).not.toBeNull();
+    const view = within(drawer!);
+    const banner = await view.findByTestId('score-profit-top-picks');
+    const b = within(banner);
+
+    expect(await view.findByText('因果候选')).toBeInTheDocument();
+    expect(view.queryByText('历史候选')).not.toBeInTheDocument();
+    expect(b.getByRole('button', { name: '叠加 创业板 收益榜 因果高分 到机会风险曲线' }))
+      .toBeInTheDocument();
+    expect(b.queryByText('历史高分')).not.toBeInTheDocument();
+    expect(apiMocks.fetchOpriskStrategySummaries).toHaveBeenLastCalledWith('causal');
+    expect(apiMocks.fetchOpriskScorePercentiles).toHaveBeenLastCalledWith(
+      DATES[0], lastDate, 'causal',
+    );
+    await waitFor(() => expect(view.getAllByText('88.8%').length).toBeGreaterThan(0));
+
+    fireEvent.click(screen.getByRole('tab', { name: '历史回测时段', hidden: true }));
+
+    await waitFor(() => {
+      expect(apiMocks.fetchOpriskStrategySummaries).toHaveBeenLastCalledWith('history');
+      expect(apiMocks.fetchOpriskScorePercentiles).toHaveBeenLastCalledWith(
+        DATES[0], lastDate, 'history',
+      );
+    });
+    expect(await view.findByText('历史候选')).toBeInTheDocument();
+    await waitFor(() => expect(view.queryByText('因果候选')).not.toBeInTheDocument());
+    expect(await b.findByRole('button', { name: '叠加 创业板 收益榜 历史高分 到机会风险曲线' }))
+      .toBeInTheDocument();
+    expect(b.queryByText('因果高分')).not.toBeInTheDocument();
+  });
+
+  it('上升段选股与策略业绩按历史/因果口径分别请求与展示', async () => {
+    const lastDate = DATES[DATES.length - 1];
+    const strategyFor = (mode: 'history' | 'causal') => {
+      const code = mode === 'causal' ? '300750' : '600519';
+      const name = mode === 'causal' ? '因果选股' : '历史选股';
+      return {
+        latest_date: lastDate,
+        segment_mode: mode,
+        any_board_rising: true,
+        rising_boards: ['cyb'],
+        strategies: [{
+          key: 'cyb-return',
+          board: 'cyb',
+          board_label: '创业板',
+          mode: 'return',
+          mode_label: '收益榜',
+          segments: [{
+            start: DATES[0],
+            end: lastDate,
+            code,
+            name,
+            market: 'A',
+            score: 80,
+            top5_rank: 1,
+            avg_profit_ratio: 50,
+            stage_return_pct: 1,
+          }],
+          year: {
+            return_pct: 10,
+            win_rate: 100,
+            product: 10,
+            segments_count: 1,
+            valid_segments_count: 1,
+            rank: 1,
+            weight_pct: 100,
+          },
+        }],
+      };
+    };
+    apiMocks.fetchKdjBreadth.mockResolvedValue(allResponse);
+    apiMocks.fetchOpriskRiseRankings.mockResolvedValue({
+      latest_date: lastDate,
+      limit_a: 10,
+      limit_hk: 5,
+      snapshot_version: 10,
+      boards: [],
+      causal_boards: [],
+      score_ranking: [],
+      score_ranking_all: [],
+      causal_score_ranking: [],
+      causal_score_ranking_all: [],
+      score_date_a: lastDate,
+      score_date_hk: '20261228',
+    });
+    apiMocks.fetchOpriskStrategySummaries.mockImplementation(async (mode: 'history' | 'causal') => (
+      strategyFor(mode)
+    ));
+
+    render(<OpportunityRiskPanel />);
+    await screen.findByText('上升段指数累计涨幅');
+    fireEvent.click(screen.getByTitle('个股评分排行'));
+    const drawer = (await screen.findByText('个股评分排行（较上一交易日）'))
+      .closest('.ant-drawer') as HTMLElement | null;
+    expect(drawer).not.toBeNull();
+    const view = within(drawer!);
+    const banner = await view.findByTestId('score-profit-top-picks');
+    const b = within(banner);
+
+    expect(await b.findByRole('button', { name: '叠加 创业板 收益榜 因果选股 到机会风险曲线' }))
+      .toBeInTheDocument();
+    expect(b.getByText('因果选股')).toBeInTheDocument();
+    expect(b.queryByText('历史选股')).not.toBeInTheDocument();
+    expect(apiMocks.fetchOpriskStrategySummaries).toHaveBeenLastCalledWith('causal');
+
+    fireEvent.click(screen.getByRole('tab', { name: '历史回测时段', hidden: true }));
+
+    expect(await b.findByRole('button', { name: '叠加 创业板 收益榜 历史选股 到机会风险曲线' }))
+      .toBeInTheDocument();
+    expect(b.getByText('历史选股')).toBeInTheDocument();
+    await waitFor(() => expect(b.queryByText('因果选股')).not.toBeInTheDocument());
+    expect(apiMocks.fetchOpriskStrategySummaries).toHaveBeenLastCalledWith('history');
   });
 });
 
@@ -1749,5 +1945,98 @@ describe('机会风险主图时段口径切换', () => {
     });
     expect(causalTab).toHaveAttribute('aria-selected', 'true');
     expect(screen.getByText('+18.18%')).toBeInTheDocument();
+  });
+
+  it('切换时段口径时上升段累计收益排行展示对应结果', async () => {
+    apiMocks.fetchKdjBreadth.mockResolvedValue(segmentResponse);
+    apiMocks.fetchOpriskRiseRankings.mockResolvedValue({
+      latest_date: SEG_DATES[SEG_DATES.length - 1],
+      limit_a: 10,
+      limit_hk: 5,
+      snapshot_version: 8,
+      boards: [{
+        board: 'all',
+        label: '全市场',
+        windows: [{
+          key: '1y', label: '1年', start: SEG_DATES[0], end: SEG_DATES[SEG_DATES.length - 1],
+          items: [{
+            code: '600519', name: '历史测试股', market: 'A',
+            pct: 40, days: 7, segs_total: 1, win_rate: 100, segments: [],
+          }],
+          win_rate_items: [],
+        }],
+      }],
+      causal_boards: [{
+        board: 'all',
+        label: '全市场',
+        windows: [{
+          key: '1y', label: '1年', start: SEG_DATES[0], end: SEG_DATES[SEG_DATES.length - 1],
+          items: [{
+            code: '300001', name: '因果测试股', market: 'A',
+            pct: 18.18, days: 3, segs_total: 1, win_rate: 100, segments: [],
+          }],
+          win_rate_items: [],
+        }],
+      }],
+    });
+
+    render(<OpportunityRiskPanel />);
+    expandRankings();
+
+    expect((await screen.findAllByText('因果测试股')).length).toBeGreaterThan(0);
+    expect(screen.queryByText('历史测试股')).toBeNull();
+    expect(screen.getByText(/因果判断口径/)).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('tab', { name: '历史回测时段' }));
+
+    expect((await screen.findAllByText('历史测试股')).length).toBeGreaterThan(0);
+    await waitFor(() => {
+      expect(screen.queryByText('因果测试股')).toBeNull();
+    });
+    expect(screen.queryByText('因果测试股')).toBeNull();
+    expect(screen.getByText(/历史回测口径/)).toBeInTheDocument();
+  });
+
+  it('切换时段口径时收藏列表的板块收益与亏损时段同步切换', async () => {
+    localStorage.setItem('dsa-oprisk-favorite-stocks', JSON.stringify([
+      { code: '600519', market: 'A', name: '贵州茅台', addedAt: 1 },
+    ]));
+    apiMocks.fetchKdjBreadth.mockResolvedValue(segmentResponse);
+    apiMocks.fetchTopMovers.mockResolvedValue({ items: [], hkItems: [] });
+    apiMocks.fetchStockPeriodSeries.mockImplementation(
+      async (code: string, _start: string, _end: string, market: 'A' | 'HK') => ({
+        code,
+        name: '贵州茅台',
+        market,
+        points: [10, 10, 10, 12, 11, 10, 14].map((close, i) => ({
+          date: SEG_DATES[i],
+          close,
+        })),
+      }),
+    );
+
+    render(<OpportunityRiskPanel />);
+    await screen.findByText('上升段指数累计涨幅');
+    fireEvent.click(screen.getByTitle('收藏标的'));
+
+    const getFavRow = () => {
+      const row = screen.getByText('贵州茅台').closest('tr');
+      expect(row).not.toBeNull();
+      return row as HTMLElement;
+    };
+
+    await waitFor(() => {
+      const row = getFavRow();
+      expect(within(row).getAllByText('-16.67%')).toHaveLength(3);
+      expect(row).toHaveTextContent('3 / 3 时段');
+    });
+
+    fireEvent.click(screen.getByRole('tab', { name: '历史回测时段', hidden: true }));
+
+    await waitFor(() => {
+      const row = getFavRow();
+      expect(within(row).getAllByText('+40.00%')).toHaveLength(3);
+      expect(row).toHaveTextContent('0 / 3 时段');
+    });
   });
 });
