@@ -4933,11 +4933,11 @@ const AshareMvBoard: React.FC = () => {
     return pes.reduce((a, b) => a + b, 0) / pes.length;
   }, [rows]);
 
-  // 默认展示近 3 年：按日期计算 dataZoom 初始起点（可手动缩放回看全量 20 年）
+  // 默认展示近 2 年：按日期计算 dataZoom 初始起点（可手动缩放回看全量 20 年）
   const initialStartPct = useMemo(() => {
     if (!rows?.length) return 0;
     const cutoff = new Date();
-    cutoff.setFullYear(cutoff.getFullYear() - 3);
+    cutoff.setFullYear(cutoff.getFullYear() - 2);
     const first3 = rows.findIndex((r) => new Date(r.date) >= cutoff);
     if (first3 <= 0) return 0;
     return Math.min(100, Math.round((first3 / rows.length) * 100));
@@ -5058,7 +5058,7 @@ const AshareMvBoard: React.FC = () => {
         </div>
       )}
       <p className="text-secondary-text mt-1 text-xs">
-        蜡烛 = 中证全指日 K 线（MA20），红涨绿跌；默认展示近 3 年，可拖动缩放回看 20 年全量。悬停查看当日总市值与 PE。总市值口径 ≈ 全 A 剔除 ST/上市不满 3 个月的次新股；总市值/PE 自 2011-08 起（此前无该数据），90% 分位横线按全历史收盘价计算，底部 PE 均值 = 回撤 ≥15% 确认的主要底部的 PE 平均
+        蜡烛 = 中证全指日 K 线（MA20），红涨绿跌；默认展示近 2 年，可拖动缩放回看 20 年全量。悬停查看当日总市值与 PE。总市值口径 ≈ 全 A 剔除 ST/上市不满 3 个月的次新股；总市值/PE 自 2011-08 起（此前无该数据），90% 分位横线按全历史收盘价计算，底部 PE 均值 = 回撤 ≥15% 确认的主要底部的 PE 平均
       </p>
     </Card>
   );

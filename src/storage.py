@@ -8450,13 +8450,18 @@ class DatabaseManager(metaclass=_DatabaseManagerMeta):
     # ------------------------------------------------------------------
 
     def upsert_ths_concept_map(self, df: pd.DataFrame, source: str = "tushare") -> int:
-        """全量刷入同花顺概念映射。先清空，再批量 insert。"""
+        """全量刷入同花顺概念映射。按 (stock_code, concept_name) 去重后先清空，再批量 insert。"""
         records = []
+        seen: set[tuple[str, str]] = set()
         for _, row in df.iterrows():
             code = str(row.get("stock_code", "")).strip().zfill(6)
             concept = str(row.get("concept_name", "")).strip()
             if not code or not concept:
                 continue
+            key = (code, concept)
+            if key in seen:
+                continue
+            seen.add(key)
             records.append({
                 "stock_code": code,
                 "concept_name": concept,

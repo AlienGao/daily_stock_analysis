@@ -2387,11 +2387,13 @@ class FactorBacktestEngine:
                 if hasattr(s, 'index'):
                     all_codes.update(s.index.tolist())
         self._prefetch_prices(list(all_codes), trading_days)
+        fw_returns = self._precompute_forward_returns(
+            list(all_codes), trading_days, snap_dates, hold_days, mode)
 
         # 计算每个持有期的 IC
         ic_result: Dict[str, Dict[str, float]] = {}
         for hd in hold_days:
-            ic_result[str(hd)] = self._calc_rank_ic(scores_by_date, hd, trading_days, mode)
+            ic_result[str(hd)] = self._calc_rank_ic(scores_by_date, hd, trading_days, mode, fw_returns)
 
         # 构建按因子汇总的 IC 表
         factors: Dict[str, Dict[str, float]] = {}

@@ -32,12 +32,10 @@ const MA20_COLOR = '#f59e0b';
 const GOLDEN_CROSS_COLOR = '#f43f5e';
 const DEATH_CROSS_COLOR = '#22c55e';
 
-type RangeKey = '1m' | '3m' | '1y' | '3y';
-const RANGE_DAYS: Record<RangeKey, number> = { '1m': 31, '3m': 92, '1y': 366, '3y': 1096 };
-const RANGE_LABEL: Record<RangeKey, string> = { '1m': '1月', '3m': '3月', '1y': '1年', '3y': '3年' };
-type MaRangeKey = '3m' | '6m' | '1y' | '3y';
-const MA_RANGE_DAYS: Record<MaRangeKey, number> = { '3m': 92, '6m': 183, '1y': 366, '3y': 1096 };
-const MA_RANGE_LABEL: Record<MaRangeKey, string> = { '3m': '3月', '6m': '半年', '1y': '1年', '3y': '3年' };
+// 两张图共用同一组时间范围按钮（并集），切换时同步作用于两张图
+type RangeKey = '1m' | '3m' | '6m' | '1y' | '3y';
+const RANGE_DAYS: Record<RangeKey, number> = { '1m': 31, '3m': 92, '6m': 183, '1y': 366, '3y': 1096 };
+const RANGE_LABEL: Record<RangeKey, string> = { '1m': '1月', '3m': '3月', '6m': '半年', '1y': '1年', '3y': '3年' };
 
 // 曲线下方说明卡的小节标题
 const NoteSection: React.FC<{ color: string; title: string }> = ({ color, title }) => (
@@ -52,11 +50,14 @@ const MarketRiskCurve: React.FC = () => {
   const chartRef = useRef<echarts.ECharts | null>(null);
   const maContainerRef = useRef<HTMLDivElement>(null);
   const maChartRef = useRef<echarts.ECharts | null>(null);
+  // 记录用户通过底部滑条/滚轮手动调整后的 dataZoom 窗口；
+  // 开关（金叉死叉/阶段涨跌）重建 option 时沿用该窗口，避免时间范围被重置回默认
+  const zoomRef = useRef<{ start?: number; end?: number; startValue?: string | number; endValue?: string | number } | null>(null);
+  const maZoomRef = useRef<{ start?: number; end?: number; startValue?: string | number; endValue?: string | number } | null>(null);
   const [data, setData] = useState<IndexRiskCurveResponse | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [range, setRange] = useState<RangeKey>('1y');
-  const [maRange, setMaRange] = useState<MaRangeKey>('1y');
   const [showPhases, setShowPhases] = useState(true);
   const [maShowPhases, setMaShowPhases] = useState(true);
   const [maShowCrosses, setMaShowCrosses] = useState(false);
@@ -125,18 +126,18 @@ const MarketRiskCurve: React.FC = () => {
     });
   }, [pts, allPts, riskMa, riskMacd]);
 
-  // 底部时间滑块的预设窗口（与主图 dataZoom 同口径）；滑块可在此基础上继续拖动缩放
+  // 底部时间滑块的预设窗口（与主图共用同一 range 状态，保持两图时间范围同步）
   const maRangeWindow = useMemo(() => {
     if (!maRows.length) return null;
     const lastDate = maRows[maRows.length - 1].date;
     const startFrom = new Date(
-      new Date(`${lastDate}T00:00:00`).getTime() - MA_RANGE_DAYS[maRange] * 86400_000,
+      new Date(`${lastDate}T00:00:00`).getTime() - RANGE_DAYS[range] * 86400_000,
     )
       .toISOString()
       .slice(0, 10);
     const si = maRows.findIndex((p) => p.date >= startFrom);
     return { start: si < 0 ? maRows[0].date : maRows[si].date, end: lastDate };
-  }, [maRows, maRange]);
+  }, [maRows, range]);
 
   // 金叉→死叉标记：MACD 零轴过滤后，连续同向交叉只保留最后一个
   const maCrossEvents = useMemo(
@@ -389,13 +390,12 @@ const MarketRiskCurve: React.FC = () => {
         },
       ],
       dataZoom: [
-        { type: 'inside', startValue: rangeWindow?.start, endValue: rangeWindow?.end },
+        { type: 'inside', ...(zoomRef.current ?? { startValue: rangeWindow?.start, endValue: rangeWindow?.end }) },
         {
           type: 'slider',
           height: 18,
           bottom: 8,
-          startValue: rangeWindow?.start,
-          endValue: rangeWindow?.end,
+          ...(zoomRef.current ?? { startValue: rangeWindow?.start, endValue: rangeWindow?.end }),
           labelFormatter: (v: string | number) => String(v).slice(2),
         },
       ],
@@ -539,13 +539,12 @@ const MarketRiskCurve: React.FC = () => {
         boundaryGap: false,
       },
       dataZoom: [
-        { type: 'inside', startValue: maRangeWindow?.start, endValue: maRangeWindow?.end },
+        { type: 'inside', ...(maZoomRef.current ?? { startValue: maRangeWindow?.start, endValue: maRangeWindow?.end }) },
         {
           type: 'slider',
           height: 18,
           bottom: 8,
-          startValue: maRangeWindow?.start,
-          endValue: maRangeWindow?.end,
+          ...(maZoomRef.current ?? { startValue: maRangeWindow?.start, endValue: maRangeWindow?.end }),
           labelFormatter: (v: string | number) => String(v).slice(2),
         },
       ],
@@ -700,7 +699,12 @@ const MarketRiskCurve: React.FC = () => {
   useEffect(() => {
     if (!containerRef.current) return;
     if (!chartRef.current) {
-      chartRef.current = echarts.init(containerRef.current);
+      const chart = echarts.init(containerRef.current);
+      chart.on('datazoom', () => {
+        const dz = (chart.getOption().dataZoom as Array<{ start?: number; end?: number; startValue?: string | number; endValue?: string | number }> | undefined)?.[0];
+        if (dz) zoomRef.current = { start: dz.start, end: dz.end, startValue: dz.startValue, endValue: dz.endValue };
+      });
+      chartRef.current = chart;
     }
     if (option) {
       chartRef.current.setOption(option, true);
@@ -720,7 +724,16 @@ const MarketRiskCurve: React.FC = () => {
   useEffect(() => {
     if (!maContainerRef.current) return;
     if (!maChartRef.current) {
-      maChartRef.current = echarts.init(maContainerRef.current);
+      const chart = echarts.init(maContainerRef.current);
+      chart.on('datazoom', () => {
+        const dz = (chart.getOption().dataZoom as Array<{ start?: number; end?: number; startValue?: string | number; endValue?: string | number }> | undefined)?.[0];
+        if (dz) maZoomRef.current = { start: dz.start, end: dz.end, startValue: dz.startValue, endValue: dz.endValue };
+      });
+      maChartRef.current = chart;
+      // 两图联动：tooltip 同日期联动 + dataZoom（底部滑条/滚轮）互相同步；共用 x 轴日期序列
+      if (chartRef.current) {
+        echarts.connect([chartRef.current, chart]);
+      }
     }
     if (maOption) {
       maChartRef.current.setOption(maOption, true);
@@ -737,12 +750,19 @@ const MarketRiskCurve: React.FC = () => {
     };
   }, []);
 
+  // 共享时间范围切换：清空两图的手动缩放窗口，两图同步重置到新按钮的默认窗口
+  const applySharedRange = (k: RangeKey) => {
+    zoomRef.current = null;
+    maZoomRef.current = null;
+    setRange(k);
+  };
+
   const rangeButtons = (
     <div className="flex overflow-hidden rounded-md border border-white/10">
       {(Object.keys(RANGE_LABEL) as RangeKey[]).map((k) => (
         <button
           key={k}
-          onClick={() => setRange(k)}
+          onClick={() => applySharedRange(k)}
           className="px-2 py-0.5 text-[11px]"
           style={{
             color: range === k ? '#e2e8f0' : '#94a3b8',
@@ -750,24 +770,6 @@ const MarketRiskCurve: React.FC = () => {
           }}
         >
           {RANGE_LABEL[k]}
-        </button>
-      ))}
-    </div>
-  );
-
-  const maRangeButtons = (
-    <div className="flex overflow-hidden rounded-md border border-white/10">
-      {(Object.keys(MA_RANGE_LABEL) as MaRangeKey[]).map((k) => (
-        <button
-          key={k}
-          onClick={() => setMaRange(k)}
-          className="px-2 py-0.5 text-[11px]"
-          style={{
-            color: maRange === k ? '#e2e8f0' : '#94a3b8',
-            background: maRange === k ? 'rgba(255,255,255,0.12)' : 'transparent',
-          }}
-        >
-          {MA_RANGE_LABEL[k]}
         </button>
       ))}
     </div>
@@ -886,7 +888,7 @@ const MarketRiskCurve: React.FC = () => {
                 <TrendingUp className="h-3 w-3" />
                 阶段涨跌{maShowPhases ? ' ✓' : ''}
               </button>
-              {maRangeButtons}
+              {rangeButtons}
             </div>
           </div>
           <div ref={maContainerRef} className="h-[420px] w-full" />

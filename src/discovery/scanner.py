@@ -1983,11 +1983,13 @@ def refresh_ths_concept_map_postmarket(tushare_fetcher) -> int:
             try:
                 raw = tf._api.ths_member(ts_code=ts_code, fields="ts_code,con_code")
                 if raw is not None and not raw.empty and "con_code" in raw.columns:
-                    codes = raw["con_code"].astype(str).str.strip()
+                    # 上游同一概念可能大量重复返回同一成分股；type=N 还混合了港美股概念板，
+                    # 只保留 A 股后缀并去重，避免港股代码 zfill 后与 A 股代码冲突
+                    codes = raw["con_code"].astype(str).str.strip().str.upper()
+                    codes = codes[codes.str.endswith((".SH", ".SZ", ".BJ"))].drop_duplicates()
                     for c in codes:
-                        if "." in c:
-                            code = c.split(".")[0].zfill(6)
-                            code_to_concepts.setdefault(code, []).append(name)
+                        code = c.split(".")[0].zfill(6)
+                        code_to_concepts.setdefault(code, []).append(name)
             except Exception:
                 continue
             if (i + 1) % 50 == 0:
