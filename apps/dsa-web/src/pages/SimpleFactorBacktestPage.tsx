@@ -2,7 +2,7 @@ import type React from 'react';
 import { useEffect, useMemo, useRef, useState, useCallback } from 'react';
 import {
   LineChart, Line, XAxis, YAxis, Tooltip, ResponsiveContainer, Legend, Brush,
-  BarChart, Bar, CartesianGrid, ReferenceArea, ReferenceLine,
+  BarChart, Bar, CartesianGrid, ReferenceArea, ReferenceLine, ReferenceDot,
 } from 'recharts';
 import { DatePicker, Table, InputNumber, Checkbox, Button, Tooltip as AntTooltip } from 'antd';
 import dayjs from 'dayjs';
@@ -90,43 +90,98 @@ function findZigzagTurns(vals: Array<number | null>, threshold: number, rets: Ar
   return map;
 }
 
-type TurnDotProps = { key?: string; cx?: number; cy?: number; index?: number; payload?: Record<string, unknown> };
+// 风控线顶点收益率标注渲染（ReferenceDot 自定义 shape）：拐点画圆点，
+// 标注当前持有期累计收益率（涨红跌绿）+ 与上一个相反拐点的收益率差值（当前更高红、否则绿）。
+// 注：不再用 Line 的 dot 回调——recharts 会把函数 dot 视为真值，为每个数据点渲染 DotItem，
+// 在 React 开发模式性能埋点下，切换历史记录会瞬间生成上万个 measure（带大对象 detail）撑爆内存。
+const TurnMarkerDot: React.FC<{
+  cx?: number; cy?: number; isPeak?: boolean; ret?: number; diff?: number | null; dotColor?: string;
+}> = ({ cx, cy, isPeak, ret, diff, dotColor }) => {
+  if (cx == null || cy == null || ret == null) return null;
+  const pctText = `${ret >= 0 ? '+' : ''}${(ret * 100).toFixed(1)}%`;
+  const color = ret >= 0 ? '#f87171' : '#34d399';
+  const diffText = diff != null ? `${diff > 0 ? '+' : ''}${(diff * 100).toFixed(1)}%` : '';
+  // 顶部峰值贴上边时标签翻到点下方，避免被裁剪
+  const labelAbove = !!isPeak && cy > 30;
+  return (
+    <g>
+      <circle cx={cx} cy={cy} r={3} fill={dotColor} stroke="#12121e" strokeWidth={1} />
+      <text
+        x={cx}
+        y={labelAbove ? cy - 9 : cy + 17}
+        textAnchor="middle"
+        fontSize={10}
+        fontWeight={600}
+      >
+        <tspan fill={color}>{pctText}</tspan>
+        {diff != null && (
+          <tspan fill={diff > 0 ? '#f87171' : '#34d399'}>{` (${diffText})`}</tspan>
+        )}
+      </text>
+    </g>
+  );
+};
 
-// 风控线顶点收益率标注渲染器：拐点画圆点，标注 periodKey（当前持有期）累计收益率（涨红跌绿），
-// 后跟括号差值 = 当前拐点收益率 - 上一个相反拐点收益率（当前点更高为红，否则绿）
-function makeTurnDotRenderer(turns: Map<number, { kind: 'H' | 'L'; diff: number | null }>, dotColor: string, keyPrefix: string, periodKey: string) {
-  return (dotProps: TurnDotProps) => {
-    const { cx, cy, index = 0, payload } = dotProps;
-    if (cx == null || cy == null) return null;
-    const kind = turns.get(index);
-    if (!kind) return null;
-    const ret = payload?.[periodKey];
-    if (typeof ret !== 'number') return null;
-    const pctText = `${ret >= 0 ? '+' : ''}${(ret * 100).toFixed(1)}%`;
-    const color = ret >= 0 ? '#f87171' : '#34d399';
-    const isPeak = kind.kind === 'H';
-    const diff = kind.diff;
-    const diffText = diff != null ? `${diff > 0 ? '+' : ''}${(diff * 100).toFixed(1)}%` : '';
-    // 顶部峰值贴上边时标签翻到点下方，避免被裁剪
-    const labelAbove = isPeak && cy > 30;
-    return (
-      <g key={dotProps.key ?? `${keyPrefix}-${index}`}>
-        <circle cx={cx} cy={cy} r={3} fill={dotColor} stroke="#12121e" strokeWidth={1} />
+// VIX 恐慌标记点（ReferenceDot 自定义 shape）：事件点圆点 + 最新点数值标注
+const VixMarkerDot: React.FC<{
+  cx?: number; cy?: number; isLast?: boolean; crisis?: boolean; label?: string | null;
+}> = ({ cx, cy, isLast, crisis, label }) => {
+  if (cx == null || cy == null) return null;
+  const labelY = cy < 26 ? cy + 18 : cy - 10;
+  return (
+    <g>
+      <circle
+        cx={cx}
+        cy={cy}
+        r={isLast ? 4 : crisis ? 4.5 : 3.5}
+        fill={crisis ? '#dc2626' : isLast ? '#fbbf24' : '#ef4444'}
+        stroke={isLast ? '#fff' : '#fbbf24'}
+        strokeWidth={isLast ? 1.5 : 1}
+      />
+      {label ? (
         <text
-          x={cx}
-          y={labelAbove ? cy - 9 : cy + 17}
-          textAnchor="middle"
-          fontSize={10}
-          fontWeight={600}
+          x={cx - 8}
+          y={labelY}
+          textAnchor="end"
+          fill="#fbbf24"
+          fontSize={11}
+          fontWeight={700}
+          stroke="#1a1a2e"
+          strokeWidth={3}
+          style={{ paintOrder: 'stroke' }}
         >
-          <tspan fill={color}>{pctText}</tspan>
-          {diff != null && (
-            <tspan fill={diff > 0 ? '#f87171' : '#34d399'}>{` (${diffText})`}</tspan>
-          )}
+          {label}
         </text>
-      </g>
-    );
-  };
+      ) : null}
+    </g>
+  );
+};
+
+// 风控线顶点标注清单项（ReferenceDot 用）
+interface TurnAnn {
+  date: string;
+  y: number;
+  isPeak: boolean;
+  ret: number;
+  diff: number | null;
+}
+
+function buildTurnAnns(
+  rows: Array<Record<string, unknown>>,
+  turns: Map<number, { kind: 'H' | 'L'; diff: number | null }>,
+  valueKey: 'riskRaw' | 'riskMa20',
+  periodKey: string,
+): TurnAnn[] {
+  const out: TurnAnn[] = [];
+  turns.forEach((info, idx) => {
+    const row = rows[idx];
+    if (!row) return;
+    const y = row[valueKey];
+    const ret = row[periodKey];
+    if (typeof y !== 'number' || typeof ret !== 'number') return;
+    out.push({ date: String(row.date), y, isPeak: info.kind === 'H', ret, diff: info.diff });
+  });
+  return out;
 }
 
 const FACTOR_LABELS: Record<string, string> = {
@@ -393,7 +448,8 @@ const SimpleFactorBacktestPage: React.FC = () => {
   // result
   const [result, setResult] = useState<BacktestResult | null>(null);
   const [summaryPeriod, setSummaryPeriod] = useState('5');
-  const [hiddenLines, setHiddenLines] = useState<Set<string>>(new Set());
+  // 风控MA20线默认隐藏（仍可通过图例点击显示）；风控原值默认显示
+  const [hiddenLines, setHiddenLines] = useState<Set<string>>(new Set(['riskMa20']));
   // 风控线顶点收益率标注显隐开关（默认关闭）
   const [showMa20Turns, setShowMa20Turns] = useState(false);
 
@@ -499,9 +555,13 @@ const SimpleFactorBacktestPage: React.FC = () => {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [result]);
 
-  // 切换持有期时，重置为只展示当前持有期曲线
+  // 切换持有期时，重置为只展示当前持有期曲线；风控线（riskRaw/riskMa20）的显隐状态由用户控制，不随持有期切换被重置
   useEffect(() => {
-    setHiddenLines(new Set(holdDays.filter(h => String(h) !== summaryPeriod).map(h => `hd${h}`)));
+    setHiddenLines((prev) => {
+      const next = new Set([...prev].filter((k) => k === 'riskRaw' || k === 'riskMa20'));
+      holdDays.filter(h => String(h) !== summaryPeriod).forEach(h => next.add(`hd${h}`));
+      return next;
+    });
   }, [summaryPeriod, holdDays]);
 
   // presets
@@ -1040,6 +1100,15 @@ const SimpleFactorBacktestPage: React.FC = () => {
     });
   }, []);
 
+  // 受控 Brush 索引钳制在数据范围内：recharts 3.9.0 未含 #7916 修复，
+  // 切换历史记录等数据变短的场景下旧索引越界会让 Brush 渲染 NaN 位置
+  const brushClampedRange = useMemo(() => {
+    if (!brushRange || chartData.length === 0) return null;
+    const max = chartData.length - 1;
+    const clamp = (v: number) => Math.min(Math.max(Math.round(v), 0), max);
+    return { startIndex: clamp(brushRange.startIndex), endIndex: clamp(brushRange.endIndex) };
+  }, [brushRange, chartData]);
+
   // 回测数据变化时，默认刷选窗口为近一年（数据不足一年则从头开始）
   useEffect(() => {
     if (chartData.length === 0) {
@@ -1068,9 +1137,9 @@ const SimpleFactorBacktestPage: React.FC = () => {
 
   // 资金曲线显示窗口：由下方独立刷选条驱动，避免 Brush 与 syncId 组合时把索引二次同步给 VIX 图
   const visibleChartData = useMemo(() => {
-    if (!brushRange || chartDataFull.length === 0) return chartDataFull;
-    return chartDataFull.slice(brushRange.startIndex, brushRange.endIndex + 1);
-  }, [chartDataFull, brushRange]);
+    if (!brushClampedRange || chartDataFull.length === 0) return chartDataFull;
+    return chartDataFull.slice(brushClampedRange.startIndex, brushClampedRange.endIndex + 1);
+  }, [chartDataFull, brushClampedRange]);
 
   // 风控线顶点/低谷（zigzag 摆动法，摆幅阈值 3 个百分点；对当前刷选窗口内的序列现算；
   // 差值比较的是拐点处的持有期收益率，随持有期切换重算）
@@ -1087,13 +1156,22 @@ const SimpleFactorBacktestPage: React.FC = () => {
     () => findZigzagTurns(visibleChartData.map((p) => (typeof p.riskRaw === 'number' ? p.riskRaw : null)), RISK_ZIGZAG_TH, retsForDiff),
     [visibleChartData, summaryPeriod],
   );
+  // 风控线顶点标注清单（ReferenceDot）：开启「顶点收益率」时按当前窗内拐点生成，只渲染拐点这几个点
+  const rawTurnAnns = useMemo<TurnAnn[]>(
+    () => (showMa20Turns ? buildTurnAnns(visibleChartData, riskRawTurns, 'riskRaw', `hd${summaryPeriod}`) : []),
+    [showMa20Turns, visibleChartData, riskRawTurns, summaryPeriod],
+  );
+  const ma20TurnAnns = useMemo<TurnAnn[]>(
+    () => (showMa20Turns ? buildTurnAnns(visibleChartData, ma20Turns, 'riskMa20', `hd${summaryPeriod}`) : []),
+    [showMa20Turns, visibleChartData, ma20Turns, summaryPeriod],
+  );
 
   // 恐慌曲线只显示刷选窗口内的数据（与资金曲线联动）
   const visibleVixData = useMemo(() => {
     if (!vixCurve?.length) return [];
-    if (!brushRange || chartData.length === 0) return vixCurve;
-    const startDate = String(chartData[brushRange.startIndex]?.date ?? '');
-    const endDate = String(chartData[brushRange.endIndex]?.date ?? '');
+    if (!brushClampedRange || chartData.length === 0) return vixCurve;
+    const startDate = String(chartData[brushClampedRange.startIndex]?.date ?? '');
+    const endDate = String(chartData[brushClampedRange.endIndex]?.date ?? '');
     if (!startDate || !endDate) return vixCurve;
     return vixCurve.filter((p) => p.date >= startDate && p.date <= endDate);
   }, [vixCurve, brushRange, chartData]);
@@ -1142,6 +1220,28 @@ const SimpleFactorBacktestPage: React.FC = () => {
     }
     return map;
   }, [vixCurve]);
+
+  // VIX 图标记点清单（ReferenceDot）：恐慌事件日 + 最新交易日（带数值标注）
+  const vixDotMarkers = useMemo<
+    Array<{ date: string; close: number; isLast: boolean; crisis: boolean; label: string | null }>
+  >(() => {
+    if (!visibleVixData.length) return [];
+    const lastDate = visibleVixData[visibleVixData.length - 1].date;
+    const out: Array<{ date: string; close: number; isLast: boolean; crisis: boolean; label: string | null }> = [];
+    for (const p of visibleVixData) {
+      const isLast = p.date === lastDate;
+      const m = vixMarkers.get(p.date);
+      if (!isLast && !m) continue;
+      out.push({
+        date: p.date,
+        close: p.close,
+        isLast,
+        crisis: !!m?.evt.some((s) => s.includes('40')),
+        label: isLast && p.close != null ? Number(p.close).toFixed(2) : null,
+      });
+    }
+    return out;
+  }, [visibleVixData, vixMarkers]);
 
   // 当前可见区间 VIX 历史点位的 3% 分位（低于该点位的交易日仅占 3%）
   const vixPct3 = useMemo(() => {
@@ -2006,6 +2106,7 @@ const SimpleFactorBacktestPage: React.FC = () => {
                           stroke={CAPITAL_COLORS[i % CAPITAL_COLORS.length]}
                           dot={false}
                           strokeWidth={1.5}
+                          isAnimationActive={false}
                           hide={hiddenLines.has(`hd${hd}`)}
                         />
                       ))}
@@ -2026,7 +2127,8 @@ const SimpleFactorBacktestPage: React.FC = () => {
                           name="风控原值"
                           stroke={RISK_RAW_COLOR}
                           strokeWidth={1}
-                          dot={showMa20Turns ? makeTurnDotRenderer(riskRawTurns, RISK_RAW_COLOR, 'rawturn', `hd${summaryPeriod}`) : false}
+                          dot={false}
+                          isAnimationActive={false}
                           connectNulls
                           hide={hiddenLines.has('riskRaw')}
                         />
@@ -2039,11 +2141,31 @@ const SimpleFactorBacktestPage: React.FC = () => {
                           name="风控MA20"
                           stroke={RISK_MA20_COLOR}
                           strokeWidth={1.2}
-                          dot={showMa20Turns ? makeTurnDotRenderer(ma20Turns, RISK_MA20_COLOR, 'ma20turn', `hd${summaryPeriod}`) : false}
+                          dot={false}
+                          isAnimationActive={false}
                           connectNulls
                           hide={hiddenLines.has('riskMa20')}
                         />
                       )}
+                      {/* 顶点收益率标注：ReferenceDot 只渲染拐点（不用 Line 的函数 dot，避免每点一个 DotItem 的渲染风暴） */}
+                      {!hiddenLines.has('riskRaw') && rawTurnAnns.map((a) => (
+                        <ReferenceDot
+                          key={`raw-${a.date}`}
+                          x={a.date}
+                          y={a.y}
+                          yAxisId="risk-right"
+                          shape={<TurnMarkerDot isPeak={a.isPeak} ret={a.ret} diff={a.diff} dotColor={RISK_RAW_COLOR} />}
+                        />
+                      ))}
+                      {!hiddenLines.has('riskMa20') && ma20TurnAnns.map((a) => (
+                        <ReferenceDot
+                          key={`ma20-${a.date}`}
+                          x={a.date}
+                          y={a.y}
+                          yAxisId="risk-right"
+                          shape={<TurnMarkerDot isPeak={a.isPeak} ret={a.ret} diff={a.diff} dotColor={RISK_MA20_COLOR} />}
+                        />
+                      ))}
                     </LineChart>
                   </ResponsiveContainer>
                   {/* 独立时间刷选条：不设 syncId，避免 recharts v3 的 BRUSH_SYNC_EVENT 把索引
@@ -2058,6 +2180,7 @@ const SimpleFactorBacktestPage: React.FC = () => {
                           stroke={CAPITAL_COLORS[i % CAPITAL_COLORS.length]}
                           dot={false}
                           strokeWidth={1}
+                          isAnimationActive={false}
                           hide={hiddenLines.has(`hd${hd}`)}
                         />
                       ))}
@@ -2067,8 +2190,8 @@ const SimpleFactorBacktestPage: React.FC = () => {
                         stroke="#444"
                         fill="#1a1a2e"
                         alwaysShowText
-                        startIndex={brushPropsReady ? brushRange?.startIndex : undefined}
-                        endIndex={brushPropsReady ? brushRange?.endIndex : undefined}
+                        startIndex={brushPropsReady ? brushClampedRange?.startIndex : undefined}
+                        endIndex={brushPropsReady ? brushClampedRange?.endIndex : undefined}
                         onChange={handleBrushChange}
                       />
                     </LineChart>
@@ -2131,12 +2254,12 @@ const SimpleFactorBacktestPage: React.FC = () => {
                         cursor={{ stroke: '#3b3b52' }}
                         content={({ active, payload, label }: {
                           active?: boolean;
-                          payload?: Array<{ value?: number | string; payload?: { date?: string } }>;
-                          label?: string | number;
+                          payload?: ReadonlyArray<{ value?: unknown; payload?: { date?: unknown } }>;
+                          label?: unknown;
                         }) => {
                           if (!active || !payload?.length) return null;
                           const v = payload[0]?.value;
-                          const date = payload[0]?.payload?.date;
+                          const date = payload[0]?.payload?.date as string | undefined;
                           const m = date ? vixMarkers.get(date) : undefined;
                           return (
                             <div
@@ -2205,57 +2328,24 @@ const SimpleFactorBacktestPage: React.FC = () => {
                         />
                       )}
                       {/* 恐慌标记点：单日大涨/突破阈值/历史事件（自动检测 + 手工事件表）；
-                          最新日期点直接标注当前 VIX 数值，无需悬停即可读取 */}
+                          最新日期点直接标注当前 VIX 数值，无需悬停即可读取。
+                          用 ReferenceDot 只为事件点/最新点渲染（避免 Line 函数 dot 每点一个 DotItem 的渲染风暴） */}
                       <Line
                         type="monotone"
                         dataKey="close"
                         stroke="#fbbf24"
                         strokeWidth={1.2}
-                        dot={(props: {
-                          cx?: number;
-                          cy?: number;
-                          index?: number;
-                          payload?: { date?: string; close?: number };
-                        }) => {
-                          const date = props.payload?.date;
-                          const lastVix = visibleVixData[visibleVixData.length - 1];
-                          const isLast = date != null && date === lastVix?.date;
-                          const m = date ? vixMarkers.get(date) : undefined;
-                          if ((!isLast && !m) || props.cx == null || props.cy == null) return null;
-                          const crisis = m?.evt.some((s) => s.includes('40'));
-                          const label = isLast && props.payload?.close != null
-                            ? Number(props.payload.close).toFixed(2)
-                            : null;
-                          const labelY = props.cy < 26 ? props.cy + 18 : props.cy - 10;
-                          return (
-                            <g key={date ?? `dot-${props.index}`}>
-                              <circle
-                                cx={props.cx}
-                                cy={props.cy}
-                                r={isLast ? 4 : crisis ? 4.5 : 3.5}
-                                fill={crisis ? '#dc2626' : isLast ? '#fbbf24' : '#ef4444'}
-                                stroke={isLast ? '#fff' : '#fbbf24'}
-                                strokeWidth={isLast ? 1.5 : 1}
-                              />
-                              {label ? (
-                                <text
-                                  x={props.cx - 8}
-                                  y={labelY}
-                                  textAnchor="end"
-                                  fill="#fbbf24"
-                                  fontSize={11}
-                                  fontWeight={700}
-                                  stroke="#1a1a2e"
-                                  strokeWidth={3}
-                                  style={{ paintOrder: 'stroke' }}
-                                >
-                                  {label}
-                                </text>
-                              ) : null}
-                            </g>
-                          );
-                        }}
+                        dot={false}
+                        isAnimationActive={false}
                       />
+                      {vixDotMarkers.map((m) => (
+                        <ReferenceDot
+                          key={`vix-${m.date}`}
+                          x={m.date}
+                          y={m.close}
+                          shape={<VixMarkerDot isLast={m.isLast} crisis={m.crisis} label={m.label} />}
+                        />
+                      ))}
                     </LineChart>
                   </ResponsiveContainer>
                   <p className="text-secondary-text mt-1 text-xs">

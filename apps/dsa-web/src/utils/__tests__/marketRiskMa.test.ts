@@ -150,7 +150,7 @@ describe('macd', () => {
     expect(r.dif[25]).toBeGreaterThan(0);
     expect(r.dea[40]).toBeGreaterThan(0);
     // 截断到前 40 天时，前 40 天的 DIF 应与完整序列完全一致
-    expect(macd(vals.slice(0, 40)).dif[39]).toBeCloseTo(r.dif[39], 10);
+    expect(macd(vals.slice(0, 40)).dif[39]).toBeCloseTo(r.dif[39] as number, 10);
   });
 
   it('缺失值跳过并保留 EMA 状态，缺失当日输出 null', () => {
