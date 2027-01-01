@@ -16,6 +16,8 @@ import { stocksApi } from '../api/stocks';
 import type { ParsedApiError } from '../api/error';
 import { getParsedApiError } from '../api/error';
 import { VIX_PANIC_EVENTS } from '../data/vixPanicEvents';
+import { fetchIndexRiskCurve } from '../api/publicFund';
+import { movingAverage } from '../utils/marketRiskMa';
 const HOLD_DAY_OPTIONS = [
   { label: '1日', value: 1 },
   { label: '3日', value: 3 },
@@ -42,6 +44,90 @@ function VixRightTick(props: { x?: number; y?: number; payload?: { value?: numbe
 }
 
 const CAPITAL_COLORS = ['#22c55e', '#3b82f6', '#f59e0b', '#8b5cf6', '#ef4444'];
+// 资金曲线叠加的风控线颜色：原值天蓝、MA20 琥珀
+const RISK_RAW_COLOR = '#38bdf8';
+const RISK_MA20_COLOR = '#f59e0b';
+
+// zigzag 摆动法找顶峰(H)/低谷(L)：摆幅阈值 threshold（0-100 刻度的百分点），
+// 拐点位置由 vals（风控线值）决定，对齐机会风险 findZigzagSegments 的事后确认语义。
+// diff = 当前拐点处收益率(rets[idx]) - 上一个相反拐点处收益率（首个拐点或收益率缺失时为 null）
+function findZigzagTurns(vals: Array<number | null>, threshold: number, rets: Array<number | null>): Map<number, { kind: 'H' | 'L'; diff: number | null }> {
+  const map = new Map<number, { kind: 'H' | 'L'; diff: number | null }>();
+  const zig: { idx: number; kind: 'H' | 'L'; diff: number | null }[] = [];
+  const pushTurn = (idx: number, kind: 'H' | 'L') => {
+    if (vals[idx] == null) return;
+    const prev = zig[zig.length - 1];
+    let diff: number | null = null;
+    if (prev) {
+      const curRet = rets[idx];
+      const prevRet = rets[prev.idx];
+      if (curRet != null && prevRet != null) diff = curRet - prevRet;
+    }
+    zig.push({ idx, kind, diff });
+  };
+  let trend: 0 | 1 | -1 = 0; // 0=未定 1=上升找高点 -1=下降找低点
+  let ext = 0;
+  let minIdx = 0;
+  for (let i = 1; i < vals.length; i++) {
+    const v = vals[i];
+    if (v == null) continue;
+    const ev = vals[ext];
+    if (ev == null) { ext = i; minIdx = i; continue; }
+    if (trend === 0) {
+      const mv = vals[minIdx];
+      if (mv != null && v < mv) minIdx = i;
+      const m2 = vals[minIdx];
+      if (m2 != null && v - m2 >= threshold) { pushTurn(minIdx, 'L'); trend = 1; ext = i; }
+    } else if (trend === 1) {
+      if (v >= ev) ext = i;
+      else if (ev - v >= threshold) { pushTurn(ext, 'H'); trend = -1; ext = i; }
+    } else {
+      if (v <= ev) ext = i;
+      else if (v - ev >= threshold) { pushTurn(ext, 'L'); trend = 1; ext = i; }
+    }
+  }
+  for (const t of zig) map.set(t.idx, { kind: t.kind, diff: t.diff });
+  return map;
+}
+
+type TurnDotProps = { key?: string; cx?: number; cy?: number; index?: number; payload?: Record<string, unknown> };
+
+// 风控线顶点收益率标注渲染器：拐点画圆点，标注 periodKey（当前持有期）累计收益率（涨红跌绿），
+// 后跟括号差值 = 当前拐点收益率 - 上一个相反拐点收益率（当前点更高为红，否则绿）
+function makeTurnDotRenderer(turns: Map<number, { kind: 'H' | 'L'; diff: number | null }>, dotColor: string, keyPrefix: string, periodKey: string) {
+  return (dotProps: TurnDotProps) => {
+    const { cx, cy, index = 0, payload } = dotProps;
+    if (cx == null || cy == null) return null;
+    const kind = turns.get(index);
+    if (!kind) return null;
+    const ret = payload?.[periodKey];
+    if (typeof ret !== 'number') return null;
+    const pctText = `${ret >= 0 ? '+' : ''}${(ret * 100).toFixed(1)}%`;
+    const color = ret >= 0 ? '#f87171' : '#34d399';
+    const isPeak = kind.kind === 'H';
+    const diff = kind.diff;
+    const diffText = diff != null ? `${diff > 0 ? '+' : ''}${(diff * 100).toFixed(1)}%` : '';
+    // 顶部峰值贴上边时标签翻到点下方，避免被裁剪
+    const labelAbove = isPeak && cy > 30;
+    return (
+      <g key={dotProps.key ?? `${keyPrefix}-${index}`}>
+        <circle cx={cx} cy={cy} r={3} fill={dotColor} stroke="#12121e" strokeWidth={1} />
+        <text
+          x={cx}
+          y={labelAbove ? cy - 9 : cy + 17}
+          textAnchor="middle"
+          fontSize={10}
+          fontWeight={600}
+        >
+          <tspan fill={color}>{pctText}</tspan>
+          {diff != null && (
+            <tspan fill={diff > 0 ? '#f87171' : '#34d399'}>{` (${diffText})`}</tspan>
+          )}
+        </text>
+      </g>
+    );
+  };
+}
 
 const FACTOR_LABELS: Record<string, string> = {
   money_flow: '资金流向', margin: '融资融券', chip: '筹码分布',
@@ -308,6 +394,8 @@ const SimpleFactorBacktestPage: React.FC = () => {
   const [result, setResult] = useState<BacktestResult | null>(null);
   const [summaryPeriod, setSummaryPeriod] = useState('5');
   const [hiddenLines, setHiddenLines] = useState<Set<string>>(new Set());
+  // 风控线顶点收益率标注显隐开关（默认关闭）
+  const [showMa20Turns, setShowMa20Turns] = useState(false);
 
   // 美股 VIX 恐慌指数曲线（跟随页面日期区间自动加载，独立图表展示原始点位；与回测无关）
   const [vixCurve, setVixCurve] = useState<Array<{ date: string; close: number }> | null>(null);
@@ -349,6 +437,67 @@ const SimpleFactorBacktestPage: React.FC = () => {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [startDate, endDate]);
 
+  // 风控值（与「风控趋势与均线系统」同源：/index-risk-curve 风控原值，指数级风控值 0-100）：
+  // riskRawMap 原值、riskMa20Map 为其 20 日均线，均叠加在资金曲线右轴
+  const [riskRawMap, setRiskRawMap] = useState<Map<string, number>>(new Map());
+  const [riskMa20Map, setRiskMa20Map] = useState<Map<string, number>>(new Map());
+  useEffect(() => {
+    let alive = true;
+    fetchIndexRiskCurve()
+      .then((resp) => {
+        if (!alive) return;
+        const pts = resp.points ?? [];
+        const ma = movingAverage(pts.map((p) => p.risk ?? null), 20);
+        const raw = new Map<string, number>();
+        const maMap = new Map<string, number>();
+        pts.forEach((p, i) => {
+          const d = p.date.replace(/-/g, '');
+          if (p.risk != null && Number.isFinite(p.risk)) raw.set(d, p.risk);
+          const v = ma[i];
+          if (v != null && Number.isFinite(v)) maMap.set(d, v);
+        });
+        setRiskRawMap(raw);
+        setRiskMa20Map(maMap);
+      })
+      .catch(() => {
+        if (alive) setRiskMa20Map(new Map());
+      });
+    return () => {
+      alive = false;
+    };
+  }, []);
+
+
+  // 新回测结果到达时，默认展示近一年收益最高的持有期（与资金曲线默认刷选窗口同口径，用今天-365天截断）；
+  // 近一年无数据的旧回测则退化为全区间收益比较；用户仍可手动切换持有期
+  useEffect(() => {
+    const curves = result?.capital_curves;
+    if (!curves || Object.keys(curves).length === 0) return;
+    const cutoff = new Date();
+    cutoff.setFullYear(cutoff.getFullYear() - 1);
+    const pad = (m: number) => String(m).padStart(2, '0');
+    const cutoffStr = `${cutoff.getFullYear()}${pad(cutoff.getMonth() + 1)}${pad(cutoff.getDate())}`;
+    const pickBest = (within1y: boolean): string | null => {
+      let best: string | null = null;
+      let bestRet = -Infinity;
+      for (const [hd, curve] of Object.entries(curves)) {
+        const arr = (within1y ? curve.filter((p) => String(p.date) >= cutoffStr) : curve) ?? [];
+        if (arr.length < 2) continue;
+        const first = arr[0].capital;
+        const last = arr[arr.length - 1].capital;
+        if (!first || first <= 0) continue;
+        const ret = last / first - 1;
+        if (ret > bestRet) {
+          bestRet = ret;
+          best = hd;
+        }
+      }
+      return best;
+    };
+    const best = pickBest(true) ?? pickBest(false);
+    if (best) setSummaryPeriod(best);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [result]);
 
   // 切换持有期时，重置为只展示当前持有期曲线
   useEffect(() => {
@@ -828,10 +977,6 @@ const SimpleFactorBacktestPage: React.FC = () => {
         const found = curve.find((p) => p.date === date);
         if (found) point[`hd${hd}`] = found.capital;
       }
-      if (result.benchmark_curve) {
-        const bm = result.benchmark_curve.find((p) => p.date === date);
-        if (bm) point.benchmark = bm.capital;
-      }
       return point;
     });
     const baseByKey: Record<string, number> = {};
@@ -850,29 +995,98 @@ const SimpleFactorBacktestPage: React.FC = () => {
       }
       return point;
     });
+    // 注意：此 memo 只依赖 result、数组引用稳定——recharts v3 受控 Brush 在 data 引用
+    // 变化时会卡回全区间（issue #7462）；风控 MA20 附加在下方 chartDataFull
   }, [result]);
+
+  // 附加风控原值与 MA20（原始风控值 0-100，右轴，不参与收益率归一化）：资金曲线主图使用
+  const chartDataFull = useMemo(() => {
+    if (riskMa20Map.size === 0 && riskRawMap.size === 0) return chartData;
+    return chartData.map((row) => ({
+      ...row,
+      riskRaw: riskRawMap.get(String(row.date)) ?? null,
+      riskMa20: riskMa20Map.get(String(row.date)) ?? null,
+    }));
+  }, [chartData, riskRawMap, riskMa20Map]);
 
   // 时间刷选窗口（受控 Brush，联动资金曲线与恐慌曲线）
   const [brushRange, setBrushRange] = useState<{ startIndex: number; endIndex: number } | null>(null);
+  // recharts v3 受控 Brush 在 data 引用变化时会卡回全区间（issue #7462）：
+  // 刷选条以 brushEpoch 重建，且挂载时先不传受控值，下一帧再应用，走纯 prop 变化路径
+  const [brushEpoch, setBrushEpoch] = useState(0);
+  const [brushPropsReady, setBrushPropsReady] = useState(false);
+  const brushDefaultSigRef = useRef('');
 
-  // 回测数据变化时，默认刷选窗口从 2026-01-01 开始（区间完全早于 2026 则从头开始）
+  // 拖动刷选条：rAF 合帧 + 同值短路（返回 prev 引用让 React 跳过重渲染）。
+  // recharts v3 受控 Brush 会在受控 props 回写时再次触发 onChange，若每次都 set 新对象
+  // 会形成 onChange ↔ 回写死循环，渲染进程内存暴涨直接崩溃（Chrome 错误码 5）
+  const brushRafRef = useRef<number | null>(null);
+  const pendingBrushRef = useRef<{ startIndex: number; endIndex: number } | null>(null);
+  useEffect(() => () => {
+    if (brushRafRef.current != null) cancelAnimationFrame(brushRafRef.current);
+  }, []);
+  const handleBrushChange = useCallback((e: { startIndex?: number; endIndex?: number }) => {
+    if (e.startIndex == null || e.endIndex == null || e.endIndex < e.startIndex) return;
+    pendingBrushRef.current = { startIndex: e.startIndex, endIndex: e.endIndex };
+    if (brushRafRef.current != null) return;
+    brushRafRef.current = requestAnimationFrame(() => {
+      brushRafRef.current = null;
+      const next = pendingBrushRef.current;
+      pendingBrushRef.current = null;
+      if (!next) return;
+      setBrushRange((prev) => (
+        prev && prev.startIndex === next.startIndex && prev.endIndex === next.endIndex ? prev : next
+      ));
+    });
+  }, []);
+
+  // 回测数据变化时，默认刷选窗口为近一年（数据不足一年则从头开始）
   useEffect(() => {
     if (chartData.length === 0) {
       setBrushRange(null);
+      brushDefaultSigRef.current = '';
+      setBrushPropsReady(false);
       return;
     }
-    const startIdx = chartData.findIndex((p) => String(p.date) >= '20260101');
+    const cutoff = new Date();
+    cutoff.setFullYear(cutoff.getFullYear() - 1);
+    const pad = (m: number) => String(m).padStart(2, '0');
+    const cutoffStr = `${cutoff.getFullYear()}${pad(cutoff.getMonth() + 1)}${pad(cutoff.getDate())}`;
+    const startIdx = chartData.findIndex((p) => String(p.date) >= cutoffStr);
+    const sig = `${chartData[0].date}_${chartData.length}_${startIdx}`;
+    if (sig === brushDefaultSigRef.current) return;
+    brushDefaultSigRef.current = sig;
     setBrushRange({
       startIndex: startIdx >= 0 ? startIdx : 0,
       endIndex: chartData.length - 1,
     });
+    setBrushEpoch((e) => e + 1);
+    setBrushPropsReady(false);
+    const t = setTimeout(() => setBrushPropsReady(true), 0);
+    return () => clearTimeout(t);
   }, [chartData]);
 
   // 资金曲线显示窗口：由下方独立刷选条驱动，避免 Brush 与 syncId 组合时把索引二次同步给 VIX 图
   const visibleChartData = useMemo(() => {
-    if (!brushRange || chartData.length === 0) return chartData;
-    return chartData.slice(brushRange.startIndex, brushRange.endIndex + 1);
-  }, [chartData, brushRange]);
+    if (!brushRange || chartDataFull.length === 0) return chartDataFull;
+    return chartDataFull.slice(brushRange.startIndex, brushRange.endIndex + 1);
+  }, [chartDataFull, brushRange]);
+
+  // 风控线顶点/低谷（zigzag 摆动法，摆幅阈值 3 个百分点；对当前刷选窗口内的序列现算；
+  // 差值比较的是拐点处的持有期收益率，随持有期切换重算）
+  const RISK_ZIGZAG_TH = 3;
+  const retsForDiff = visibleChartData.map((p) => {
+    const v = p[`hd${summaryPeriod}`];
+    return typeof v === 'number' ? v : null;
+  });
+  const ma20Turns = useMemo<Map<number, { kind: 'H' | 'L'; diff: number | null }>>(
+    () => findZigzagTurns(visibleChartData.map((p) => (typeof p.riskMa20 === 'number' ? p.riskMa20 : null)), RISK_ZIGZAG_TH, retsForDiff),
+    [visibleChartData, summaryPeriod],
+  );
+  const riskRawTurns = useMemo<Map<number, { kind: 'H' | 'L'; diff: number | null }>>(
+    () => findZigzagTurns(visibleChartData.map((p) => (typeof p.riskRaw === 'number' ? p.riskRaw : null)), RISK_ZIGZAG_TH, retsForDiff),
+    [visibleChartData, summaryPeriod],
+  );
 
   // 恐慌曲线只显示刷选窗口内的数据（与资金曲线联动）
   const visibleVixData = useMemo(() => {
@@ -944,8 +1158,8 @@ const SimpleFactorBacktestPage: React.FC = () => {
   }, [visibleVixData]);
 
   const chartLatestMeta = useMemo(
-    () => buildCapitalCurveChartMeta(chartData),
-    [chartData],
+    () => buildCapitalCurveChartMeta(chartDataFull),
+    [chartDataFull],
   );
 
   // summary stats: compute per hold period from capital curve + trades
@@ -1018,6 +1232,17 @@ const SimpleFactorBacktestPage: React.FC = () => {
     setTradePage(Math.max(1, Math.ceil(displayTrades.length / tradePageSize)));
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [displayTrades]);
+
+  // 交易记录表格体默认滚动到底部（最新交易在列表末尾；回测结果/持有期/翻页变化时都滚到底）
+  const tradesTableRef = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    if (displayTrades.length === 0) return;
+    const id = window.setTimeout(() => {
+      const body = tradesTableRef.current?.querySelector<HTMLElement>('.ant-table-body');
+      if (body) body.scrollTop = body.scrollHeight;
+    }, 0);
+    return () => window.clearTimeout(id);
+  }, [displayTrades, tradePage, tradePageSize]);
 
   // 按个股汇总已平仓盈亏，取贡献 Top5
   const topContributionStocks = useMemo(() => {
@@ -1671,6 +1896,15 @@ const SimpleFactorBacktestPage: React.FC = () => {
                     <span className="text-xs text-secondary-text">Sharpe: {currentStats.sharpe?.toFixed(2) || '--'}</span>
                     <span className="text-xs text-secondary-text">持仓中: {currentStats.openCount}</span>
                     <span className="text-xs text-secondary-text">跳过: {currentStats.canceledCount}</span>
+                    <label className="text-xs text-secondary-text flex items-center gap-1 cursor-pointer select-none">
+                      <input
+                        type="checkbox"
+                        checked={showMa20Turns}
+                        onChange={(e) => setShowMa20Turns(e.target.checked)}
+                        className="accent-amber-500"
+                      />
+                      顶点收益率
+                    </label>
                   </div>
                 )}
                 {chartData.length > 0 ? (
@@ -1702,6 +1936,43 @@ const SimpleFactorBacktestPage: React.FC = () => {
                         )}
                       />
                       <ReferenceLine y={0} stroke="#555" strokeDasharray="2 2" />
+                      {/* 风控右轴阈值参考线（与「风控趋势与均线系统」同款配色）：低风险 20 绿 / 机会 30 黄 / 警戒 70 粉 / 高风险 80 红 */}
+                      {(riskRawMap.size > 0 || riskMa20Map.size > 0) && (
+                        <>
+                          <ReferenceLine
+                            yAxisId="risk-right"
+                            y={20}
+                            stroke="#22c55e"
+                            strokeDasharray="4 3"
+                            strokeOpacity={0.7}
+                            label={{ value: '低风险 20', position: 'insideLeft', fill: '#4ade80', fontSize: 10 }}
+                          />
+                          <ReferenceLine
+                            yAxisId="risk-right"
+                            y={30}
+                            stroke="#eab308"
+                            strokeDasharray="4 3"
+                            strokeOpacity={0.7}
+                            label={{ value: '机会 30', position: 'insideLeft', fill: '#facc15', fontSize: 10 }}
+                          />
+                          <ReferenceLine
+                            yAxisId="risk-right"
+                            y={70}
+                            stroke="#fb7185"
+                            strokeDasharray="4 3"
+                            strokeOpacity={0.6}
+                            label={{ value: '警戒 70', position: 'insideLeft', fill: '#fda4af', fontSize: 10 }}
+                          />
+                          <ReferenceLine
+                            yAxisId="risk-right"
+                            y={80}
+                            stroke="#ef4444"
+                            strokeDasharray="4 3"
+                            strokeOpacity={0.7}
+                            label={{ value: '高风险 80', position: 'insideLeft', fill: '#f87171', fontSize: 10 }}
+                          />
+                        </>
+                      )}
                       {mddArea && (
                         <ReferenceArea
                           x1={mddArea.x1}
@@ -1715,7 +1986,7 @@ const SimpleFactorBacktestPage: React.FC = () => {
                         wrapperStyle={{ cursor: 'pointer' }}
                         formatter={(v) => {
                           const key = String(v);
-                          if (key === 'benchmark') return '基准';
+                          if (key === '风控MA20' || key === '风控原值') return key;
                           return `${key.replace('hd', '')}日持有`;
                         }}
                         onClick={(e) => {
@@ -1738,15 +2009,39 @@ const SimpleFactorBacktestPage: React.FC = () => {
                           hide={hiddenLines.has(`hd${hd}`)}
                         />
                       ))}
-                      {result.benchmark_curve && result.benchmark_curve.length > 0 && (
+                      <YAxis
+                        yAxisId="risk-right"
+                        orientation="right"
+                        domain={[0, 100]}
+                        ticks={[0, 20, 40, 60, 80, 100]}
+                        tick={{ fontSize: 11, fill: '#f59e0b' }}
+                        tickFormatter={(v: number) => v.toFixed(0)}
+                        width={38}
+                      />
+                      {riskRawMap.size > 0 && (
                         <Line
                           type="monotone"
-                          dataKey="benchmark"
-                          stroke="#666"
-                          dot={false}
+                          yAxisId="risk-right"
+                          dataKey="riskRaw"
+                          name="风控原值"
+                          stroke={RISK_RAW_COLOR}
                           strokeWidth={1}
-                          strokeDasharray="4 4"
-                          hide={hiddenLines.has('benchmark')}
+                          dot={showMa20Turns ? makeTurnDotRenderer(riskRawTurns, RISK_RAW_COLOR, 'rawturn', `hd${summaryPeriod}`) : false}
+                          connectNulls
+                          hide={hiddenLines.has('riskRaw')}
+                        />
+                      )}
+                      {riskMa20Map.size > 0 && (
+                        <Line
+                          type="monotone"
+                          yAxisId="risk-right"
+                          dataKey="riskMa20"
+                          name="风控MA20"
+                          stroke={RISK_MA20_COLOR}
+                          strokeWidth={1.2}
+                          dot={showMa20Turns ? makeTurnDotRenderer(ma20Turns, RISK_MA20_COLOR, 'ma20turn', `hd${summaryPeriod}`) : false}
+                          connectNulls
+                          hide={hiddenLines.has('riskMa20')}
                         />
                       )}
                     </LineChart>
@@ -1754,7 +2049,7 @@ const SimpleFactorBacktestPage: React.FC = () => {
                   {/* 独立时间刷选条：不设 syncId，避免 recharts v3 的 BRUSH_SYNC_EVENT 把索引
                       同步给 VIX 图后二次裁空；两主图通过 syncId + syncMethod="value" 按日期联动 tooltip */}
                   <ResponsiveContainer width="100%" height={28}>
-                    <LineChart data={chartData} margin={{ top: 0, right: 0, bottom: 0, left: 0 }}>
+                    <LineChart key={`brush-${brushEpoch}`} data={chartData} margin={{ top: 0, right: 0, bottom: 0, left: 0 }}>
                       {holdDays.map((hd, i) => (
                         <Line
                           key={hd}
@@ -1772,13 +2067,9 @@ const SimpleFactorBacktestPage: React.FC = () => {
                         stroke="#444"
                         fill="#1a1a2e"
                         alwaysShowText
-                        startIndex={brushRange?.startIndex}
-                        endIndex={brushRange?.endIndex}
-                        onChange={(e) => {
-                          if (e.startIndex != null && e.endIndex != null && e.endIndex >= e.startIndex) {
-                            setBrushRange({ startIndex: e.startIndex, endIndex: e.endIndex });
-                          }
-                        }}
+                        startIndex={brushPropsReady ? brushRange?.startIndex : undefined}
+                        endIndex={brushPropsReady ? brushRange?.endIndex : undefined}
+                        onChange={handleBrushChange}
                       />
                     </LineChart>
                   </ResponsiveContainer>
@@ -2045,25 +2336,27 @@ const SimpleFactorBacktestPage: React.FC = () => {
                       <Download className="h-3.5 w-3.5" />导出 Excel
                     </button>
                   </div>
-                  <Table
-                    dataSource={displayTrades}
-                    columns={tradeColumns}
-                    rowKey={(r) => `${r.trade_date}_${r.stock_code}_${r.hold_days}`}
-                    size="small"
-                    scroll={{ y: 640 }}
-                    pagination={{
-                      current: tradePage,
-                      pageSize: tradePageSize,
-                      showSizeChanger: true,
-                      showTotal: (t) => `共 ${t} 条`,
-                      onChange: (p, ps) => { setTradePage(p); setTradePageSize(ps); },
-                    }}
-                    expandable={{
-                      expandedRowKeys: expandedKey ? [expandedKey] : [],
-                      onExpand: (expanded, record) => setExpandedKey(expanded ? `${record.trade_date}_${record.stock_code}_${record.hold_days}` : ''),
-                      expandedRowRender: record => <TdKLinePanel stockCode={record.stock_code} stockName={record.stock_name} />,
-                    }}
-                  />
+                  <div ref={tradesTableRef}>
+                    <Table
+                      dataSource={displayTrades}
+                      columns={tradeColumns}
+                      rowKey={(r) => `${r.trade_date}_${r.stock_code}_${r.hold_days}`}
+                      size="small"
+                      scroll={{ y: 640 }}
+                      pagination={{
+                        current: tradePage,
+                        pageSize: tradePageSize,
+                        showSizeChanger: true,
+                        showTotal: (t) => `共 ${t} 条`,
+                        onChange: (p, ps) => { setTradePage(p); setTradePageSize(ps); },
+                      }}
+                      expandable={{
+                        expandedRowKeys: expandedKey ? [expandedKey] : [],
+                        onExpand: (expanded, record) => setExpandedKey(expanded ? `${record.trade_date}_${record.stock_code}_${record.hold_days}` : ''),
+                        expandedRowRender: record => <TdKLinePanel stockCode={record.stock_code} stockName={record.stock_name} />,
+                      }}
+                    />
+                  </div>
                   {rankSlotContribution.length > 0 && (
                     <div className="mt-6 border-t border-divider pt-4">
                       <h4 className="mb-1 text-sm font-semibold text-foreground">

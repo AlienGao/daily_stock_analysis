@@ -91,6 +91,25 @@ export function CapitalCurveTooltip({
         .map((p) => {
           const key = String(p.dataKey);
           const value = Number(p.value);
+          // 风控原值 / MA20：原始风控值（右轴 0-100），直接展示数值，不按收益率换算
+          if (key === 'riskRaw' || key === 'riskMa20') {
+            const label = key === 'riskRaw' ? '风控原值' : '风控MA20';
+            return (
+              <div key={key} style={{ marginBottom: 4, display: 'flex', alignItems: 'center', gap: 8 }}>
+                <span
+                  style={{
+                    width: 8,
+                    height: 8,
+                    borderRadius: '50%',
+                    backgroundColor: p.color || (key === 'riskRaw' ? '#38bdf8' : '#f59e0b'),
+                    flexShrink: 0,
+                  }}
+                />
+                <span style={{ color: '#aaa' }}>{label}</span>
+                <span style={{ marginLeft: 'auto', color: p.color || (key === 'riskRaw' ? '#38bdf8' : '#f59e0b') }}>{value.toFixed(2)}</span>
+              </div>
+            );
+          }
           const base = baseByKey[key] ?? value;
           const cumReturn = valuesAreReturns
             ? value
