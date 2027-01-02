@@ -2381,7 +2381,7 @@ def start_api_server(host: str, port: int, config: Config) -> None:
         close_partial_sockets()
         raise
 
-    timeout_seconds = 3.0
+    timeout_seconds = 30.0
     wait_deadline = time.time() + timeout_seconds
     while time.time() < wait_deadline:
         _raise_from_startup_failure()
