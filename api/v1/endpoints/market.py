@@ -4641,17 +4641,21 @@ def get_sw_quadrant(
         conn = session.connection()
         basic = _pd.read_sql(
             text("SELECT ts_code, name, parent_name FROM sw_index_basic WHERE level='L2'"), conn)
+        # sw_index_daily 同时存有申万一级与二级（一级供行业阶段页使用），
+        # 本接口只展示二级行业，必须按 L2 过滤，否则一级指数会因取不到名称
+        # 而退化成裸代码（如 801180.SI）混进二级列表。
+        l2_filter = "ts_code IN (SELECT ts_code FROM sw_index_basic WHERE level='L2')"
         if span == "all":
             df = _pd.read_sql(text(
-                "SELECT ts_code, trade_date, close, amount, pe, float_mv FROM sw_index_daily "
-                "ORDER BY trade_date"), conn)
+                f"SELECT ts_code, trade_date, close, amount, pe, float_mv FROM sw_index_daily "
+                f"WHERE {l2_filter} ORDER BY trade_date"), conn)
         else:
             # 多取一倍窗口做百分位预热，展示时截掉
             calendar_days = int(span_days * 2 * 1.5)
             cutoff = (_dt_date.today() - _dt_timedelta(days=calendar_days)).strftime("%Y%m%d")
             df = _pd.read_sql(text(
-                "SELECT ts_code, trade_date, close, amount, pe, float_mv FROM sw_index_daily "
-                "WHERE trade_date >= :c ORDER BY trade_date"), conn, params={"c": cutoff})
+                f"SELECT ts_code, trade_date, close, amount, pe, float_mv FROM sw_index_daily "
+                f"WHERE trade_date >= :c AND {l2_filter} ORDER BY trade_date"), conn, params={"c": cutoff})
         session.commit()
 
     if df.empty:

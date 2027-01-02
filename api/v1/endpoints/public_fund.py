@@ -1457,6 +1457,10 @@ _MARGIN_BACKFILL_LOCK = threading.Lock()
 # 不做时间节流：数据滞后时每次请求都重试补数，上游一发布立即跟上（失败请求
 # 由 _margin_day_looks_complete 拦截残缺数据，不会写入半截日）。
 _EXPECTED_MARGIN_CACHE: dict[str, Optional[date]] = {}
+# 残缺交易日重拉节流：最新交易日行数明显偏低（上游仅披露部分市场，如仅沪市）时，
+# 按该日记录上次重拉时间戳，避免上游未补齐前每次请求都空拉一遍分页明细。
+_MARGIN_INCOMPLETE_RETRY: dict[str, float] = {}
+_MARGIN_INCOMPLETE_RETRY_TTL = 600  # 秒
 
 
 def _expected_margin_latest(today: date) -> Optional[date]:
@@ -1537,19 +1541,26 @@ def _maybe_auto_backfill_margin(latest_db: date) -> bool:
         return False
     try:
         expected = _expected_margin_latest(now.date())
-        if expected is None or latest_db >= expected:
+        if expected is None:
             return False
-        logger.info(
-            "行业两融数据滞后（库内最新 %s，应已有 %s），自动补数…",
-            latest_db, expected,
-        )
-        saved = _auto_backfill_industry_margin(latest_db, expected)
-        if saved > 0:
-            logger.info("行业两融自动补数完成，入库 %d 行", saved)
+        changed = False
+        if latest_db < expected:
+            logger.info(
+                "行业两融数据滞后（库内最新 %s，应已有 %s），自动补数…",
+                latest_db, expected,
+            )
+            saved = _auto_backfill_industry_margin(latest_db, expected)
+            if saved > 0:
+                logger.info("行业两融自动补数完成，入库 %d 行", saved)
+                _MARGIN_CACHE.clear()
+                changed = True
+            else:
+                logger.warning("行业两融自动补数未入库任何行（上游可能尚未发布或限频），下次请求重试")
+        # 最新交易日残缺（上游仅披露部分市场，如仅沪市）时，重拉个股明细并同步重算行业聚合
+        if _reload_incomplete_margin_latest_locked(expected) > 0:
             _MARGIN_CACHE.clear()
-            return True
-        logger.warning("行业两融自动补数未入库任何行（上游可能尚未发布或限频），下次请求重试")
-        return False
+            changed = True
+        return changed
     finally:
         _MARGIN_BACKFILL_LOCK.release()
 
@@ -1583,9 +1594,68 @@ def _margin_day_looks_complete(db, day_str: str, rows: list[dict]) -> bool:
     return True
 
 
-def _auto_backfill_margin_detail(latest_db: str, expected: date) -> int:
+def _margin_detail_day_incomplete(db, day_str: str) -> bool:
+    """库内某交易日两融明细行数是否明显偏低（疑似上游仅披露了部分市场）。
+
+    口径与 _margin_day_looks_complete 一致：以库内前一交易日行数为基准
+    （无更早数据时取 4000），不足其 90% 视为残缺。
+    """
+    with db.get_session() as session:
+        cur_total = (
+            session.query(func.count(MarginDetail.code))
+            .filter(MarginDetail.trade_date == day_str)
+            .scalar()
+        ) or 0
+        prev_day = (
+            session.query(func.max(MarginDetail.trade_date))
+            .filter(MarginDetail.trade_date < day_str)
+            .scalar()
+        )
+        prev_total = (
+            session.query(func.count(MarginDetail.code))
+            .filter(MarginDetail.trade_date == prev_day)
+            .scalar()
+            if prev_day else None
+        )
+    ref = prev_total or 4000
+    return cur_total < ref * 0.9
+
+
+def _reload_incomplete_margin_latest_locked(expected: date) -> int:
+    """重拉残缺的最新交易日两融明细（须已持有 _MARGIN_BACKFILL_LOCK），返回入库行数。
+
+    场景：上游仅披露了部分市场（如某日仅有沪市、深市未发布），库里已有该交易日
+    但行数明显偏低。重拉成功时 UPSERT 覆盖整日并同步重算行业聚合；上游仍未补齐
+    时由 _margin_day_looks_complete 拦截不写入，并受 _MARGIN_INCOMPLETE_RETRY_TTL
+    节流，避免每次请求都空拉。
+    """
+    db = DatabaseManager()
+    with db.get_session() as session:
+        cur_latest = session.query(func.max(MarginDetail.trade_date)).scalar()
+    if not cur_latest:
+        return 0
+    day_str = str(cur_latest)
+    if not _margin_detail_day_incomplete(db, day_str):
+        return 0
+    last_try = _MARGIN_INCOMPLETE_RETRY.get(day_str)
+    if last_try is not None and time.time() - last_try < _MARGIN_INCOMPLETE_RETRY_TTL:
+        return 0
+    _MARGIN_INCOMPLETE_RETRY[day_str] = time.time()
+    logger.info("个股两融最新交易日 %s 行数明显偏低（疑似仅部分市场已披露），尝试重拉补齐…", day_str)
+    saved = _auto_backfill_margin_detail(day_str, expected, include_latest=True)
+    if saved > 0:
+        _MARGIN_INCOMPLETE_RETRY.pop(day_str, None)
+        logger.info("个股两融残缺交易日 %s 重拉补齐，入库 %d 行", day_str, saved)
+    else:
+        logger.warning("个股两融残缺交易日 %s 重拉未入库（上游尚未补齐），%d 秒后再试",
+                       day_str, _MARGIN_INCOMPLETE_RETRY_TTL)
+    return saved
+
+
+def _auto_backfill_margin_detail(latest_db: str, expected: date, include_latest: bool = False) -> int:
     """补齐 (latest_db, expected] 区间的个股两融明细（margin_detail），返回入库行数。
 
+    include_latest=True 时连同 latest_db 当日一起重拉（用于修复已入库但残缺的交易日）。
     复用 backfill_industry_margin 的 fetch_margin_day（分页拉全市场单日明细），
     按 (code, trade_date) UPSERT（source=auto），单日约 4.5k 行。
     """
@@ -1594,7 +1664,7 @@ def _auto_backfill_margin_detail(latest_db: str, expected: date) -> int:
     from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 
     fetcher = TushareFetcher.get_instance()
-    start = datetime.strptime(latest_db, "%Y%m%d").date() + timedelta(days=1)
+    start = datetime.strptime(latest_db, "%Y%m%d").date() + (timedelta(days=0) if include_latest else timedelta(days=1))
     days = bf.fetch_trade_days(fetcher, start, expected)
     db = DatabaseManager()
     industry_map = bf.load_industry_map(db)  # 供补数后同步重算行业聚合
@@ -1667,6 +1737,9 @@ def _maybe_auto_backfill_margin_detail(latest_db: str) -> None:
     与行业两融同款保护：交易日 08:30 前不触发（T+1 未公布）、不做时间节流
     （滞后时每次请求都重试，上游一发布立即跟上）、复用 _MARGIN_BACKFILL_LOCK
     并发保护（两个补数互斥，避免叠加 API 限频压力）。
+
+    新鲜度满足后还会检查最新交易日是否残缺（上游仅披露部分市场导致行数明显
+    偏低），残缺时重拉该日补齐（带 10 分钟节流，避免上游未补齐前反复空拉）。
     """
     now = datetime.now()
     if now.hour < 8 or (now.hour == 8 and now.minute < 30):
@@ -1679,18 +1752,20 @@ def _maybe_auto_backfill_margin_detail(latest_db: str) -> None:
         if expected is None:
             return
         expected_str = expected.strftime("%Y%m%d")
-        if str(latest_db) >= expected_str:
-            return
-        logger.info(
-            "个股两融数据滞后（库内最新 %s，应已有 %s），自动补数…",
-            latest_db, expected_str,
-        )
-        saved = _auto_backfill_margin_detail(str(latest_db), expected)
-        if saved > 0:
-            logger.info("个股两融自动补数完成，入库 %d 行", saved)
+        if str(latest_db) < expected_str:
+            logger.info(
+                "个股两融数据滞后（库内最新 %s，应已有 %s），自动补数…",
+                latest_db, expected_str,
+            )
+            saved = _auto_backfill_margin_detail(str(latest_db), expected)
+            if saved > 0:
+                logger.info("个股两融自动补数完成，入库 %d 行", saved)
+                _MARGIN_TOP_CACHE.clear()
+            else:
+                logger.warning("个股两融自动补数未入库任何行（上游可能尚未发布或限频），下次请求重试")
+        # 最新交易日行数明显偏低（如某日仅沪市已披露、深市缺失）时重拉该日
+        if _reload_incomplete_margin_latest_locked(expected) > 0:
             _MARGIN_TOP_CACHE.clear()
-        else:
-            logger.warning("个股两融自动补数未入库任何行（上游可能尚未发布或限频），下次请求重试")
     finally:
         _MARGIN_BACKFILL_LOCK.release()
 
