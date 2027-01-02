@@ -103,10 +103,17 @@ Chat target preparation treats a validated full name from the stock catalogue
 as one lexical object. A shorter alias or ticker-like fragment wholly inside
 that name does not introduce another target: `长电科技(600584.SH)` selects
 `600584`, while standalone `长电` still selects `600900` (长江电力).
+The same rule applies to an alias with a single catalogue entry. In
+`比较 Samsung SDI 和 Samsung`, the separate `Samsung` still identifies Samsung
+Electronics (`005930.KS`) alongside Samsung SDI (`006400.KS`).
 This applies to both streaming and non-streaming chat through their shared
 object-decision code. Separate mentions and codes outside the name retain their
 normal checks: `长电科技(600900.SH)` still requires clarification, and a shared
 name such as `中芯国际` still needs an unambiguous code.
+For English requests such as `Analyze US DEPOSITORY SHARES(BPRH)`, the
+catalogue ticker `USBPRH` cannot validate `BPRH` by dropping its first two
+letters. Chat asks for clarification and preserves the active stock.
+An explicit `Analyze BPRH` still selects `BPRH`.
 The change does not add response fields, SSE event types or report formatting.
 
 ## Acceptance And Session State

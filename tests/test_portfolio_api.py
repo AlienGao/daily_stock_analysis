@@ -134,6 +134,20 @@ class PortfolioApiTestCase(unittest.TestCase):
         self._save_close(symbol, date(2026, 1, 3), 110.0)
         return account_id
 
+    def test_fx_refresh_timeout_without_cache_does_not_store_a_rate(self) -> None:
+        service = PortfolioService()
+        aid = service.create_account(name="FX", broker="Demo", market="us", base_currency="USD")["id"]
+        day = date(2026, 1, 4)
+        with patch("src.services.portfolio_service.yf") as provider:
+            provider.Ticker.return_value.history.side_effect = TimeoutError("timeout")
+            response = self.client.post(
+                "/api/v1/portfolio/fx/refresh", params={"account_id": aid, "as_of": day.isoformat()},
+            )
+        self.assertEqual(response.status_code, 200, response.text)
+        result = response.json()
+        self.assertEqual((result["updated_count"], result["stale_count"], result["error_count"]), (0, 0, 1))
+        self.assertIsNone(service.repo.get_latest_fx_rate(from_currency="USD", to_currency="CNY", as_of=day))
+
     def test_event_api_rejects_non_finite_numbers_without_writes(self) -> None:
         aid = self._create_position()
         cases = [
@@ -1494,6 +1508,91 @@ class PortfolioApiTestCase(unittest.TestCase):
         resp = self.client.get("/api/v1/portfolio/trades", params={"page_size": 101})
         self.assertEqual(resp.status_code, 422)
 
+    def test_delete_and_reverse_split_oversell_return_409_and_keep_snapshot_healthy(self) -> None:
+        acc_resp = self.client.post(
+            "/api/v1/portfolio/accounts",
+            json={"name": "Timeline", "broker": "Demo", "market": "us", "base_currency": "USD"},
+        )
+        self.assertEqual(acc_resp.status_code, 200)
+        account_id = acc_resp.json()["id"]
+
+        buy_resp = self.client.post(
+            "/api/v1/portfolio/trades",
+            json={
+                "account_id": account_id,
+                "symbol": "AAPL",
+                "trade_date": "2026-01-02",
+                "side": "buy",
+                "quantity": 10,
+                "price": 100,
+                "fee": 0,
+                "tax": 0,
+                "market": "us",
+                "currency": "USD",
+            },
+        )
+        split_resp = self.client.post(
+            "/api/v1/portfolio/corporate-actions",
+            json={
+                "account_id": account_id,
+                "symbol": "AAPL",
+                "effective_date": "2026-01-05",
+                "action_type": "split_adjustment",
+                "market": "us",
+                "currency": "USD",
+                "split_ratio": 2.0,
+            },
+        )
+        sell_resp = self.client.post(
+            "/api/v1/portfolio/trades",
+            json={
+                "account_id": account_id,
+                "symbol": "AAPL",
+                "trade_date": "2026-01-10",
+                "side": "sell",
+                "quantity": 15,
+                "price": 60,
+                "fee": 0,
+                "tax": 0,
+                "market": "us",
+                "currency": "USD",
+            },
+        )
+        self.assertEqual(buy_resp.status_code, 200)
+        self.assertEqual(split_resp.status_code, 200)
+        self.assertEqual(sell_resp.status_code, 200)
+
+        del_buy = self.client.delete(f"/api/v1/portfolio/trades/{buy_resp.json()['id']}")
+        self.assertEqual(del_buy.status_code, 409)
+        self.assertEqual(del_buy.json().get("error"), "portfolio_oversell")
+
+        del_split = self.client.delete(f"/api/v1/portfolio/corporate-actions/{split_resp.json()['id']}")
+        self.assertEqual(del_split.status_code, 409)
+        self.assertEqual(del_split.json().get("error"), "portfolio_oversell")
+
+        rev_split = self.client.post(
+            "/api/v1/portfolio/corporate-actions",
+            json={
+                "account_id": account_id,
+                "symbol": "AAPL",
+                "effective_date": "2026-01-07",
+                "action_type": "split_adjustment",
+                "market": "us",
+                "currency": "USD",
+                "split_ratio": 0.25,
+            },
+        )
+        self.assertEqual(rev_split.status_code, 409)
+        self.assertEqual(rev_split.json().get("error"), "portfolio_oversell")
+
+        snap = self.client.get(
+            "/api/v1/portfolio/snapshot",
+            params={"account_id": account_id, "as_of": "2026-01-10"},
+        )
+        self.assertEqual(snap.status_code, 200)
+        self.assertEqual(snap.json()["accounts"][0]["positions"][0]["quantity"], 5.0)
+
+
     def test_account_endpoints_expose_stable_ledger_scope_that_changes_for_backup_clone(self) -> None:
         create_resp = self.client.post(
             "/api/v1/portfolio/accounts",
@@ -1574,6 +1673,7 @@ class PortfolioApiTestCase(unittest.TestCase):
         self.assertNotEqual(overwritten_account["ledger_scope"], created["ledger_scope"])
         self.assertNotEqual(overwritten_account["ledger_scope"], post_trade_scope)
         self.assertEqual(overwritten_account["previous_ledger_scopes"], [])
+
 
 
 if __name__ == "__main__":

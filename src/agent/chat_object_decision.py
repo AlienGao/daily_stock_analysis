@@ -55,6 +55,20 @@ def validate_chat_identity(token: str, registry: IndexRegistry, lookup: dict) ->
     return identity
 
 
+def _catalog_identity(code: str, kind: str, registry: IndexRegistry, lookup: dict) -> Optional[StockIdentity]:
+    """Resolve a catalogue row without treating part of its ticker as a market prefix."""
+    try:
+        identity = validate_chat_identity(code, registry, lookup)
+    except ValueError:
+        return None
+    if identity.asset_type != kind:
+        return None
+    # USBPRH in the catalogue cannot serve as evidence for BPRH.
+    if kind == "stock" and re.fullmatch(r"[A-Z]+", code) and identity.canonical_id != code:
+        return None
+    return identity
+
+
 def _iter_literal_spans(haystack: str, needle: str):
     """Yield non-overlapping (start, end) spans matching re.finditer(re.escape(needle), haystack)."""
     if not needle:
@@ -118,11 +132,8 @@ def object_mentions(text: str, registry: IndexRegistry, lookup: dict) -> tuple[O
                 continue
             candidates = []
             for code, _label, kind in rows:
-                try:
-                    identity = validate_chat_identity(code, registry, lookup)
-                except ValueError:
-                    continue
-                if identity.asset_type == kind and identity not in candidates:
+                identity = _catalog_identity(code, kind, registry, lookup)
+                if identity is not None and identity not in candidates:
                     candidates.append(identity)
             adjacent = []
             for code in codes:
@@ -133,12 +144,13 @@ def object_mentions(text: str, registry: IndexRegistry, lookup: dict) -> tuple[O
                     adjacent.append(code.identity)
             identities = tuple(adjacent if len(adjacent) == 1 else candidates)
             mentions.append(ObjectMention(start, end, text[start:end], "name", identities))
-            if identities and any(
+            # Check the original rows: an adjacent code can narrow a shared alias.
+            if identities and (len(rows) == 1 or any(
                 unicodedata.normalize("NFKC", label).strip().casefold() == name
                 for _code, label, _kind in rows
-            ):
+            )):
                 full_name_spans.append((start, end))
-    # A registered full name is one lexical object. Its embedded aliases or
+    # A full name or unique alias is one lexical object. Its embedded aliases or
     # ticker-like fragments must not manufacture another discussion target.
     # Separate mentions, equal spans and partial overlaps retain their evidence.
     mentions = [mention for mention in mentions if not any(
@@ -501,14 +513,10 @@ def _lookup_name_matches_code(
     rows = lookup["names"].get(name_key.casefold(), ())
     if not rows:
         return None
-    try:
-        return any(
-            kind == code_identity.asset_type
-            and validate_chat_identity(raw, registry, lookup) == code_identity
-            for raw, _label, kind in rows
-        )
-    except ValueError:
-        return False
+    return any(
+        _catalog_identity(raw, kind, registry, lookup) == code_identity
+        for raw, _label, kind in rows
+    )
 
 
 def _registered_labels_for_code(code: ObjectMention, lookup: dict) -> list[str]:

@@ -5,17 +5,19 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import time
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta, timezone
 from fractions import Fraction
+from functools import lru_cache
 from threading import Lock
 from typing import Any, Dict, List, Optional, Tuple
 
 from src.config import Config, get_config
-from src.repositories.portfolio_repo import PortfolioRepository
+from src.repositories.portfolio_repo import FxQuoteChanged, PortfolioRepository, SnapshotBasis, SnapshotChanged
 from src.services.decision_signal_service import DecisionSignalService
 from src.services.decision_signal_summary import summarize_decision_signal
-from src.services.portfolio_service import PortfolioService
+from src.services.portfolio_service import FxQuality, PortfolioService, make_close_lookup
 
 logger = logging.getLogger(__name__)
 
@@ -82,20 +84,22 @@ class PortfolioRiskService:
             thresholds["concentration_alert_pct"],
             as_of_date=as_of_date,
         )
-        self._ensure_drawdown_snapshot_window(
-            account_id=account_id,
-            as_of_date=as_of_date,
-            cost_method=cost_method,
-            lookback_days=thresholds["lookback_days"],
-            include_realtime=include_realtime,
-        )
-        drawdown = self._build_drawdown(
-            account_id=account_id,
-            as_of_date=as_of_date,
-            cost_method=cost_method,
-            threshold_pct=thresholds["drawdown_alert_pct"],
+        window = dict(
+            account_id=account_id, as_of_date=as_of_date, cost_method=cost_method,
             lookback_days=thresholds["lookback_days"],
         )
+        for attempt in range(2):
+            try:
+                self._ensure_drawdown_snapshot_window(**window, include_realtime=include_realtime)
+                with self.repo.drawdown_read_session() as session:
+                    drawdown = self._build_drawdown(
+                        **window, threshold_pct=thresholds["drawdown_alert_pct"], session=session,
+                    )
+                break
+            except (FxQuoteChanged, SnapshotChanged):
+                # Retry the whole window so both prices and FX inputs are reloaded.
+                if attempt:
+                    raise
         stop_loss = self._build_stop_loss(snapshot, thresholds)
         decision_signal_risk = self._build_decision_signal_risk(snapshot)
 
@@ -213,16 +217,32 @@ class PortfolioRiskService:
         return positions
 
     @staticmethod
-    def _has_later_close(row: Any) -> bool:
-        """A live snapshot can include a close beyond its server date, unlike a historical point."""
+    def _snapshot_payload(row: Any) -> dict:
         try:
             payload = json.loads(row.payload or "{}")
         except json.JSONDecodeError:
-            return True
-        positions = payload.get("positions", []) if isinstance(payload, dict) else None
+            return {}
+        return payload if isinstance(payload, dict) else {}
+
+    def _fx_input_checker(self, session: Any = None):
+        # Cache only within one pass. The final read must not reuse values
+        # observed before a concurrent refresh or a snapshot rebuild.
+        @lru_cache(maxsize=None)
+        def signature(base: str, target: str, day: str) -> Optional[list]:
+            return self.portfolio_service.fx_signature(base, target, date.fromisoformat(day), session=session)
+
+        def matches(inputs: list) -> bool:
+            return all(signature(base, target, day) == expected for base, target, day, expected in inputs)
+
+        return matches
+
+    @staticmethod
+    def _has_later_close(payload: dict, snapshot_date: date) -> bool:
+        """A live snapshot may include a close beyond its server date."""
+        positions = payload.get("positions", [])
         if not isinstance(positions, list):
             return True
-        cutoff = row.snapshot_date.isoformat()
+        cutoff = snapshot_date.isoformat()
         return any(
             isinstance(position, dict) and str(position.get("price_date") or "") > cutoff
             for position in positions
@@ -254,42 +274,44 @@ class PortfolioRiskService:
             account_id=account_id,
             lookback_days=lookback_days,
         )
-        existing_rows = [
-            row for row in existing_rows
-            if row.snapshot_date == as_of_date or not self._has_later_close(row)
-        ]
-        if account_id is not None:
-            existing_dates = {row.snapshot_date for row in existing_rows if int(row.account_id) == int(account_id)}
-            current_date = start_date
-            while current_date <= as_of_date:
-                if current_date not in existing_dates:
-                    self.portfolio_service.get_portfolio_snapshot(
-                        account_id=account_id,
-                        as_of=current_date,
-                        snapshot_only=True,
-                        cost_method=cost_method,
-                        include_realtime=include_realtime,
-                    )
-                    existing_dates.add(current_date)
-                current_date += timedelta(days=1)
-            return
 
-        account_ids = [int(account.id) for account in self.repo.list_accounts(include_inactive=False)]
-        if not account_ids:
-            return
-        existing_pairs = {(int(row.account_id), row.snapshot_date) for row in existing_rows}
+        matches = self._fx_input_checker()
+        by_key = {(row.account_id, row.snapshot_date): row for row in existing_rows}
+        account_ids = [account_id] if account_id is not None else [
+            account.id for account in self.repo.list_accounts(include_inactive=False)
+        ]
+        current_time = datetime.now(timezone.utc)
         current_date = start_date
         while current_date <= as_of_date:
-            if not all((aid, current_date) in existing_pairs for aid in account_ids):
+            historical = current_date < as_of_date
+            lookup_close = None
+            for aid in account_ids:
+                row = by_key.get((aid, current_date))
+                saved_prices = None
+                if row is not None:
+                    payload = self._snapshot_payload(row)
+                    # A later exchange close cannot be reused for a historical valuation.
+                    # Keep the original row as the write guard even when rebuilding its prices.
+                    if not historical or not self._has_later_close(payload, current_date):
+                        inputs = payload.get("fx_inputs")
+                        if inputs is not None and matches(inputs):
+                            continue
+                        saved_prices = self.portfolio_service.snapshot_prices(payload)
+                if historical and lookup_close is None:
+                    # The report day, not the server clock, bounds historical replay.
+                    lookup_close = make_close_lookup(
+                        self.portfolio_service.repo, current_date, current_time=current_time, server_day=as_of_date,
+                    )
                 self.portfolio_service.get_portfolio_snapshot(
-                    account_id=None,
+                    account_id=aid,
+                    lookup_close=lookup_close,
                     as_of=current_date,
                     snapshot_only=True,
+                    expected_snapshot=SnapshotBasis(row.id, row.payload) if row is not None else SnapshotBasis(),
+                    saved_prices=saved_prices,
                     cost_method=cost_method,
-                    include_realtime=include_realtime,
+                    include_realtime=include_realtime and not historical,
                 )
-                for aid in account_ids:
-                    existing_pairs.add((aid, current_date))
             current_date += timedelta(days=1)
 
     def _resolve_backfill_start_date(
@@ -527,12 +549,14 @@ class PortfolioRiskService:
         cost_method: str,
         threshold_pct: float,
         lookback_days: int,
+        session: Any,
     ) -> Dict[str, Any]:
         rows = self.repo.list_daily_snapshots_for_risk(
             as_of=as_of_date,
             cost_method=cost_method,
             account_id=account_id,
             lookback_days=lookback_days,
+            session=session,
         )
         if not rows:
             return {
@@ -541,11 +565,25 @@ class PortfolioRiskService:
                 "current_drawdown_pct": 0.0,
                 "alert": False,
                 "fx_stale": False,
+                "fx_fallback": False,
             }
 
+        # Quote age drives the badge. Only unreliable or missing inputs
+        # prevent the Web client from displaying an otherwise valid series.
+        quality = FxQuality()
+        matches = self._fx_input_checker(session)
         evaluated_rows: List[Tuple[Any, str, float, float, bool, str]] = []
         valid_fx_dates_by_currency: Dict[str, List[date]] = {}
         for row in rows:
+            # Recheck the rows actually used, including days skipped in the
+            # backfill pass. Cross-account conversions use this same read view.
+            payload = self._snapshot_payload(row)
+            if row.snapshot_date < as_of_date and self._has_later_close(payload, row.snapshot_date):
+                raise SnapshotChanged("Historical snapshot acquired a later close during drawdown calculation")
+            if not matches(payload.get("fx_inputs") or []):
+                raise FxQuoteChanged("FX changed during drawdown calculation")
+            if row.fx_stale and payload.get("fx_fallback") is not False:
+                quality.used_fallback = True
             equity_val = float(row.total_equity or 0.0)
             from_curr = str(row.base_currency or "CNY").strip().upper() or "CNY"
             converted, stale, conv_method = self.portfolio_service.convert_amount(
@@ -553,6 +591,9 @@ class PortfolioRiskService:
                 from_currency=from_curr,
                 to_currency="CNY",
                 as_of_date=row.snapshot_date,
+                historical=row.snapshot_date < as_of_date,
+                quality=quality,
+                session=session,
             )
             if conv_method not in ("fallback_1_to_1", "zero"):
                 valid_fx_dates_by_currency.setdefault(from_curr, []).append(row.snapshot_date)
@@ -580,12 +621,18 @@ class PortfolioRiskService:
                     from_currency=from_curr,
                     to_currency="CNY",
                     as_of_date=backfill_date,
+                    session=session,
                 )
                 if backfill_method != "fallback_1_to_1":
                     converted = backfill_converted
                     stale = True
             grouped[key] = grouped.get(key, 0.0) + converted
-            stale_flag = stale_flag or stale or bool(row.fx_stale)
+            row_stale = bool(row.fx_stale)
+            if row_stale and row.snapshot_date < as_of_date and row.payload:
+                # Prior days can carry forward a genuine quote. Keep legacy rows
+                # conservative when the reason for staleness was not recorded.
+                row_stale = self._snapshot_payload(row).get("fx_fallback") is not False
+            stale_flag = stale_flag or stale or row_stale
 
         series: List[Tuple[str, float]] = sorted(grouped.items(), key=lambda item: item[0])
         peak = 0.0
@@ -606,6 +653,7 @@ class PortfolioRiskService:
             "current_drawdown_pct": round(current_drawdown, 4),
             "alert": bool(max_drawdown >= threshold_pct),
             "fx_stale": stale_flag,
+            "fx_fallback": quality.used_fallback,
         }
 
     @staticmethod
@@ -615,22 +663,71 @@ class PortfolioRiskService:
         near_threshold = stop_loss_pct * Fraction(str(thresholds["stop_loss_near_ratio"]))
 
         warnings: List[Dict[str, Any]] = []
+        evaluated_count = 0
+        unavailable_count = 0
+        unavailable_symbols: List[str] = []
         for account in snapshot.get("accounts", []):
             for pos in account.get("positions", []):
-                avg_cost = pos.get("avg_cost") or 0
-                cost = avg_cost if isinstance(avg_cost, Fraction) else Fraction(str(avg_cost))
-                last_price = float(pos.get("last_price", 0.0) or 0.0)
+                raw_avg_cost = pos.get("avg_cost")
+                cost: Optional[Fraction] = None
+                if isinstance(raw_avg_cost, Fraction):
+                    cost = raw_avg_cost
+                else:
+                    try:
+                        parsed_avg = float(raw_avg_cost or 0.0)
+                    except (TypeError, ValueError):
+                        continue
+                    if not math.isfinite(parsed_avg):
+                        continue
+                    cost = Fraction(str(parsed_avg))
+                if cost == 0:
+                    try:
+                        total_cost = float(pos.get("total_cost", 0.0) or 0.0)
+                        qty = float(pos.get("quantity", 0.0) or 0.0)
+                    except (TypeError, ValueError):
+                        total_cost, qty = 0.0, 0.0
+                    if math.isfinite(total_cost) and math.isfinite(qty) and total_cost > 0 and qty > 0:
+                        cost = Fraction(str(total_cost)) / Fraction(str(qty))
                 if cost <= 0:
                     continue
+
+                price_available = pos.get("price_available")
+                raw_last_price = pos.get("last_price")
+                parsed_price: Optional[float] = None
+                if raw_last_price is not None:
+                    try:
+                        parsed_price = float(raw_last_price)
+                    except (TypeError, ValueError):
+                        parsed_price = None
+
+                is_unavailable = (
+                    price_available is False
+                    or parsed_price is None
+                    or not math.isfinite(parsed_price)
+                    or parsed_price < 0
+                    or (price_available is None and parsed_price <= 0)
+                )
+                if is_unavailable:
+                    unavailable_count += 1
+                    symbol = str(pos.get("symbol") or "").strip()
+                    if symbol and symbol not in unavailable_symbols:
+                        unavailable_symbols.append(symbol)
+                    continue
+
+                evaluated_count += 1
+                last_price = parsed_price
                 loss_pct = max(Fraction(0), (cost - Fraction(str(last_price))) * 100 / cost)
                 if loss_pct < near_threshold:
                     continue
+                avg_cost_float = float(cost)
+                rounded_warn_avg_cost = round(avg_cost_float, 8)
+                rounded_warn_last_price = round(last_price, 8)
                 warnings.append(
                     {
                         "account_id": account.get("account_id"),
                         "symbol": pos.get("symbol"),
-                        "avg_cost": round(float(cost), 8),
-                        "last_price": round(last_price, 8),
+                        "avg_cost": rounded_warn_avg_cost if rounded_warn_avg_cost > 0 else avg_cost_float,
+                        "last_price": rounded_warn_last_price if rounded_warn_last_price > 0 else last_price,
                         "loss_pct": loss_pct,
                         "near_threshold_pct": round(float(near_threshold), 4),
                         "is_triggered": loss_pct >= stop_loss_pct,
@@ -646,5 +743,8 @@ class PortfolioRiskService:
             "near_alert": len(warnings) > 0,
             "triggered_count": sum(1 for item in warnings if item["is_triggered"]),
             "near_count": len(warnings),
+            "evaluated_count": evaluated_count,
+            "unavailable_count": unavailable_count,
+            "unavailable_symbols": unavailable_symbols[:20],
             "items": items,
         }

@@ -62,6 +62,9 @@ def chat_stock_index(tmp_path, monkeypatch):
         row("00981.HK", "00981", "中芯国际", market="HK"),
         row("005930.KS", "005930.KS", "三星电子", market="KR"),
         row("AAPL", "AAPL", "苹果", market="US"),
+        row("USBPRH", "USBPRH", "US DEPOSITORY SHARES", market="US"),
+        row("SHOPRH", "SHOPRH", "SUNSTONE HTL.INVRS. 6 125 CUM.RED.PREF. SR.H", market="US"),
+        row("AAMPRA", "AAMPRA", "Example Preferred", market="US"),
     ]
     path = tmp_path / "stocks.index.json"
     path.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
@@ -373,6 +376,10 @@ def test_convergence_real_news_handler_ignores_model_subject_name(db, chat_stock
     ("分析５１０３００", ["sh510300"]),
     ("分析159915", ["sz159915"]),
     ("分析005930.KS", ["005930.KS"]),
+    ("分析6488.TWO.", ["6488.TWO"]),
+    ("改看5483.two", ["5483.TWO"]),
+    ("分析6488.TWOX", []),
+    ("分析6488.TWO.FOO", []),
     ("从000001改看000001.SH", ["sz000001", "sh000001"]),
     ("从600519改看600519", ["sh600519", "sh600519"]),
 ])
@@ -406,6 +413,8 @@ def test_convergence_casefold_name_expansion_maps_back_to_nfkc_coordinates(chat_
 @pytest.mark.parametrize("message,expected", [
     ("茅台现在适合买入吗？", "600519"),
     ("波浪理论看宁德时代", "300750"),
+    ("分析6488.TWO", "6488.TWO"),
+    ("分析2330.TW", "2330.TW"),
 ])
 def test_convergence_existing_web_stock_prompts_still_confirm_via_real_api(actual_chat_api, db, message, expected):
     client, requests, _config = actual_chat_api
@@ -1223,6 +1232,9 @@ def test_existing_code_tokens_are_not_lost_before_parser(token):
     (None, "比较600519和300750", "", {"600519", "300750"}),
     (None, "什么是止损策略", "", set()),
     ("分析600519", "和300750比较", "600519", {"600519", "300750"}),
+    ("分析600519", "改看6488.two", "6488.TWO", {"6488.TWO"}),
+    ("分析600519", "分析6488.TWO", "6488.TWO", {"6488.TWO"}),
+    (None, "比较6488.TWO和2330.TW", "", {"6488.TWO", "2330.TW"}),
 ])
 def test_real_multi_factory_prepare_consumes_resolved_null_and_scope(
     db, chat_stock_index, monkeypatch, prior, message, main, allowed,
@@ -1333,6 +1345,46 @@ def test_actual_chat_api_explicit_empty_skills_uses_builtin_not_config_default(a
     assert configured.skill_instructions not in requests[0].system_prompt
     assert db.get_conversation_session_selected_skill_ids("api-empty-skill") == []
     assert len([row for row in db.get_conversation_messages("api-empty-skill") if row["role"] == "user"]) == 1
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("message", [
+    "US DEPOSITORY SHARES",
+    "SUNSTONE HTL.INVRS. 6 125 CUM.RED.PREF. SR.H",
+    "Analyze US DEPOSITORY SHARES(BPRH)",
+])
+def test_catalog_name_with_reinterpreted_ticker_requests_clarification(actual_chat_api, db, stream, message):
+    client, requests, _config = actual_chat_api
+    for prior in (False, True):
+        sid = f"catalog-{prior}"
+        expected = None
+        if prior:
+            response = client.post("/api/v1/agent/chat", json={"session_id": sid, "message": "分析AAPL"})
+            assert response.status_code == 200
+            expected = response.json()["active_stock_context"]
+            assert expected["stock_code"] == "AAPL"
+        before = db.read_chat_session_snapshot(sid)["active_stock_context"]
+        count = len(requests)
+        response = client.post("/api/v1/agent/chat" + ("/stream" if stream else ""), json={
+            "session_id": sid, "message": message, "skills": [],
+        })
+        assert response.status_code == 200
+        payload = response.json() if not stream else next(
+            json.loads(line[6:]) for line in response.text.splitlines() if line.startswith("data: ")
+        )
+        assert payload["active_stock_context"] == expected
+        assert db.read_chat_session_snapshot(sid)["active_stock_context"] == before
+        assert len(requests) == count
+
+
+def test_chat_preserves_unambiguous_catalog_tickers_and_explicit_us_prefix(chat_stock_index):
+    from src.agent.chat_object_decision import decide_chat_object, validate_chat_identity
+    from src.services.agent_chat_session_service import _stock_lookup
+
+    registry, lookup = _stock_lookup()
+    result = decide_chat_object("Example Preferred", None, registry, lookup)
+    assert result.kind == "confirm" and result.target.identity.canonical_id == "AAMPRA"
+    assert validate_chat_identity("USAAPL", registry, lookup).canonical_id == "AAPL"
 
 
 @pytest.mark.parametrize("stream", [False, True])
@@ -2667,6 +2719,19 @@ def bundled_chat_stock_index(tmp_path, monkeypatch, _bundled_stock_index_snapsho
 @pytest.mark.parametrize("message,kind,code", [
     ("请深入分析 长电科技(600584.SH)", "confirm", "600584"),
     ("长电科技", "confirm", "600584"),
+    ("SK Hynix", "confirm", "000660.KS"),
+    ("分析 samsung sdi", "confirm", "006400.KS"),
+    ("分析 에코프로비엠", "confirm", "247540.KQ"),
+    ("分析 KB Financial", "confirm", "105560.KS"),
+    ("分析 KB", "confirm", "KB"),
+    ("分析 Samsung", "confirm", "005930.KS"),
+    ("分析 SK Hynix(034730.KS)", "clarify", None),
+    ("Analyze US DEPOSITORY SHARES(BPRH)", "clarify", None),
+    ("Please analyze US DEPOSITORY SHARES, Inc.(BPRH) in depth", "clarify", None),
+    ("Analyze US DS(BPRP)", "clarify", None),
+    ("Analyze BPRH", "confirm", "BPRH"),
+    ("Analyze Samsung SDI(006400.KS)", "confirm", "006400.KS"),
+    ("不要分析 SK Hynix", "maintain", None),
     ("分析长电", "confirm", "600900"),
     ("分析长电科技(600900.SH)", "clarify", None),
     ("分析贵州茅台(600584.SH)", "clarify", None),
@@ -2695,6 +2760,16 @@ def test_full_registered_name_owns_embedded_mentions(bundled_chat_stock_index, m
         assert {identity.stock_code for identity in decision.participants} == {"600584", "600900"}
 
 
+def test_unique_alias_keeps_a_separate_short_name_in_comparisons(bundled_chat_stock_index):
+    from src.agent.chat_object_decision import decide_chat_object
+    from src.services.agent_chat_session_service import _stock_lookup
+
+    registry, lookup = _stock_lookup()
+    result = decide_chat_object("比较 Samsung SDI 和 Samsung", None, registry, lookup)
+    assert result.kind == "compare"
+    assert {identity.stock_code for identity in result.participants} == {"006400.KS", "005930.KS"}
+
+
 @pytest.fixture
 def actual_bundled_chat_api(actual_chat_api, bundled_chat_stock_index):
     # Keep the real HTTP/session/executor chain; only the model boundary is
@@ -2709,6 +2784,8 @@ def actual_bundled_chat_api(actual_chat_api, bundled_chat_stock_index):
     ("请深入分析 平安银行(000001.SZ)", "000001"),
     ("请深入分析 中信银行(601998.SH)", "601998"),
     ("请深入分析 京东方A(000725.SZ)", "000725"),
+    ("分析 SK Hynix", "000660.KS"),
+    ("分析 Samsung SDI", "006400.KS"),
     ("分析长电科技(600900.SH)", None),
 ])
 def test_actual_chat_api_full_name_overlap(actual_bundled_chat_api, stream, message, code):
@@ -2732,6 +2809,8 @@ def test_actual_chat_api_full_name_overlap(actual_bundled_chat_api, stream, mess
         assert accepted["active_stock_context"]["stock_code"] == code
         assert final["content"] == "controlled API answer"
         assert len(requests) == 1
+        assert requests[0].stock_scope.allowed_stock_codes == {code}
+        assert [identity.stock_code for identity in requests[0].stock_scope.identities] == [code]
 
 
 @pytest.mark.parametrize("stream", [False, True])
