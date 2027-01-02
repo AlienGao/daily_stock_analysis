@@ -286,7 +286,9 @@ def parse_fai_release(html: str, url: str, fetched: str) -> Optional[Dict[str, A
 def init_db(db_path: Path = DEFAULT_DB) -> sqlite3.Connection:
     db_path.parent.mkdir(parents=True, exist_ok=True)
     conn = sqlite3.connect(str(db_path), timeout=30)
-    conn.execute("PRAGMA journal_mode=WAL")
+    # 小体量只读查询库：使用 DELETE 日志模式，避免 WAL 伴生文件（-wal/-shm）缺失时
+    # 只读连接因无法创建共享内存文件而报 "unable to open database file"
+    conn.execute("PRAGMA journal_mode=DELETE")
     conn.execute(
         """
         CREATE TABLE IF NOT EXISTS nbs_industry_releases (

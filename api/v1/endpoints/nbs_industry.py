@@ -22,10 +22,28 @@ DB_PATH = PROJECT_ROOT / "data" / "nbs_industry.db"
 CST = timezone(timedelta(hours=8))
 
 
+def _connect_readonly(db_path: Path) -> sqlite3.Connection:
+    """只读打开 SQLite；WAL 库无法创建 -shm 伴生文件时回退 immutable 只读。"""
+    conn: Optional[sqlite3.Connection] = None
+    try:
+        conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=15)
+        # 真正做到首次读，触发 WAL/-shm 初始化可能抛出的 OperationalError
+        conn.execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchall()
+        return conn
+    except sqlite3.OperationalError:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+        # 目录不可写（只读挂载/沙箱限制）时无法创建 -shm，immutable 只读不写伴生文件也不加锁
+        return sqlite3.connect(f"file:{db_path}?mode=ro&immutable=1", uri=True, timeout=15)
+
+
 def _load_rows(table: str, db_path: Path = DB_PATH) -> List[Dict[str, Any]]:
     if not db_path.exists():
         return []
-    conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=15)
+    conn = _connect_readonly(db_path)
     conn.row_factory = sqlite3.Row
     try:
         cols = [c[1] for c in conn.execute(f"PRAGMA table_info({table})").fetchall()]
